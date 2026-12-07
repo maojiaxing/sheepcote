@@ -1,0 +1,719 @@
+//! Authoritative `HubPolicyEngine` (single ACL source of truth) and `WorkerLocalSandbox`
+//! (unconditional local capability ceiling even against a compromised Hub).
+
+use sheepcote_proto::methods::{EventPayload, InboxMessage, NamespaceAccess, PrincipalRecord};
+use sheepcote_proto::rpc::{ErrorKind, RpcError};
+use sheepcote_storage::StoredAgentRecord;
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
+/// Methods strictly restricted to `role = "admin"`.
+pub const ADMIN_ONLY_METHODS: &[&str] = &[
+    "machine.add",
+    "machine.remove",
+    "system.reload",
+    "system.inspect",
+    "system.principal_upsert",
+    "system.principal_revoke",
+    "system.principal_list",
+    "system.token_create",
+];
+
+/// Methods allowed for any authenticated principal.
+pub const BASELINE_METHODS: &[&str] = &[
+    "system.hello",
+    "system.ping",
+    "rpc.discover",
+    "system.status",
+    "server.status",
+];
+
+/// Hub-side authoritative policy engine for all principal-scoped ACL decisions.
+#[derive(Debug, Default, Clone)]
+pub struct HubPolicyEngine;
+
+impl HubPolicyEngine {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Validates whether `principal` is allowed to invoke `method`.
+    pub fn check_method_allowed(
+        &self,
+        principal: &PrincipalRecord,
+        method: &str,
+    ) -> Result<(), RpcError> {
+        if principal.is_admin() {
+            return Ok(());
+        }
+        if ADMIN_ONLY_METHODS.contains(&method) {
+            return Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                format!("method `{method}` requires application role `admin`"),
+            ));
+        }
+        if BASELINE_METHODS.contains(&method) {
+            return Ok(());
+        }
+
+        // Check role default capability set
+        if !role_default_allows_method(&principal.roles, method) {
+            return Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                format!(
+                    "principal `{}` roles {:?} do not permit `{method}`",
+                    principal.id, principal.roles
+                ),
+            ));
+        }
+
+        // Intersect with principal.allowed_methods allowlist
+        if !pattern_list_matches(&principal.allowed_methods, method) {
+            return Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                format!("method `{method}` not in principal.allowed_methods"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates whether `principal` may access/claim `machine_id`.
+    pub fn check_machine_allowed(
+        &self,
+        principal: &PrincipalRecord,
+        machine_id: &str,
+    ) -> Result<(), RpcError> {
+        if principal.is_admin() {
+            return Ok(());
+        }
+        if pattern_list_matches(&principal.allowed_machines, machine_id) {
+            Ok(())
+        } else {
+            Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                format!(
+                    "principal `{}` is not authorized for machine `{machine_id}`",
+                    principal.id
+                ),
+            ))
+        }
+    }
+
+    /// Checks whether `principal` has `Read` or `ReadWrite` on `namespace`.
+    pub fn can_read_namespace(&self, principal: &PrincipalRecord, namespace: &str) -> bool {
+        if principal.is_admin() {
+            return true;
+        }
+        match_namespace_access(&principal.allowed_namespaces, namespace)
+            .is_some_and(NamespaceAccess::allows_read)
+    }
+
+    /// Checks whether `principal` has `Write` or `ReadWrite` on `namespace`.
+    pub fn can_write_namespace(&self, principal: &PrincipalRecord, namespace: &str) -> bool {
+        if principal.is_admin() {
+            return true;
+        }
+        match_namespace_access(&principal.allowed_namespaces, namespace)
+            .is_some_and(NamespaceAccess::allows_write)
+    }
+
+    /// Checks whether `principal` is permitted to send inbox messages to `agent` (`allow_from`).
+    pub fn can_send_to_agent(
+        &self,
+        principal: &PrincipalRecord,
+        agent: &StoredAgentRecord,
+    ) -> bool {
+        if principal.is_admin() || principal.id == agent.owner_principal_id {
+            return true;
+        }
+        principal_matches_acl_list(principal, &agent.allow_from)
+    }
+
+    /// Checks whether `principal` may poll/ack/hold/release/reply/fail for `agent`.
+    pub fn can_poll_agent(&self, principal: &PrincipalRecord, agent: &StoredAgentRecord) -> bool {
+        if principal.is_admin() || principal.id == agent.owner_principal_id {
+            return true;
+        }
+        principal_matches_acl_list(principal, &agent.allowed_pollers)
+    }
+
+    /// Checks whether `principal` owns (or is admin for) a terminal.
+    pub fn check_terminal_owner(
+        &self,
+        principal: &PrincipalRecord,
+        owner_principal_id: &str,
+    ) -> Result<(), RpcError> {
+        if principal.is_admin() || principal.id == owner_principal_id {
+            Ok(())
+        } else {
+            Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                "terminal belongs to another principal",
+            ))
+        }
+    }
+
+    /// Checks message-level implicit read authorization for `store.get` / `store.stream_get_begin`
+    /// when `msg_id` is provided: sender, target agent owner, or `allowed_pollers`.
+    pub fn can_read_message_attachment(
+        &self,
+        principal: &PrincipalRecord,
+        msg: &InboxMessage,
+        target_agent: Option<&StoredAgentRecord>,
+    ) -> bool {
+        if principal.is_admin() || msg.from_principal_id == principal.id {
+            return true;
+        }
+        if let Some(agent) = target_agent {
+            if self.can_poll_agent(principal, agent) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Multi-user `EventBus` visibility matrix (§C).
+    pub fn is_event_visible<FTerm, FAgent, FMsg>(
+        &self,
+        principal: &PrincipalRecord,
+        payload: &EventPayload,
+        lookup_terminal_owner: FTerm,
+        lookup_agent: FAgent,
+        lookup_msg: FMsg,
+    ) -> bool
+    where
+        FTerm: Fn(&str, &str) -> Option<String>,
+        FAgent: Fn(&str) -> Option<StoredAgentRecord>,
+        FMsg: Fn(&str) -> Option<InboxMessage>,
+    {
+        if principal.is_admin() {
+            return true;
+        }
+        match payload {
+            EventPayload::ResyncRequired { .. } => true,
+            EventPayload::TerminalStatusChanged {
+                machine_id,
+                terminal_id,
+                ..
+            }
+            | EventPayload::TerminalExited {
+                machine_id,
+                terminal_id,
+                ..
+            } => lookup_terminal_owner(machine_id, terminal_id)
+                .is_some_and(|owner| owner == principal.id),
+            EventPayload::InboxStateChanged {
+                msg_id, agent_id, ..
+            }
+            | EventPayload::InboxCancelRequested { msg_id, agent_id } => {
+                if let Some(msg) = lookup_msg(msg_id) {
+                    if msg.from_principal_id == principal.id {
+                        return true;
+                    }
+                }
+                lookup_agent(agent_id).is_some_and(|a| self.can_poll_agent(principal, &a))
+            }
+            EventPayload::StoreUpdated { namespace, .. }
+            | EventPayload::StoreDeleted { namespace, .. } => {
+                self.can_read_namespace(principal, namespace)
+            }
+            EventPayload::AgentPresenceChanged { agent_id, .. } => lookup_agent(agent_id)
+                .is_some_and(|a| {
+                    a.owner_principal_id == principal.id || self.can_send_to_agent(principal, &a)
+                }),
+            EventPayload::MachineConnectionChanged { machine_id, .. } => {
+                self.check_machine_allowed(principal, machine_id).is_ok()
+            }
+        }
+    }
+}
+
+fn role_default_allows_method(roles: &[String], method: &str) -> bool {
+    for role in roles {
+        match role.as_str() {
+            "admin" => return true,
+            "member" => {
+                let allowed = method.starts_with("terminal.")
+                    || method.starts_with("filesystem.")
+                    || method.starts_with("store.")
+                    || method.starts_with("agent.")
+                    || method.starts_with("inbox.")
+                    || matches!(method, "events.subscribe" | "events.poll")
+                    || matches!(
+                        method,
+                        "machine.list" | "machine.exec" | "machine.exec_stream"
+                    );
+                if allowed {
+                    return true;
+                }
+            }
+            "node" => {
+                let allowed = matches!(
+                    method,
+                    "machine.register_tunnel" | "events.emit" | "events.subscribe" | "events.poll"
+                ) || method.starts_with("agent.")
+                    || method.starts_with("inbox.")
+                    || method.starts_with("store.");
+                if allowed {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn pattern_list_matches(patterns: &[String], value: &str) -> bool {
+    for pat in patterns {
+        if pat == "*" || pat == value {
+            return true;
+        }
+        if let Some(prefix) = pat.strip_suffix('*') {
+            if value.starts_with(prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn match_namespace_access(
+    map: &BTreeMap<String, NamespaceAccess>,
+    namespace: &str,
+) -> Option<NamespaceAccess> {
+    if let Some(exact) = map.get(namespace) {
+        return Some(*exact);
+    }
+    // Longest matching trailing-* prefix wins
+    let mut best: Option<(usize, NamespaceAccess)> = None;
+    for (pat, access) in map {
+        if pat == "*" {
+            if best.is_none() {
+                best = Some((0, *access));
+            }
+        } else if let Some(prefix) = pat.strip_suffix('*') {
+            if namespace.starts_with(prefix) {
+                let len = prefix.len();
+                if best.is_none_or(|(b_len, _)| len >= b_len) {
+                    best = Some((len, *access));
+                }
+            }
+        }
+    }
+    best.map(|(_, a)| a)
+}
+
+fn principal_matches_acl_list(principal: &PrincipalRecord, entries: &[String]) -> bool {
+    for entry in entries {
+        if entry == "*" || entry == &principal.id {
+            return true;
+        }
+        if let Some(role) = entry.strip_prefix("role:") {
+            if principal.roles.iter().any(|r| r == role) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// ---- Worker Local Capability Ceiling Sandbox ----
+
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Worker-enforced unconditional local capability ceiling (`machine_allowed_roots` +
+/// `allowed_exec_prefixes` + `strip_env_prefixes`).
+#[derive(Debug, Clone)]
+pub struct WorkerLocalSandbox {
+    allowed_roots: Vec<PathBuf>,
+    allowed_exec_prefixes: Vec<Vec<String>>,
+    strip_env_prefixes: Vec<String>,
+}
+
+impl WorkerLocalSandbox {
+    pub fn new(
+        allowed_roots: Vec<PathBuf>,
+        allowed_exec_prefixes: Vec<Vec<String>>,
+        strip_env_prefixes: Vec<String>,
+    ) -> Self {
+        let canonical_roots = allowed_roots
+            .into_iter()
+            .map(|r| dunce::canonicalize(&r).unwrap_or(r))
+            .collect();
+        Self {
+            allowed_roots: canonical_roots,
+            allowed_exec_prefixes,
+            strip_env_prefixes,
+        }
+    }
+
+    pub fn strip_env_prefixes(&self) -> &[String] {
+        &self.strip_env_prefixes
+    }
+
+    /// Validates and resolves a filesystem path against `machine_allowed_roots`.
+    ///
+    /// Rejects NUL bytes, NTFS ADS (`:`), 8.3 short names, Windows reserved device names,
+    /// and any path escaping `machine_allowed_roots` (including via symlinks).
+    pub fn validate_path(
+        &self,
+        raw_path: &str,
+        allow_nonexistent_leaf: bool,
+    ) -> Result<PathBuf, RpcError> {
+        if raw_path.is_empty() || raw_path.contains('\0') {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                "path must be non-empty and contain no NUL bytes",
+            ));
+        }
+
+        check_dangerous_path_components(raw_path)?;
+
+        if self.allowed_roots.is_empty() {
+            return Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                "worker machine_allowed_roots is empty; filesystem access denied",
+            ));
+        }
+
+        let input = PathBuf::from(raw_path);
+        let resolved = if input.exists() {
+            dunce::canonicalize(&input).map_err(|e| {
+                RpcError::from_kind(
+                    ErrorKind::InvalidParams,
+                    format!("cannot resolve path: {e}"),
+                )
+            })?
+        } else if allow_nonexistent_leaf {
+            resolve_nonexistent_path(&input)?
+        } else {
+            return Err(RpcError::from_kind(
+                ErrorKind::NotFound,
+                format!("path not found: {raw_path}"),
+            ));
+        };
+
+        // Re-check resolved path components as well
+        if let Some(s) = resolved.to_str() {
+            check_dangerous_path_components(s)?;
+        }
+
+        for root in &self.allowed_roots {
+            let root_canon = dunce::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if path_starts_with_platform(&resolved, &root_canon) {
+                return Ok(resolved);
+            }
+        }
+
+        Err(RpcError::from_kind(
+            ErrorKind::Forbidden,
+            format!("path `{raw_path}` is outside worker machine_allowed_roots"),
+        ))
+    }
+
+    /// Validates `argv` against `allowed_exec_prefixes` for both `terminal.run` and `machine.exec*`.
+    ///
+    /// Empty `allowed_exec_prefixes` denies all execution.
+    /// When an allowlist entry's `prefix[0]` is a bare command name (no `/` or `\`),
+    /// `argv[0]` MUST also be a bare command name (blocking `/tmp/git` spoofing).
+    pub fn validate_exec(&self, argv: &[String]) -> Result<(), RpcError> {
+        if argv.is_empty() || argv[0].is_empty() {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                "argv must be non-empty",
+            ));
+        }
+        if self.allowed_exec_prefixes.is_empty() {
+            return Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                "worker allowed_exec_prefixes is empty; execution denied",
+            ));
+        }
+
+        for prefix in &self.allowed_exec_prefixes {
+            if prefix.is_empty() || argv.len() < prefix.len() {
+                continue;
+            }
+            if !exec_program_matches(&prefix[0], &argv[0]) {
+                continue;
+            }
+            if prefix[1..].iter().zip(&argv[1..]).all(|(p, a)| p == a) {
+                return Ok(());
+            }
+        }
+
+        Err(RpcError::from_kind(
+            ErrorKind::Forbidden,
+            format!(
+                "command `{}` is not permitted by worker allowed_exec_prefixes",
+                argv[0]
+            ),
+        ))
+    }
+
+    /// Validates and sanitizes a filename for `FilesystemUploadTarget::TerminalStaging`.
+    pub fn sanitize_staging_filename(filename: &str) -> Result<String, RpcError> {
+        if filename.is_empty() || filename.len() > 128 {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                "staging filename must be 1..=128 UTF-8 bytes",
+            ));
+        }
+        if filename == "."
+            || filename == ".."
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains("..")
+            || filename.contains(':')
+            || filename.chars().any(|c| c.is_control())
+        {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                format!("illegal staging filename `{filename}`"),
+            ));
+        }
+        if is_windows_reserved_device_name(filename) || is_windows_83_short_name(filename) {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                format!("reserved or short filename rejected: `{filename}`"),
+            ));
+        }
+        Ok(filename.to_string())
+    }
+
+    /// Produces a filtered child environment map stripping `strip_env_prefixes`.
+    pub fn build_child_env(
+        &self,
+        extra: Option<&BTreeMap<String, String>>,
+    ) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (k, v) in std::env::vars() {
+            if !self.is_env_stripped(&k) {
+                out.insert(k, v);
+            }
+        }
+        if let Some(ext) = extra {
+            for (k, v) in ext {
+                if !self.is_env_stripped(k) {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn is_env_stripped(&self, key: &str) -> bool {
+        let upper = key.to_ascii_uppercase();
+        self.strip_env_prefixes
+            .iter()
+            .any(|p| key.starts_with(p.as_str()) || upper.starts_with(&p.to_ascii_uppercase()))
+    }
+}
+
+fn exec_program_matches(allowed: &str, requested: &str) -> bool {
+    let allowed_has_sep = allowed.contains('/') || allowed.contains('\\');
+    let req_has_sep = requested.contains('/') || requested.contains('\\');
+
+    if !allowed_has_sep {
+        // Bare command allowlist entry: request MUST also be a bare command name (blocks /tmp/git spoofing).
+        if req_has_sep {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let a = allowed.to_ascii_lowercase();
+            let r = requested.to_ascii_lowercase();
+            a == r || format!("{a}.exe") == r
+        }
+        #[cfg(not(windows))]
+        {
+            allowed == requested
+        }
+    } else {
+        if !req_has_sep {
+            return false;
+        }
+        let a_canon = dunce::canonicalize(allowed).unwrap_or_else(|_| PathBuf::from(allowed));
+        let r_canon = dunce::canonicalize(requested).unwrap_or_else(|_| PathBuf::from(requested));
+        #[cfg(windows)]
+        {
+            a_canon.to_string_lossy().to_ascii_lowercase()
+                == r_canon.to_string_lossy().to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            a_canon == r_canon
+        }
+    }
+}
+
+fn resolve_nonexistent_path(path: &Path) -> Result<PathBuf, RpcError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| RpcError::from_kind(ErrorKind::Internal, e.to_string()))?
+            .join(path)
+    };
+
+    let mut existing = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                "cannot locate existing ancestor directory for path",
+            ));
+        };
+        if name == ".." {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                "path traversal component `..` rejected",
+            ));
+        }
+        tail.push(name.to_os_string());
+        existing = existing.parent().ok_or_else(|| {
+            RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                "path has no existing parent directory",
+            )
+        })?;
+    }
+
+    let mut base = dunce::canonicalize(existing).map_err(|e| {
+        RpcError::from_kind(
+            ErrorKind::InvalidParams,
+            format!("cannot canonicalize parent dir: {e}"),
+        )
+    })?;
+    for comp in tail.into_iter().rev() {
+        base.push(comp);
+    }
+    Ok(base)
+}
+
+fn check_dangerous_path_components(raw: &str) -> Result<(), RpcError> {
+    // Reject NTFS Alternate Data Streams (any ':' outside a Windows drive prefix like "C:\")
+    let after_drive =
+        if raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' {
+            &raw[2..]
+        } else {
+            raw
+        };
+    if after_drive.contains(':') {
+        return Err(RpcError::from_kind(
+            ErrorKind::InvalidParams,
+            "NTFS alternate data streams (`:`) are prohibited",
+        ));
+    }
+
+    for comp in Path::new(raw).components() {
+        if let Component::Normal(os) = comp {
+            let s = os.to_string_lossy();
+            if is_windows_reserved_device_name(&s) {
+                return Err(RpcError::from_kind(
+                    ErrorKind::InvalidParams,
+                    format!("reserved device name `{s}` is prohibited"),
+                ));
+            }
+            if is_windows_83_short_name(&s) {
+                return Err(RpcError::from_kind(
+                    ErrorKind::InvalidParams,
+                    format!("8.3 short path component `{s}` is prohibited"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    WINDOWS_RESERVED_NAMES.contains(&upper.as_str())
+}
+
+fn is_windows_83_short_name(name: &str) -> bool {
+    // Matches patterns like PROGRA~1, DOCUME~1.TXT
+    if let Some((prefix, rest)) = name.split_once('~') {
+        if !prefix.is_empty() {
+            let digits = rest.split('.').next().unwrap_or("");
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn path_starts_with_platform(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let p = path.to_string_lossy().to_ascii_lowercase();
+        let r = root.to_string_lossy().to_ascii_lowercase();
+        if p == r {
+            return true;
+        }
+        let r_sep = if r.ends_with('\\') {
+            r
+        } else {
+            format!("{r}\\")
+        };
+        p.starts_with(&r_sep)
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_blocks_bare_command_path_spoofing_and_dangerous_paths() {
+        let dir = std::env::temp_dir();
+        let sb = WorkerLocalSandbox::new(
+            vec![dir.clone()],
+            vec![vec!["git".into()], vec!["cargo".into(), "test".into()]],
+            vec!["SHEEPCOTE_".into()],
+        );
+        assert!(sb.validate_exec(&["git".into(), "status".into()]).is_ok());
+        assert_eq!(
+            sb.validate_exec(&["/tmp/git".into(), "status".into()])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Forbidden
+        );
+        assert!(sb.validate_exec(&["cargo".into(), "test".into()]).is_ok());
+        assert_eq!(
+            sb.validate_exec(&["cargo".into(), "run".into()])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Forbidden
+        );
+
+        // Dangerous paths
+        assert_eq!(
+            sb.validate_path("/tmp/foo.txt:stream", true)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidParams
+        );
+        assert_eq!(
+            sb.validate_path("/tmp/CON.txt", true).unwrap_err().kind(),
+            ErrorKind::InvalidParams
+        );
+        assert_eq!(
+            sb.validate_path("/tmp/PROGRA~1/a", true)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidParams
+        );
+    }
+}

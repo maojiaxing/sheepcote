@@ -1,0 +1,132 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint-and-schema:
+    name: Format, Clippy & OpenRPC Schema Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --package sheepcote-proto --test schema_guard
+
+  test-matrix:
+    name: Build, Audit & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Configure MSVC on Windows
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Release Build
+        run: cargo build --workspace --release
+
+      - name: Dynamic Link Audit (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ldd target/release/sheepcote
+          ! ldd target/release/sheepcote | grep -vE 'linux-vdso|libc\.so|libm\.so|libgcc_s\.so|ld-linux|libdl\.so|libpthread\.so|librt\.so|statically linked'
+
+      - name: Dynamic Link Audit (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          otool -L target/release/sheepcote
+          ! otool -L target/release/sheepcote | tail -n +2 | grep -vE '/usr/lib/libSystem|/System/Library/Frameworks|/usr/lib/libobjc|/usr/lib/libiconv'
+
+      - name: Dynamic Link Audit (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: dumpbin /dependents target\release\sheepcote.exe
+
+      - name: Unit Tests
+        run: cargo test --workspace --lib
+
+      - name: Storage Resilience & Stage 1 Benchmark
+        run: |
+          cargo test --package sheepcote-storage --test storage_resilience
+          cargo bench --package sheepcote-storage --bench group_commit
+
+      - name: Stage 2 & 3 Integration Tests
+        run: |
+          cargo test --test parity_stage2_stub -- --nocapture
+          cargo test --test parity_suite -- --nocapture
+          cargo test --test backpressure_relay
+          cargo test --test holder_recovery
+
+  musl-static-audit:
+    name: Linux musl Static Build Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Build static musl binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Assert no NEEDED dynamic entries
+        run: |
+          file target/x86_64-unknown-linux-musl/release/sheepcote
+          ! readelf -d target/x86_64-unknown-linux-musl/release/sheepcote 2>/dev/null | grep '(NEEDED)'
+
+  coverage:
+    name: Coverage Gate (>= 85% lines & regions)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+      - run: >
+          cargo llvm-cov
+          --package sheepcote-proto
+          --package sheepcote-storage
+          --package sheepcote-runtime
+          --lcov --output-path lcov.info
+          --fail-under-lines 85
+          --fail-under-regions 85
+
+  cross-os-matrix:
+    name: Cross-OS Parity (Windows Hub <-> Linux Worker)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Cross-OS Parity Suite
+        env:
+          SHEEPCOTE_TEST_HUB_SSH_ADDR: ${{ vars.SHEEPCOTE_TEST_HUB_SSH_ADDR }}
+          SHEEPCOTE_TEST_HUB_WS_ADDR: ${{ vars.SHEEPCOTE_TEST_HUB_WS_ADDR }}
+          SHEEPCOTE_TEST_HUB_SSH_FINGERPRINT: ${{ vars.SHEEPCOTE_TEST_HUB_SSH_FINGERPRINT }}
+          SHEEPCOTE_TEST_HUB_TLS_FINGERPRINT: ${{ vars.SHEEPCOTE_TEST_HUB_TLS_FINGERPRINT }}
+          SHEEPCOTE_TEST_TOKEN: ${{ secrets.SHEEPCOTE_TEST_TOKEN }}
+          SHEEPCOTE_TEST_ADMIN_TOKEN: ${{ secrets.SHEEPCOTE_TEST_ADMIN_TOKEN }}
+        run: cargo test --test parity_suite -- --nocapture

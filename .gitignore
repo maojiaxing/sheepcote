@@ -1,0 +1,10 @@
+# Rust build artifacts
+/target/
+
+# Local runtime state, credentials, and generated keys
+/state/
+
+# Local environment files
+.env
+.env.*
+!.env.example

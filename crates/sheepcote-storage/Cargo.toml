@@ -1,0 +1,28 @@
+[package]
+name = "sheepcote-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+hex = { workspace = true }
+redb = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sheepcote-proto = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["rt", "sync", "time", "fs"] }
+ulid = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+tempfile = { workspace = true }
+tokio = { version = "1", features = ["full"] }
+
+[[bench]]
+name = "group_commit"
+harness = false

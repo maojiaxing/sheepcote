@@ -1,0 +1,40 @@
+[package]
+name = "sheepcote-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+dunce = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sheepcote-core = { workspace = true }
+sheepcote-proto = { workspace = true }
+sheepcote-storage = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+ulid = { workspace = true }
+vte = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+# Ensure rustix 0.38 enables `std` so `alacritty_terminal 0.24` / `rustix-openpty` unify with std::os::fd::OwnedFd
+rustix = { version = "0.38", features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

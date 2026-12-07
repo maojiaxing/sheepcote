@@ -1,0 +1,27 @@
+[package]
+name = "sheepcote-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sheepcote-proto = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["io-util", "net", "sync", "time", "fs"] }
+tokio-util = { version = "0.7", default-features = false, features = ["codec"] }
+toml = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

@@ -1,0 +1,127 @@
+# sheepcote configuration reference
+#
+# Reload semantics:
+#   [RELOADABLE]  Applied dynamically via `system.reload` RPC (or POSIX SIGHUP)
+#   [RESTART]     Requires process restart to take effect
+
+[hub]
+# [RESTART] Process role: "hub" (Hub only) or "standalone" (Hub + in-process "local" Worker)
+role = "hub"
+
+# [RESTART] Embedded russh SSH listener address (non-privileged port)
+ssh_listen = "127.0.0.1:2222"
+
+# [RESTART] Embedded HTTP/WS or HTTPS/WSS listener address
+http_listen = "127.0.0.1:8443"
+
+# [RESTART] Set both PEM paths to enable HTTPS/WSS. If both are omitted, use HTTP/WS.
+# tls_cert = "./certs/hub.crt"
+# tls_key = "./certs/hub.key"
+
+# [RESTART] Permit plaintext HTTP/WS on a non-loopback address (e.g. behind a TLS proxy).
+# Bearer tokens and traffic are unencrypted on this listener.
+# allow_insecure_http = false
+
+# [RESTART] Optional CA PEM for mTLS client certificate verification
+# mtls_ca = "./certs/client-ca.crt"
+
+# [RESTART] Persistent Ed25519 SSH host key path (auto-generated if absent)
+ssh_host_key = "./state/hub_ssh_host_ed25519"
+
+# [RESTART] Hub persistent state directory (state.redb, blobs/, staging/, audit/, run/)
+state_dir = "./state/sheepcote/hub"
+
+# [RELOADABLE] Per-session concurrency limits (2-tier isolation; system.ping bypasses both)
+immediate_concurrency_per_session = 64
+long_wait_concurrency_per_session = 16
+
+# [RELOADABLE] Per-principal RPC rate limit (requests per minute)
+rpc_rate_limit_per_principal_min = 600
+
+# [RELOADABLE] Agent heartbeat offline timeout in seconds
+agent_heartbeat_timeout_s = 45
+
+# [RESTART] Group commit actor max batch size
+group_commit_max_batch = 64
+
+# [RELOADABLE] Hub global relay buffer hard cap (e.g. "128MiB"; 256KiB reserved per active relay channel)
+global_relay_buffer_limit = "128MiB"
+
+# [RESTART] EventBus in-memory ring buffer capacity (entries, <= 32 MiB)
+event_bus_ring_capacity = 16384
+
+# [RELOADABLE] Total disk blob quota (e.g. "10GiB")
+total_blobs_quota = "10GiB"
+
+# [RELOADABLE] Single blob max size (e.g. "256MiB")
+max_blob_size = "256MiB"
+
+# [RELOADABLE] Inbox lease & circuit-breaker defaults
+inbox_delivery_lease_s = 30
+inbox_ack_lease_s = 60
+inbox_max_hold_extend_s = 300
+inbox_max_hold_total_s = 86400
+inbox_max_retries = 5
+inbox_max_releases = 30
+inbox_release_base_backoff_s = 10
+inbox_release_max_backoff_s = 300
+inbox_max_hops = 10
+inbox_max_fanout = 5
+inbox_send_rate_per_agent_min = 60
+inbox_send_rate_per_principal_min = 200
+inbox_archive_retention_days = 30
+store_tombstone_retention_days = 7
+idempotency_ttl_hours = 24
+
+# [BOOTSTRAP-ONLY] Loaded ONLY on first start when redb `principals` table is empty.
+# Subsequent edits are NOT reloaded by `system.reload`; manage live principals via
+# `system.principal_upsert` / `system.principal_revoke` or `sheepcote principal ...`.
+[[hub.bootstrap_principals]]
+id = "admin-bootstrap"
+roles = ["admin"]
+pubkey_fingerprints = []
+cert_sha256_fingerprints = []
+# SHA-256 hex of 32-byte random bearer token
+token_hashes = []
+allowed_methods = ["*"]
+allowed_machines = ["*"]
+
+[hub.bootstrap_principals.allowed_namespaces]
+"*" = "read_write"
+
+[worker]
+# [RESTART] Worker state directory (node_identity.key, node_token.json, staging/, audit/, run/)
+state_dir = "./state/sheepcote/worker"
+
+# [RELOADABLE] Hard local sandbox filesystem roots (enforced even against a compromised Hub)
+machine_allowed_roots = ["/tmp/sheepcote-work"]
+
+# [RELOADABLE] Hard local sandbox command prefix allowlist (empty list denies all exec/terminal.run)
+allowed_exec_prefixes = [
+    ["sh"],
+    ["bash"],
+    ["git"],
+    ["cargo"],
+]
+
+# [RELOADABLE] Environment variable prefixes stripped before spawning PTYs or exec processes
+strip_env_prefixes = ["SHEEPCOTE_"]
+
+# [RELOADABLE] Seconds of human idle before releasing uncommitted draft lock on terminal.send
+draft_idle_timeout_s = 60
+
+# [RELOADABLE] Terminal VT scrollback lines
+vt_scrollback_lines = 2000
+
+# [RESTART] Holder per-terminal ring buffer size (e.g. "2MiB")
+holder_ring_buffer = "2MiB"
+
+# [RELOADABLE] Core per-observer attach backlog limit before full-screen ANSI snapshot redraw
+attach_backlog_limit = "4MiB"
+
+# [RELOADABLE] Maximum concurrent terminals per Worker node
+max_terminals_per_node = 32
+
+# [RELOADABLE] Per-terminal and per-node staging upload quotas
+terminal_staging_quota = "256MiB"
+node_staging_quota = "1GiB"

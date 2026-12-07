@@ -1,0 +1,525 @@
+use bytes::{BufMut, BytesMut};
+use serde_json::json;
+use sheepcote_proto::frame::{
+    ClosePayload, FactsPayload, FocusState, Frame, FrameCodec, FrameError, FrameKind,
+    DECODE_RESERVE_CAP, MAX_CH0_FRAME_LEN, MAX_STREAM_FRAME_LEN,
+};
+use sheepcote_proto::methods::{FeatureFlag, HelloParams};
+use sheepcote_proto::openrpc::{generate_openrpc_document, schema_is_backward_compatible};
+use sheepcote_proto::rpc::{
+    canonical_params_bytes, ErrorKind, RpcError, RpcId, RpcMessage, RpcRequest, RpcResponse,
+};
+use std::path::PathBuf;
+use tokio_util::codec::{Decoder, Encoder};
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+#[test]
+fn schema_is_fresh() {
+    let doc = generate_openrpc_document();
+    let pretty = serde_json::to_string_pretty(&doc).unwrap() + "\n";
+    let schema_path = workspace_root().join("schema").join("current.openrpc.json");
+
+    if std::env::var("UPDATE_SCHEMA").as_deref() == Ok("1") {
+        if let Some(parent) = schema_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&schema_path, &pretty).unwrap();
+        return;
+    }
+
+    let on_disk = std::fs::read_to_string(&schema_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read {}: {e}. Run `UPDATE_SCHEMA=1 cargo test -p sheepcote-proto --test schema_guard`",
+            schema_path.display()
+        )
+    });
+    assert_eq!(
+        on_disk, pretty,
+        "schema/current.openrpc.json is stale; regenerate with UPDATE_SCHEMA=1"
+    );
+}
+
+#[test]
+fn schema_backward_compatibility_guard() {
+    let released_path = workspace_root()
+        .join("schema")
+        .join("released.openrpc.json");
+    let current = generate_openrpc_document();
+
+    // Verify self-compatibility and negative detection regardless of whether released exists yet.
+    assert!(schema_is_backward_compatible(&current, &current).is_ok());
+
+    let mut broken = current.clone();
+    broken
+        .get_mut("methods")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .retain(|m| m.get("name").and_then(|v| v.as_str()) != Some("system.ping"));
+    let errs = schema_is_backward_compatible(&current, &broken).unwrap_err();
+    assert!(errs.iter().any(|e| e.contains("system.ping")));
+
+    if !released_path.exists() {
+        // Pre-v1.0: skip released check until schema/released.openrpc.json is frozen.
+        return;
+    }
+    let released: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&released_path).unwrap()).unwrap();
+    schema_is_backward_compatible(&released, &current)
+        .expect("breaking schema change against schema/released.openrpc.json");
+}
+
+#[test]
+fn strict_jsonrpc_and_meta_nesting() {
+    // Valid strict request with params._meta
+    let raw = br#"{
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "inbox.send",
+        "params": {
+            "_meta": {
+                "idempotency_key": "idem-1",
+                "trace_id": "tr-1",
+                "custom_ext": "v1x-placeholder"
+            },
+            "payload": {"b": 1, "a": 2}
+        }
+    }"#;
+    let msg = RpcMessage::parse_slice(raw).unwrap();
+    let RpcMessage::Request(req) = msg else {
+        panic!("expected request");
+    };
+    let meta = req.extract_meta().unwrap().unwrap();
+    assert_eq!(meta.idempotency_key.as_deref(), Some("idem-1"));
+    assert_eq!(meta.trace_id.as_deref(), Some("tr-1"));
+    assert_eq!(
+        meta.extra.get("custom_ext"),
+        Some(&json!("v1x-placeholder"))
+    );
+
+    // Top-level unknown field (e.g., top-level idempotency_key) must be rejected.
+    let bad_top = br#"{
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "system.ping",
+        "idempotency_key": "forbidden-here",
+        "params": {}
+    }"#;
+    assert!(RpcMessage::parse_slice(bad_top).is_err());
+
+    // Batch arrays must be rejected.
+    let batch = br#"[{"jsonrpc":"2.0","id":1,"method":"system.ping","params":{}}]"#;
+    assert!(RpcMessage::parse_slice(batch).is_err());
+
+    // Canonical parameter hashing ignores _meta and sorts keys deterministically.
+    let p1 = json!({"_meta": {"trace_id": "a"}, "z": 1, "a": {"y": 2, "x": 3}});
+    let p2 = json!({"_meta": {"trace_id": "b"}, "a": {"x": 3, "y": 2}, "z": 1});
+    assert_eq!(canonical_params_bytes(&p1), canonical_params_bytes(&p2));
+}
+
+#[test]
+fn herdr_core_compat_aliases_and_open_enums() {
+    // HelloParams.framed alias
+    let h: HelloParams = serde_json::from_value(json!({
+        "framed": true,
+        "features": ["automatic_input", "future_ext_flag"]
+    }))
+    .unwrap();
+    assert!(h.wants_framed());
+    assert!(h
+        .features
+        .contains(&FeatureFlag::Unknown("future_ext_flag".to_string())));
+
+    // server.status is registered in OpenRPC doc
+    let doc = generate_openrpc_document();
+    let names: Vec<&str> = doc["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert!(names.contains(&"server.status"));
+    assert!(names.contains(&"system.status"));
+    assert!(names.contains(&"rpc.discover"));
+
+    // Open ErrorKind deserialization & -32099 fallback
+    let unknown_kind: ErrorKind = serde_json::from_str("\"brand_new_future_err\"").unwrap();
+    assert_eq!(
+        unknown_kind,
+        ErrorKind::Unknown("brand_new_future_err".to_string())
+    );
+    assert_eq!(unknown_kind.rpc_code(), -32099);
+
+    let err = RpcError::from_kind(ErrorKind::Busy, "human typing").with_retry_after(2500);
+    assert_eq!(err.code, -32006);
+    assert_eq!(err.data.as_ref().unwrap().retry_after_ms, Some(2500));
+
+    let resp = RpcResponse::err(Some(RpcId::Number(1)), err);
+    let encoded = RpcMessage::Response(resp.clone()).to_vec().unwrap();
+    assert_eq!(
+        RpcMessage::parse_slice(&encoded).unwrap(),
+        RpcMessage::Response(resp)
+    );
+}
+
+#[test]
+fn frame_codec_roundtrip_dos_bounds_and_truncated_eof() {
+    let mut codec = FrameCodec::new();
+    let mut buf = BytesMut::new();
+
+    let frames = vec![
+        Frame::data(
+            0,
+            br#"{"jsonrpc":"2.0","id":1,"method":"system.ping"}"#.as_slice(),
+        ),
+        Frame::credit(3, 65536),
+        Frame::close(
+            3,
+            Some(&ClosePayload {
+                code: Some(0),
+                reason: Some("ok".to_string()),
+                exit_code: Some(0),
+                signal: None,
+                sha256: Some("abc".to_string()),
+            }),
+        )
+        .unwrap(),
+        Frame::resize(5, 120, 40),
+        Frame::focus(5, FocusState::Gained),
+        Frame::facts(
+            5,
+            &FactsPayload {
+                cols: Some(120),
+                rows: Some(40),
+                color_depth: Some(24),
+                readonly: Some(true),
+            },
+        )
+        .unwrap(),
+        Frame::automatic_input(5, b"\x1b[1;2R".as_slice()),
+        Frame::stderr(7, b"stderr bytes".as_slice()),
+    ];
+
+    for f in &frames {
+        codec.encode(f.clone(), &mut buf).unwrap();
+    }
+
+    for expected in &frames {
+        let got = codec.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(&got, expected);
+    }
+    assert!(codec.decode_eof(&mut buf).unwrap().is_none());
+
+    // Verify control payload parsers
+    assert_eq!(frames[1].parse_credit().unwrap(), 65536);
+    assert_eq!(frames[2].parse_close().unwrap().unwrap().exit_code, Some(0));
+    assert_eq!(frames[3].parse_resize().unwrap(), (120, 40));
+    assert_eq!(frames[4].parse_focus().unwrap(), FocusState::Gained);
+    assert_eq!(frames[5].parse_facts().unwrap().readonly, Some(true));
+
+    // Anti-DoS: declaring a 2 MiB Ch 0 frame with only 9 bytes received must NOT reserve 2 MiB
+    let mut dos_buf = BytesMut::with_capacity(16);
+    dos_buf.put_u32_le(0);
+    dos_buf.put_u8(FrameKind::Data as u8);
+    dos_buf.put_u32_le(MAX_CH0_FRAME_LEN as u32);
+    assert!(codec.decode(&mut dos_buf).unwrap().is_none());
+    assert!(
+        dos_buf.capacity() <= DECODE_RESERVE_CAP + 64,
+        "excessive pre-allocation: {}",
+        dos_buf.capacity()
+    );
+
+    // Truncated trailing frame at EOF must error
+    let err = codec.decode_eof(&mut dos_buf).unwrap_err();
+    assert!(matches!(err, FrameError::TruncatedFrame { remaining: 9 }));
+
+    // Oversized Ch >= 1 frame must be rejected
+    let mut big_stream = BytesMut::new();
+    big_stream.put_u32_le(1);
+    big_stream.put_u8(FrameKind::Data as u8);
+    big_stream.put_u32_le((MAX_STREAM_FRAME_LEN + 1) as u32);
+    assert!(matches!(
+        codec.decode(&mut big_stream).unwrap_err(),
+        FrameError::FrameTooLarge { channel: 1, .. }
+    ));
+
+    // Verify RpcRequest::ensure_trace_id
+    let mut req = RpcRequest::new(RpcId::String("r1".into()), "system.ping", json!({}));
+    req.ensure_trace_id("01JTEST");
+    assert_eq!(
+        req.extract_meta().unwrap().unwrap().trace_id.as_deref(),
+        Some("01JTEST")
+    );
+}
+
+#[test]
+fn proto_methods_errors_and_frame_edge_cases() {
+    use sheepcote_proto::methods::*;
+    use sheepcote_proto::rpc::{strip_meta, RpcNotification};
+
+    // FrameCodec custom limits & errors
+    let mut codec = FrameCodec::with_limits(16, 8, 8);
+    assert!(matches!(
+        FrameKind::from_u8(255),
+        Err(FrameError::UnknownKind(255))
+    ));
+    assert!(FrameKind::Credit.is_control());
+    assert!(FrameKind::Close.is_control());
+    assert!(FrameKind::Resize.is_control());
+    assert!(FrameKind::Focus.is_control());
+    assert!(FrameKind::Facts.is_control());
+    assert!(!FrameKind::Data.is_control());
+    assert!(!FrameKind::Stderr.is_control());
+    assert!(!FrameKind::AutomaticInput.is_control());
+
+    let mut bad_enc = BytesMut::new();
+    assert!(matches!(
+        codec.encode(Frame::data(0, vec![0u8; 32]), &mut bad_enc),
+        Err(FrameError::FrameTooLarge { channel: 0, .. })
+    ));
+    assert!(matches!(
+        codec.encode(Frame::data(2, vec![0u8; 16]), &mut bad_enc),
+        Err(FrameError::FrameTooLarge { channel: 2, .. })
+    ));
+
+    // Parser error paths for Credit, Close, Resize, Focus, Facts
+    let bad_credit = Frame::new(1, FrameKind::Credit, vec![1u8, 2]);
+    assert!(bad_credit.parse_credit().is_err());
+    let empty_close = Frame::close(1, None).unwrap();
+    assert!(empty_close.parse_close().unwrap().is_none());
+    let bad_close = Frame::new(1, FrameKind::Close, b"{bad".as_slice());
+    assert!(bad_close.parse_close().is_err());
+    assert!(Frame::data(1, b"{}".as_slice()).parse_close().is_err());
+    assert!(Frame::data(1, [0u8; 4].as_slice()).parse_resize().is_err());
+    assert!(Frame::resize(1, 80, 24).parse_resize().unwrap() == (80, 24));
+    assert!(Frame::focus(1, FocusState::Lost).parse_focus().unwrap() == FocusState::Lost);
+    assert!(Frame::new(1, FrameKind::Focus, vec![9])
+        .parse_focus()
+        .is_err());
+    assert!(Frame::data(1, vec![0]).parse_focus().is_err());
+    assert!(Frame::data(1, b"{}".as_slice()).parse_facts().is_err());
+    assert!(Frame::new(1, FrameKind::Facts, b"{bad".as_slice())
+        .parse_facts()
+        .is_err());
+
+    // RpcRequest, RpcNotification, RpcResponse, strip_meta, ErrorKind
+    assert_eq!(RpcId::Number(42).to_string(), "42");
+    assert_eq!(RpcId::String("id-1".into()).to_string(), "id-1");
+
+    let mut bad_ver = RpcRequest::new(RpcId::Number(1), "system.ping", json!(null));
+    bad_ver.jsonrpc = "1.0".into();
+    assert!(bad_ver.validate().is_err());
+    let empty_m = RpcRequest::new(RpcId::Number(1), "", json!({}));
+    assert!(empty_m.validate().is_err());
+
+    let mut null_req = RpcRequest::new(RpcId::Number(1), "system.ping", serde_json::Value::Null);
+    null_req.ensure_trace_id("t-1");
+    assert_eq!(
+        null_req
+            .extract_meta()
+            .unwrap()
+            .unwrap()
+            .trace_id
+            .as_deref(),
+        Some("t-1")
+    );
+    // Non-object params skipped gracefully
+    let mut arr_req = RpcRequest::new(RpcId::Number(1), "system.ping", json!([1, 2]));
+    arr_req.ensure_trace_id("t-2");
+    assert_eq!(strip_meta(&serde_json::Value::Null), json!({}));
+    assert_eq!(strip_meta(&json!([1, 2])), json!([1, 2]));
+
+    let mut bad_notif = RpcNotification::new("events.emit", json!({}));
+    assert!(bad_notif.validate().is_ok());
+    bad_notif.jsonrpc = "1.0".into();
+    assert!(bad_notif.validate().is_err());
+
+    // Parse all RpcMessage invalid branches
+    assert!(RpcMessage::parse_slice(b"not json").is_err());
+    assert!(
+        RpcMessage::parse_slice(br#"{"jsonrpc":"2.0","id":1,"method":"a","result":{}}"#).is_err()
+    );
+    assert!(RpcMessage::parse_slice(br#"{"jsonrpc":"2.0"}"#).is_err());
+    assert!(RpcMessage::parse_slice(br#"{"jsonrpc":"1.0","id":1,"result":{}}"#).is_err());
+    let notif_bytes = RpcMessage::Notification(RpcNotification::new("n", json!({"_meta": null})))
+        .to_vec()
+        .unwrap();
+    assert!(matches!(
+        RpcMessage::parse_slice(&notif_bytes).unwrap(),
+        RpcMessage::Notification(_)
+    ));
+
+    // All ErrorKind variants + code-only kind() fallback
+    let all_kinds = [
+        ErrorKind::InvalidParams,
+        ErrorKind::Internal,
+        ErrorKind::NotFound,
+        ErrorKind::Unauthorized,
+        ErrorKind::Forbidden,
+        ErrorKind::Conflict,
+        ErrorKind::Blocked,
+        ErrorKind::Busy,
+        ErrorKind::Unavailable,
+        ErrorKind::UnsupportedMode,
+        ErrorKind::QuotaExceeded,
+        ErrorKind::RateLimited,
+        ErrorKind::Unknown("custom".into()),
+    ];
+    for k in &all_kinds {
+        let s = k.as_str();
+        assert_eq!(&ErrorKind::from_str_open(s), k);
+        let err = RpcError::from_kind(k.clone(), "h").with_details(json!({"k": 1}));
+        assert_eq!(err.kind(), *k);
+        assert!(err.to_string().contains("RPC error"));
+        let _ = k.default_retryable();
+        // Code fallback without data
+        let nodata = RpcError {
+            code: k.rpc_code(),
+            message: "x".into(),
+            data: None,
+        };
+        let _ = nodata.kind();
+    }
+
+    // EventCursor, EventScope, EventPayload, InboxState, FeatureFlag, PrincipalRecord, clamp_list_limit
+    let cur = EventCursor::parse_sse_id("ep_123:42").unwrap();
+    assert_eq!(cur.epoch_id, "ep_123");
+    assert_eq!(cur.seq, 42);
+    assert_eq!(cur.to_sse_id(), "ep_123:42");
+    assert!(EventCursor::parse_sse_id(":42").is_none());
+    assert!(EventCursor::parse_sse_id("nocolon").is_none());
+    assert!(EventCursor::parse_sse_id("ep:nan").is_none());
+
+    for s in EventScope::ALL {
+        let txt = match s {
+            EventScope::Terminal => "terminal",
+            EventScope::Agent => "agent",
+            EventScope::Inbox => "inbox",
+            EventScope::Store => "store",
+            EventScope::Machine => "machine",
+        };
+        assert_eq!(EventScope::from_str_opt(txt), Some(s));
+    }
+    assert!(EventScope::from_str_opt("unknown").is_none());
+
+    let payloads = [
+        EventPayload::TerminalStatusChanged {
+            machine_id: "m".into(),
+            terminal_id: "t".into(),
+            status: TerminalStatus::Working,
+            turn: 1,
+        },
+        EventPayload::TerminalExited {
+            machine_id: "m".into(),
+            terminal_id: "t".into(),
+            exit_code: Some(0),
+            signal: None,
+        },
+        EventPayload::AgentPresenceChanged {
+            agent_id: "a".into(),
+            presence: AgentPresence::Online,
+            machine_id: None,
+        },
+        EventPayload::InboxStateChanged {
+            msg_id: "m".into(),
+            thread_id: None,
+            agent_id: "a".into(),
+            state: InboxState::Delivered,
+            reason: None,
+        },
+        EventPayload::InboxCancelRequested {
+            msg_id: "m".into(),
+            agent_id: "a".into(),
+        },
+        EventPayload::StoreUpdated {
+            namespace: "n".into(),
+            key: "k".into(),
+            version: 1,
+            sha256: "s".into(),
+        },
+        EventPayload::StoreDeleted {
+            namespace: "n".into(),
+            key: "k".into(),
+            version: 2,
+        },
+        EventPayload::MachineConnectionChanged {
+            machine_id: "m".into(),
+            online: true,
+        },
+        EventPayload::ResyncRequired {
+            new_epoch_id: "ep".into(),
+            current_seq: 1,
+            dropped_count: 2,
+            affected_scopes: vec![EventScope::Inbox],
+        },
+    ];
+    for p in &payloads {
+        let _ = p.scope();
+    }
+
+    for i in 0..=6u8 {
+        if let Some(st) = InboxState::from_u8(i) {
+            assert_eq!(st.as_u8(), i);
+            let _ = st.is_terminal();
+            let _ = st.is_leased();
+        }
+    }
+
+    let flags = [
+        FeatureFlag::FramedBinary,
+        FeatureFlag::AutomaticInput,
+        FeatureFlag::ResizeNotifications,
+        FeatureFlag::LongPoll,
+        FeatureFlag::Idempotency,
+        FeatureFlag::ReverseTunnel,
+        FeatureFlag::ExecStderrFrame,
+        FeatureFlag::Unknown("x".into()),
+    ];
+    for f in &flags {
+        assert_eq!(&FeatureFlag::from_str_open(f.as_str()), f);
+    }
+
+    assert!(NamespaceAccess::Read.allows_read());
+    assert!(!NamespaceAccess::Read.allows_write());
+    assert!(!NamespaceAccess::Write.allows_read());
+    assert!(NamespaceAccess::Write.allows_write());
+    assert!(NamespaceAccess::ReadWrite.allows_read());
+    assert!(NamespaceAccess::ReadWrite.allows_write());
+
+    let p = PrincipalRecord::local_admin();
+    assert!(p.is_admin());
+    assert!(!p.is_node());
+    let mut node = PrincipalRecord {
+        id: "n".into(),
+        roles: vec!["node".into()],
+        token_hashes: vec!["h1".into()],
+        ..Default::default()
+    };
+    assert!(node.is_node());
+    assert_eq!(node.redacted().token_hashes, vec!["[REDACTED]"]);
+    node.roles.clear();
+    assert!(!node.is_admin());
+
+    assert_eq!(clamp_list_limit(None), DEFAULT_LIST_LIMIT as usize);
+    assert_eq!(clamp_list_limit(Some(0)), 1);
+    assert_eq!(clamp_list_limit(Some(999)), MAX_LIST_LIMIT as usize);
+
+    for (s, st) in [
+        ("idle", Some(TerminalStatus::Idle)),
+        ("working", Some(TerminalStatus::Working)),
+        ("done", Some(TerminalStatus::Done)),
+        ("blocked", Some(TerminalStatus::Blocked)),
+        ("error", Some(TerminalStatus::Error)),
+        ("unknown", None),
+    ] {
+        assert_eq!(TerminalStatus::from_osc_str(s), st);
+    }
+}
