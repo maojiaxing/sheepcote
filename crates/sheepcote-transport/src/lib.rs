@@ -2,6 +2,7 @@
 //!
 //! Strictly depends only on `sheepcote-proto` and `sheepcote-core`.
 
+pub mod herdr;
 pub mod http;
 pub mod ssh;
 

@@ -1886,7 +1886,11 @@ fn execute_single_in_tx(
                             "version conflict: expected {exp_v}, actual {}",
                             existing.version
                         ),
-                    ));
+                    )
+                    .with_details(serde_json::json!({
+                        "expected_version": exp_v,
+                        "current_version": existing.version,
+                    })));
                 }
             }
 
@@ -2501,7 +2505,11 @@ fn upsert_store_meta_in_tx(
             return Err(RpcError::from_kind(
                 ErrorKind::Conflict,
                 format!("version conflict: expected {exp_v}, actual {effective}"),
-            ));
+            )
+            .with_details(serde_json::json!({
+                "expected_version": exp_v,
+                "current_version": effective,
+            })));
         }
     }
 

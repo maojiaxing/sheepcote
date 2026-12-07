@@ -2,6 +2,7 @@ pub mod config;
 pub mod connect;
 pub mod core;
 pub mod debug;
+pub mod herdr;
 pub mod holder;
 pub mod hub;
 pub mod principal;
@@ -47,6 +48,10 @@ pub enum Command {
     Debug(debug::DebugArgs),
     /// Print the generated OpenRPC 1.x JSON specification
     Schema(schema::SchemaArgs),
+    /// Bridge stdin/stdout to the local herdr-core compat socket (for `ssh <host> hc connect`)
+    HerdrConnect(herdr::HerdrConnectArgs),
+    /// Query and print the herdr-core compatible OpenRPC schema (for `hc schema`)
+    HerdrSchema(herdr::HerdrSchemaArgs),
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
@@ -60,5 +65,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Token(args) => principal::run_token(cli.config.as_deref(), args).await,
         Command::Debug(args) => debug::run(args).await,
         Command::Schema(args) => schema::run(args),
+        Command::HerdrConnect(args) => herdr::run_connect(cli.config.as_deref(), args).await,
+        Command::HerdrSchema(args) => herdr::run_schema(cli.config.as_deref(), args).await,
     }
 }

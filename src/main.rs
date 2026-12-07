@@ -15,7 +15,11 @@ async fn main() -> Result<()> {
         cli::Command::Connect(c) if c.stdio
     ) || matches!(
         &cli_args.command,
-        cli::Command::Schema(_) | cli::Command::Debug(_) | cli::Command::Rpc(_)
+        cli::Command::Schema(_)
+            | cli::Command::Debug(_)
+            | cli::Command::Rpc(_)
+            | cli::Command::HerdrConnect(_)
+            | cli::Command::HerdrSchema(_)
     );
 
     if !quiet_stdout {

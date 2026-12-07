@@ -7606,6 +7606,25 @@
                   "machine"
                 ],
                 "type": "string"
+              },
+              "StoreEventFilter": {
+                "description": "Optional filter limiting `StoreUpdated` / `StoreDeleted` events to a specific `namespace` and optional key patterns (exact match or trailing `*` prefix wildcard).",
+                "properties": {
+                  "key_prefixes": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "namespace": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "namespace"
+                ],
+                "type": "object"
               }
             },
             "properties": {
@@ -7626,6 +7645,16 @@
                 "type": [
                   "array",
                   "null"
+                ]
+              },
+              "store_filter": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/StoreEventFilter"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               }
             },
@@ -7705,6 +7734,36 @@
                   "seq"
                 ],
                 "type": "object"
+              },
+              "EventScope": {
+                "description": "Top-level event subscription scopes (at most 5).",
+                "enum": [
+                  "terminal",
+                  "agent",
+                  "inbox",
+                  "store",
+                  "machine"
+                ],
+                "type": "string"
+              },
+              "StoreEventFilter": {
+                "description": "Optional filter limiting `StoreUpdated` / `StoreDeleted` events to a specific `namespace` and optional key patterns (exact match or trailing `*` prefix wildcard).",
+                "properties": {
+                  "key_prefixes": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "namespace": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "namespace"
+                ],
+                "type": "object"
               }
             },
             "properties": {
@@ -7724,6 +7783,25 @@
                 "type": [
                   "integer",
                   "null"
+                ]
+              },
+              "scopes": {
+                "items": {
+                  "$ref": "#/definitions/EventScope"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "store_filter": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/StoreEventFilter"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "wait_ms": {

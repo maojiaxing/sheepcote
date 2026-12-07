@@ -174,12 +174,45 @@ pub struct EventEnvelope {
     pub payload: EventPayload,
 }
 
+/// Optional filter limiting `StoreUpdated` / `StoreDeleted` events to a specific
+/// `namespace` and optional key patterns (exact match or trailing `*` prefix wildcard).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreEventFilter {
+    pub namespace: String,
+    #[serde(default)]
+    pub key_prefixes: Vec<String>,
+}
+
+impl StoreEventFilter {
+    /// Returns true if `(namespace, key)` matches this filter.
+    /// An empty `key_prefixes` matches every key in `namespace`.
+    pub fn matches(&self, namespace: &str, key: &str) -> bool {
+        if self.namespace != namespace {
+            return false;
+        }
+        if self.key_prefixes.is_empty() {
+            return true;
+        }
+        self.key_prefixes.iter().any(|pat| {
+            if pat == "*" {
+                true
+            } else if let Some(prefix) = pat.strip_suffix('*') {
+                key.starts_with(prefix)
+            } else {
+                key == pat
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EventsSubscribeParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<EventCursor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<EventScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_filter: Option<StoreEventFilter>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -195,6 +228,10 @@ pub struct EventsPollParams {
     pub wait_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<EventScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_filter: Option<StoreEventFilter>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -207,4 +244,30 @@ pub struct EventsPollResult {
 pub struct EventsEmitParams {
     pub machine_id: String,
     pub event: WorkerEvent,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_event_filter_matches_exact_prefix_wildcard_and_namespace() {
+        let f = StoreEventFilter {
+            namespace: "herdr_doc".into(),
+            key_prefixes: vec!["layout".into(), "ws.*".into()],
+        };
+        assert!(f.matches("herdr_doc", "layout"));
+        assert!(f.matches("herdr_doc", "ws.main"));
+        assert!(f.matches("herdr_doc", "ws."));
+        assert!(!f.matches("herdr_doc", "layout2"));
+        assert!(!f.matches("herdr_doc", "other"));
+        assert!(!f.matches("other_ns", "layout"));
+
+        let all_in_ns = StoreEventFilter {
+            namespace: "herdr_doc".into(),
+            key_prefixes: vec![],
+        };
+        assert!(all_in_ns.matches("herdr_doc", "anything"));
+        assert!(!all_in_ns.matches("other", "anything"));
+    }
 }

@@ -51,6 +51,8 @@ pub struct SheepcoteConfig {
     pub hub: HubConfig,
     #[serde(default)]
     pub worker: WorkerConfig,
+    #[serde(default)]
+    pub herdr: HerdrCompatConfig,
 }
 
 impl SheepcoteConfig {
@@ -68,6 +70,54 @@ impl SheepcoteConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.hub.validate()?;
         self.worker.validate()?;
+        self.herdr.validate()?;
+        Ok(())
+    }
+}
+
+/// `[herdr]` section configuration (`herdr-core` compatible local Socket / Named Pipe endpoint).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HerdrCompatConfig {
+    pub enabled: bool,
+    pub session: String,
+    pub socket_path: Option<PathBuf>,
+    pub principal_id: Option<String>,
+    pub max_stream_chunk_len: usize,
+}
+
+impl Default for HerdrCompatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            session: "default".to_string(),
+            socket_path: None,
+            principal_id: None,
+            max_stream_chunk_len: sheepcote_proto::frame::MAX_STREAM_FRAME_LEN,
+        }
+    }
+}
+
+impl HerdrCompatConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.session.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "herdr.session must not be empty".to_string(),
+            ));
+        }
+        if self.session.contains('/') || self.session.contains('\\') || self.session.contains("..") {
+            return Err(ConfigError::Validation(
+                "herdr.session must not contain path separators or '..'".to_string(),
+            ));
+        }
+        if self.max_stream_chunk_len == 0
+            || self.max_stream_chunk_len > sheepcote_proto::frame::MAX_STREAM_FRAME_LEN
+        {
+            return Err(ConfigError::Validation(format!(
+                "herdr.max_stream_chunk_len must be in 1..={}",
+                sheepcote_proto::frame::MAX_STREAM_FRAME_LEN
+            )));
+        }
         Ok(())
     }
 }
@@ -367,5 +417,41 @@ mtls_ca = "ca.pem"
         .unwrap();
         assert_eq!(cfg.hub.state_dir, PathBuf::from("./state/hub"));
         assert_eq!(cfg.worker.state_dir, PathBuf::from("./state/worker"));
+    }
+
+    #[test]
+    fn herdr_compat_config_defaults_and_validation() {
+        let cfg = SheepcoteConfig::from_toml_str("").unwrap();
+        assert!(!cfg.herdr.enabled);
+        assert_eq!(cfg.herdr.session, "default");
+        assert!(cfg.herdr.socket_path.is_none());
+        assert!(cfg.herdr.principal_id.is_none());
+        assert_eq!(
+            cfg.herdr.max_stream_chunk_len,
+            sheepcote_proto::frame::MAX_STREAM_FRAME_LEN
+        );
+
+        let custom = SheepcoteConfig::from_toml_str(
+            r#"[herdr]
+enabled = true
+session = "sheepcote"
+socket_path = "/tmp/herdr-test.sock"
+principal_id = "local-herdr-custom"
+"#,
+        )
+        .unwrap();
+        assert!(custom.herdr.enabled);
+        assert_eq!(custom.herdr.session, "sheepcote");
+        assert_eq!(
+            custom.herdr.socket_path.as_deref(),
+            Some(std::path::Path::new("/tmp/herdr-test.sock"))
+        );
+        assert_eq!(
+            custom.herdr.principal_id.as_deref(),
+            Some("local-herdr-custom")
+        );
+
+        assert!(SheepcoteConfig::from_toml_str("[herdr]\nsession = \"../bad\"\n").is_err());
+        assert!(SheepcoteConfig::from_toml_str("[herdr]\nmax_stream_chunk_len = 0\n").is_err());
     }
 }

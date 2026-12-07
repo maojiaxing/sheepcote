@@ -8,7 +8,8 @@ use sheepcote_core::ports::{CallContext, EventReceiver, PrincipalRecord};
 use sheepcote_proto::frame::Frame;
 use sheepcote_proto::methods::{
     clamp_list_limit, EventCursor, EventEnvelope, EventPayload, EventScope, EventsEmitParams,
-    EventsPollParams, EventsPollResult, EventsSubscribeParams, EventsSubscribeResult, WorkerEvent,
+    EventsPollParams, EventsPollResult, EventsSubscribeParams, EventsSubscribeResult,
+    StoreEventFilter, WorkerEvent,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use sheepcote_storage::{StorageCommand, StorageHandle};
@@ -150,6 +151,17 @@ impl EventBus {
         }
     }
 
+    fn matches_store_filter(filter: Option<&StoreEventFilter>, payload: &EventPayload) -> bool {
+        let Some(f) = filter else {
+            return true;
+        };
+        match payload {
+            EventPayload::StoreUpdated { namespace, key, .. }
+            | EventPayload::StoreDeleted { namespace, key, .. } => f.matches(namespace, key),
+            _ => true,
+        }
+    }
+
     fn make_resync_envelope(&self, current_seq: u64, dropped_count: u64) -> EventEnvelope {
         EventEnvelope {
             epoch_id: self.epoch_id.clone(),
@@ -172,6 +184,17 @@ impl EventBus {
         principal: PrincipalRecord,
         cursor: Option<EventCursor>,
         scopes: Vec<EventScope>,
+    ) -> EventReceiver {
+        self.subscribe_filtered(principal, cursor, scopes, None)
+    }
+
+    /// Creates a filtered live event stream with an optional `StoreEventFilter`.
+    pub fn subscribe_filtered(
+        &self,
+        principal: PrincipalRecord,
+        cursor: Option<EventCursor>,
+        scopes: Vec<EventScope>,
+        store_filter: Option<StoreEventFilter>,
     ) -> EventReceiver {
         let mut brx = self.tx.subscribe();
         let initial_events: Vec<EventEnvelope> = {
@@ -199,6 +222,10 @@ impl EventBus {
                             .map(|e| e.envelope.clone())
                             .filter(|e| {
                                 Self::matches_scopes(&scopes, &e.payload)
+                                    && Self::matches_store_filter(
+                                        store_filter.as_ref(),
+                                        &e.payload,
+                                    )
                                     && self.is_visible(&principal, &e.payload)
                             })
                             .collect()
@@ -229,6 +256,7 @@ impl EventBus {
                         }
                         last_sent_seq = env.seq;
                         if Self::matches_scopes(&scopes, &env.payload)
+                            && Self::matches_store_filter(store_filter.as_ref(), &env.payload)
                             && bus.is_visible(&principal, &env.payload)
                             && out_tx.send(env).await.is_err()
                         {
@@ -258,7 +286,12 @@ impl EventBus {
         params: EventsSubscribeParams,
     ) -> Result<EventsSubscribeResult, RpcError> {
         let scopes = params.scopes.unwrap_or_else(|| EventScope::ALL.to_vec());
-        let mut rx = self.subscribe(session.principal().clone(), params.cursor, scopes);
+        let mut rx = self.subscribe_filtered(
+            session.principal().clone(),
+            params.cursor,
+            scopes,
+            params.store_filter,
+        );
         let ch = session.alloc_channel();
         let mut inbound_rx = session.register_channel(ch, 16);
         let sess = session.clone();
@@ -304,10 +337,12 @@ impl EventBus {
             wait_ms = wait_ms.min(cap.as_millis() as u64);
         }
 
-        let mut rx = self.subscribe(
+        let scopes = params.scopes.unwrap_or_else(|| EventScope::ALL.to_vec());
+        let mut rx = self.subscribe_filtered(
             ctx.principal.clone(),
             params.cursor,
-            EventScope::ALL.to_vec(),
+            scopes,
+            params.store_filter,
         );
 
         let mut collected = Vec::new();

@@ -1,0 +1,20 @@
+#!/bin/sh
+# herdr-core `hc` compatibility wrapper delegating to `sheepcote`.
+# Install into a non-interactive SSH PATH location (e.g. /usr/local/bin/hc).
+case "$1" in
+  --version)
+    echo "hc 0.1.0-sheepcote"
+    ;;
+  connect)
+    shift
+    exec sheepcote herdr-connect "$@"
+    ;;
+  schema)
+    shift
+    exec sheepcote herdr-schema "$@"
+    ;;
+  *)
+    echo "unsupported hc subcommand on sheepcote compat wrapper: $1" >&2
+    exit 2
+    ;;
+esac

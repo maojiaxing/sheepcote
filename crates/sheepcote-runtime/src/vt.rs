@@ -118,7 +118,11 @@ fn parse_osc_7501_body(body: &[u8]) -> Option<TerminalStatus> {
     let text = std::str::from_utf8(body).ok()?;
     let rest = text.strip_prefix("7501;")?;
     for part in rest.split(';') {
-        if let Some(val) = part.trim().strip_prefix("status=") {
+        let trimmed = part.trim();
+        let val = trimmed
+            .strip_prefix("status=")
+            .or_else(|| trimmed.strip_prefix("state="));
+        if let Some(val) = val {
             if let Some(st) = TerminalStatus::from_osc_str(val.trim()) {
                 return Some(st);
             }
@@ -443,5 +447,15 @@ mod tests {
         vt.handle_stream_gap();
         vt.advance(b"after-gap");
         assert!(vt.read_text(None).contains("after-gap"));
+
+        // `state=` alias compatibility alongside `status=`
+        assert_eq!(
+            vt.advance(b"\x1b]7501;state=working\x1b\\"),
+            Some((TerminalStatus::Working, 1))
+        );
+        assert_eq!(
+            vt.advance(b"\x1b]7501;state=idle\x07"),
+            Some((TerminalStatus::Idle, 2))
+        );
     }
 }

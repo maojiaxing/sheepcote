@@ -125,3 +125,16 @@ max_terminals_per_node = 32
 # [RELOADABLE] Per-terminal and per-node staging upload quotas
 terminal_staging_quota = "256MiB"
 node_staging_quota = "1GiB"
+
+[herdr]
+# [RESTART] Enable the herdr-core compatible local Socket / Named Pipe endpoint (Hub only).
+# Note: To spawn/attach local terminals without specifying a remote machine, run Hub in
+# standalone mode (`hub.role = "standalone"` or `sheepcote hub --with-local-worker`) and
+# configure `[worker]` `allowed_exec_prefixes` and `machine_allowed_roots` (empty denies all).
+enabled = false
+session = "default"
+# Optional explicit socket path (defaults to HC_SOCKET -> XDG runtime/state herdr-core layout)
+# socket_path = "/run/user/1000/herdr-core/default.sock"
+# Audit principal ID for the synthetic OS-user-gated local admin principal (default: "local-herdr")
+# principal_id = "local-herdr"
+

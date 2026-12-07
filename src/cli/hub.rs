@@ -5,6 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use clap::Args;
 use sheepcote_core::config::HubRole;
 use sheepcote_runtime::{HubRuntime, WorkerRuntime};
+use sheepcote_transport::herdr::{serve_herdr, HerdrConfig};
 use sheepcote_transport::http::server::{build_tls_server_config, serve_http, HttpAppState};
 use sheepcote_transport::ssh::server::{
     host_key_fingerprint, load_or_generate_host_key, serve_ssh,
@@ -135,12 +136,35 @@ pub async fn run(config_path: Option<&Path>, args: HubArgs) -> Result<()> {
         }
     });
 
+    // 4. Optional herdr-core compatible local Socket / Named Pipe listener
+    let herdr_task = if cfg.herdr.enabled {
+        if cfg.hub.role != HubRole::Standalone {
+            tracing::warn!(
+                "herdr compat endpoint is enabled on pure Hub (no local worker); \
+                 pass --with-local-worker or set hub.role = \"standalone\" for local terminals"
+            );
+        }
+        let herdr_cfg = HerdrConfig::from_compat_config(&cfg.herdr);
+        let hub_herdr = Arc::clone(&hub);
+        let sd_herdr = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            if let Err(e) =
+                serve_herdr(herdr_cfg, hub_herdr.clone(), hub_herdr, sd_herdr).await
+            {
+                tracing::error!(error = %e, "Hub herdr compat listener exited with error");
+            }
+        }))
+    } else {
+        None
+    };
+
     tracing::info!(
         role = cfg.hub.role.as_str(),
         ssh = %cfg.hub.ssh_listen,
         ssh_fingerprint = %ssh_fp,
         http = %format_args!("{http_scheme}://{http_addr}"),
         state_dir = %cfg.hub.state_dir.display(),
+        herdr_enabled = cfg.herdr.enabled,
         "sheepcote hub started"
     );
 
@@ -148,5 +172,8 @@ pub async fn run(config_path: Option<&Path>, args: HubArgs) -> Result<()> {
     tracing::info!("shutdown signal received; stopping sheepcote hub");
     let _ = shutdown_tx.send(true);
     let _ = tokio::join!(ipc_task, ssh_task, http_task);
+    if let Some(t) = herdr_task {
+        let _ = t.await;
+    }
     Ok(())
 }
