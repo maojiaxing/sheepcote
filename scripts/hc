@@ -1,6 +1,11 @@
 #!/bin/sh
-# herdr-core `hc` compatibility wrapper delegating to `sheepcote`.
-# Install into a non-interactive SSH PATH location (e.g. /usr/local/bin/hc).
+# herdr-core `hc` / `herdr-core` compatibility wrapper delegating to `sheepcote`.
+# Install into a non-interactive SSH PATH location (e.g. /usr/local/bin/hc) and
+# create a `herdr-core` symlink alongside it (required by `hc machine add`, which
+# probes `command -v herdr-core` / `$HOME/.local/bin/herdr-core`):
+#   install -m 755 scripts/hc /usr/local/bin/hc
+#   ln -sf /usr/local/bin/hc /usr/local/bin/herdr-core
+# Ensure `sheepcote` is also on the non-interactive SSH PATH (e.g. /usr/local/bin/sheepcote).
 case "$1" in
   --version)
     echo "hc 0.1.0-sheepcote"

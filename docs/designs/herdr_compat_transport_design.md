@@ -404,9 +404,11 @@ let herdr_task = if cfg.herdr.enabled {
 
 ## 6. 宿主机 `sshd` 接入与安全模型
 
-### 6.1 `hc` Wrapper 部署
+### 6.1 `hc` / `herdr-core` Wrapper 部署
 
-`herdr-app`、`hc machine add` 及编码 Agent 通过 SSH 连接远端时，会探测 `hc --version`（校验输出以 `hc ` 开头）、执行 `hc connect` 或查询 `hc schema`。在目标宿主机非交互 SSH 登录 Shell 可见的路径（如 `/usr/local/bin/hc`）放置以下可执行脚本：
+`herdr-app`、`hc machine add` 及编码 Agent 通过 SSH 连接远端时，会探测 `hc --version`（校验输出以 `hc ` 开头）、执行 `hc connect` / `herdr-core connect` 或查询 `hc schema`。其中 **`hc machine add` 在远端默认查找的是 `herdr-core`**（优先 `command -v herdr-core`，回退 `$HOME/.local/bin/herdr-core`，找不到即报 `has no hc`）。
+
+因此，在目标宿主机非交互 SSH 登录 Shell 可见的路径（如 `/usr/local/bin/hc`）放置以下可执行脚本（仓库内见 `scripts/hc`），并**同时创建 `herdr-core` 软链**：
 
 ```sh
 #!/bin/sh
@@ -427,6 +429,14 @@ case "$1" in
     exit 2
     ;;
 esac
+```
+
+安装与软链命令（确保 `sheepcote` 同样位于非交互 SSH 的 `PATH` 中，或在脚本中改为 `sheepcote` 的绝对路径；若 `sheepcote hub` 使用自定义 `--config`，需在 `herdr-connect` / `herdr-schema` 前透传相同 `--config`）：
+
+```sh
+install -m 755 scripts/hc /usr/local/bin/hc
+ln -sf /usr/local/bin/hc /usr/local/bin/herdr-core
+# 若无 root 权限，也可安装到 $HOME/.local/bin/hc 并软链至 $HOME/.local/bin/herdr-core
 ```
 
 ### 6.2 权限隔离、沙箱边界与共存策略

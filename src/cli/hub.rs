@@ -144,7 +144,8 @@ pub async fn run(config_path: Option<&Path>, args: HubArgs) -> Result<()> {
                  pass --with-local-worker or set hub.role = \"standalone\" for local terminals"
             );
         }
-        let herdr_cfg = HerdrConfig::from_compat_config(&cfg.herdr);
+        let herdr_cfg =
+            HerdrConfig::from_compat_config_with_state_dir(&cfg.herdr, &cfg.hub.state_dir);
         let hub_herdr = Arc::clone(&hub);
         let sd_herdr = shutdown_rx.clone();
         Some(tokio::spawn(async move {

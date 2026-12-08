@@ -11,6 +11,8 @@ use std::collections::{HashMap, VecDeque};
 
 /// Per-upload state held strictly for the duration of an active `terminal.put_*` session.
 pub struct ActiveHerdrUpload {
+    /// Upload ID issued by `HubRuntime` (`filesystem.upload_begin`), used for `upload_finish`/`upload_abort`.
+    pub hub_upload_id: String,
     pub channel: u32,
     pub machine: Option<String>,
     pub hasher: Sha256,
@@ -24,8 +26,9 @@ pub struct ActiveHerdrUpload {
 }
 
 impl ActiveHerdrUpload {
-    pub fn new(channel: u32, machine: Option<String>) -> Self {
+    pub fn new(hub_upload_id: String, channel: u32, machine: Option<String>) -> Self {
         Self {
+            hub_upload_id,
             channel,
             machine,
             hasher: Sha256::new(),
@@ -86,9 +89,21 @@ pub struct HerdrUploadRegistry {
 
 impl HerdrUploadRegistry {
     pub fn register(&mut self, upload_id: String, channel: u32, machine: Option<String>) {
-        self.by_channel.insert(channel, upload_id.clone());
-        self.by_upload_id
-            .insert(upload_id, ActiveHerdrUpload::new(channel, machine));
+        self.register_aliased(upload_id.clone(), upload_id, channel, machine);
+    }
+
+    pub fn register_aliased(
+        &mut self,
+        client_id: String,
+        hub_upload_id: String,
+        channel: u32,
+        machine: Option<String>,
+    ) {
+        self.by_channel.insert(channel, client_id.clone());
+        self.by_upload_id.insert(
+            client_id,
+            ActiveHerdrUpload::new(hub_upload_id, channel, machine),
+        );
     }
 
     pub fn is_upload_channel(&self, channel: u32) -> bool {

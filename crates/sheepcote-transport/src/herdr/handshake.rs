@@ -75,14 +75,16 @@ where
 
                         let hub_resp = dispatcher.dispatch(&ctx, fwd).await;
                         let ok = hub_resp.error.is_none();
-                        let out_val = translate_response(hub_resp, kind, None);
+                        let out_val =
+                            translate_response(hub_resp, kind, None, &cfg.core_id, &cfg.core_name);
                         write_ndjson(&mut stream, &out_val).await?;
 
                         if wants_framed && ok {
                             let prefixed = PrefixedStream::new(buf, stream);
-                            let transport = Box::new(HerdrFramedTransport::new(
+                            let transport = Box::new(HerdrFramedTransport::with_context(
                                 prefixed,
-                                cfg.max_stream_chunk_len,
+                                cfg.clone(),
+                                Some(Arc::clone(&dispatcher)),
                             ));
                             acceptor
                                 .accept_session(cfg.local_principal, transport)

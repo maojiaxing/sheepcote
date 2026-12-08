@@ -389,10 +389,14 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
         .expect("timeout awaiting Ch 0 message")
     }
 
-    // Expect events.subscribe response (id = 2)
+    // Expect events.subscribe response (id = 2) with upstream { channel, seq, terminals }
     let sub_resp = recv_ch0(&mut frame_r).await;
     assert_eq!(sub_resp["id"], 2);
     assert_eq!(sub_resp["result"]["subscribed"], true);
+    let event_ch = sub_resp["result"]["channel"].as_u64().unwrap() as u32;
+    assert!(event_ch >= 1);
+    assert!(sub_resp["result"]["seq"].as_u64().is_some());
+    assert!(sub_resp["result"]["terminals"].is_array());
 
     // Trigger doc.set on matching ("layout", "ws.main") and non-matching ("ignored") docs
     for (id, name, val) in [
@@ -432,16 +436,29 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
     let mut seen_rpc_ids = Vec::new();
     let mut seen_doc_notifs = Vec::new();
     while seen_rpc_ids.len() < 3 || seen_doc_notifs.len() < 2 {
-        let msg = recv_ch0(&mut frame_r).await;
-        if let Some(id) = msg.get("id").and_then(Value::as_i64) {
-            seen_rpc_ids.push(id);
-        } else if msg.get("method").and_then(Value::as_str) == Some("events.notification") {
-            let p = &msg["params"];
-            if p.get("type").and_then(Value::as_str) == Some("doc") {
-                seen_doc_notifs.push((
-                    p["name"].as_str().unwrap().to_string(),
-                    p["version"].as_u64().unwrap(),
-                ));
+        let f = tokio::time::timeout(Duration::from_secs(5), frame_r.next())
+            .await
+            .expect("timeout awaiting frame")
+            .expect("stream open")
+            .expect("valid frame");
+        if f.channel == 0 && f.kind == FrameKind::Data {
+            let msg: Value = serde_json::from_slice(&f.payload).unwrap();
+            if let Some(id) = msg.get("id").and_then(Value::as_i64) {
+                seen_rpc_ids.push(id);
+            }
+        } else if f.channel == event_ch && f.kind == FrameKind::Data {
+            let n = f.payload.len() as u32;
+            frame_w.send(Frame::credit(event_ch, n)).await.unwrap();
+            let msg: Value =
+                serde_json::from_slice(f.payload.as_ref().trim_ascii()).unwrap();
+            if msg.get("method").and_then(Value::as_str) == Some("event") {
+                let p = &msg["params"];
+                if p.get("type").and_then(Value::as_str) == Some("doc") {
+                    seen_doc_notifs.push((
+                        p["data"]["name"].as_str().unwrap().to_string(),
+                        p["data"]["version"].as_u64().unwrap(),
+                    ));
+                }
             }
         }
     }
@@ -470,15 +487,16 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
         }
     };
     assert!(run_resp.get("error").is_none(), "terminal.run: {run_resp}");
-    let tid = run_resp["result"]["id"].as_str().unwrap().to_string();
+    let tid = run_resp["result"]["address"].as_str().unwrap().to_string();
     assert_eq!(run_resp["result"]["terminal_id"], tid);
+    assert_eq!(run_resp["result"]["state"], "live");
 
     // Attach to PTY using `local/<tid>` composite address!
     let attach_req = json!({
         "jsonrpc": "2.0",
         "id": 11,
         "method": "terminal.attach",
-        "params": { "target": format!("local/{tid}") }
+        "params": { "target": format!("local/{tid}"), "cols": 80, "rows": 24 }
     });
     frame_w
         .send(Frame::data(0, serde_json::to_vec(&attach_req).unwrap()))
@@ -492,6 +510,8 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
     };
     assert!(attach_resp.get("error").is_none(), "attach: {attach_resp}");
     let pty_ch = attach_resp["result"]["channel"].as_u64().unwrap() as u32;
+    assert_eq!(attach_resp["result"]["terminal"]["address"], tid);
+    assert_eq!(attach_resp["result"]["automatic_input"], true);
 
     // Send Resize + Focus + command input on pty_ch
     frame_w.send(Frame::resize(pty_ch, 100, 30)).await.unwrap();

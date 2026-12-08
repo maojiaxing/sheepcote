@@ -34,6 +34,10 @@ pub struct HerdrConfig {
     pub socket_path: Option<PathBuf>,
     /// Session name (default: `"default"`).
     pub session_name: String,
+    /// Stable 32-hex core identity reported in `hello` / `server.status` (`core.id`).
+    pub core_id: String,
+    /// Display hostname reported in `hello` / `server.status` (`core.name`).
+    pub core_name: String,
     /// Synthetic OS-user-gated local principal attributed to incoming connections.
     pub local_principal: PrincipalRecord,
     /// Maximum inbound `Ch >= 1` frame chunk size forwarded to `HubRuntime` (default: 64 KiB).
@@ -45,6 +49,8 @@ impl Default for HerdrConfig {
         Self {
             socket_path: None,
             session_name: "default".to_string(),
+            core_id: generate_core_id(),
+            core_name: resolve_hostname(),
             local_principal: default_herdr_principal(None),
             max_stream_chunk_len: MAX_STREAM_FRAME_LEN,
         }
@@ -57,9 +63,18 @@ impl HerdrConfig {
         Self {
             socket_path: cfg.socket_path.clone(),
             session_name: cfg.session.clone(),
+            core_id: generate_core_id(),
+            core_name: resolve_hostname(),
             local_principal: default_herdr_principal(cfg.principal_id.as_deref()),
             max_stream_chunk_len: cfg.max_stream_chunk_len.clamp(1, MAX_STREAM_FRAME_LEN),
         }
+    }
+
+    /// Builds a runtime `HerdrConfig` with a persistent `core_id` stored under `state_dir`.
+    pub fn from_compat_config_with_state_dir(cfg: &HerdrCompatConfig, state_dir: &Path) -> Self {
+        let mut out = Self::from_compat_config(cfg);
+        out.core_id = load_or_create_core_id(state_dir);
+        out
     }
 
     /// Resolves the active endpoint path using the `herdr-core` precedence order:
@@ -71,6 +86,53 @@ impl HerdrConfig {
     pub fn resolve_socket_path(&self) -> PathBuf {
         resolve_socket_path(self.socket_path.as_deref(), &self.session_name)
     }
+}
+
+/// Generates a 32-character lowercase hex core ID matching upstream `herdr-core` format.
+pub fn generate_core_id() -> String {
+    let mut raw = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
+    hex::encode(raw)
+}
+
+/// Loads a persistent `herdr_core_id` from `state_dir` or generates and persists a new one.
+pub fn load_or_create_core_id(state_dir: &Path) -> String {
+    let id_path = state_dir.join("herdr_core_id");
+    if let Ok(existing) = std::fs::read_to_string(&id_path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let id = generate_core_id();
+    if let Err(e) = std::fs::create_dir_all(state_dir).and_then(|_| std::fs::write(&id_path, format!("{id}\n"))) {
+        tracing::warn!(path = %id_path.display(), error = %e, "failed persisting herdr_core_id");
+    }
+    id
+}
+
+/// Resolves the host display name for `core.name`.
+pub fn resolve_hostname() -> String {
+    #[cfg(unix)]
+    {
+        for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let name = raw.trim();
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "sheepcote".to_string()
 }
 
 /// Constructs a synthetic OS-user-gated admin principal matching `LocalIpc`'s trust boundary,
