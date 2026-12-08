@@ -209,6 +209,7 @@ pub struct TerminalService {
     observer_redraw_count: Arc<AtomicU64>,
     holder_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     pty_reply_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    foreground_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 }
 
 impl TerminalService {
@@ -244,6 +245,7 @@ impl TerminalService {
             observer_redraw_count: Arc::new(AtomicU64::new(0)),
             holder_task: Arc::new(Mutex::new(None)),
             pty_reply_task: Arc::new(Mutex::new(None)),
+            foreground_task: Arc::new(Mutex::new(None)),
         };
 
         // Background headless WRITE_PTY auto-reply pump:
@@ -276,6 +278,25 @@ impl TerminalService {
         });
         *svc.holder_task.lock().unwrap() = Some(jh.abort_handle());
 
+        // Background foreground-process watcher (~500ms): tracks live PTY foreground PID/cwd
+        // changes so `herdr-app` and other clients follow `cd` and active programs.
+        let svc_fg = svc.clone();
+        let fg_jh = tokio::spawn(async move {
+            let poll_ms = std::env::var("SHEEPCOTE_FOREGROUND_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|v| v.clamp(50, 5000))
+                .unwrap_or(500);
+            let mut ticker = tokio::time::interval(Duration::from_millis(poll_ms));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                svc_fg.poll_foreground_once().await;
+            }
+        });
+        *svc.foreground_task.lock().unwrap() = Some(fg_jh.abort_handle());
+
         svc
     }
 
@@ -286,6 +307,9 @@ impl TerminalService {
             h.abort();
         }
         if let Some(h) = self.pty_reply_task.lock().unwrap().take() {
+            h.abort();
+        }
+        if let Some(h) = self.foreground_task.lock().unwrap().take() {
             h.abort();
         }
         self.holder.disconnect();
@@ -406,6 +430,10 @@ impl TerminalService {
                             status: TerminalStatus::Idle,
                             turn: 0,
                             pid: Some(info.pid),
+                            foreground: info
+                                .foreground_pid
+                                .or((info.pid > 0).then_some(info.pid))
+                                .and_then(crate::foreground::inspect_foreground),
                             labels: BTreeMap::new(),
                             created_at_ms: now_unix_ms(),
                         },
@@ -440,6 +468,65 @@ impl TerminalService {
     fn emit_worker_event(&self, ev: WorkerEvent) {
         if let Some(ref cb) = *self.event_cb.read().unwrap() {
             cb(ev);
+        }
+    }
+
+    async fn poll_foreground_once(&self) {
+        if !self.holder.is_connected() {
+            return;
+        }
+        let has_live = {
+            let map = self.terminals.lock().unwrap();
+            map.values().any(|t| !t.exited)
+        };
+        if !has_live {
+            return;
+        }
+        let Ok(active) = self.holder.list_active().await else {
+            return;
+        };
+        let targets: Vec<(String, u32)> = active
+            .into_iter()
+            .filter(|info| !info.exited)
+            .filter_map(|info| {
+                let fg_pid = info.foreground_pid.or((info.pid > 0).then_some(info.pid))?;
+                Some((info.terminal_id, fg_pid))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+
+        let inspected = tokio::task::spawn_blocking(move || {
+            targets
+                .into_iter()
+                .map(|(tid, pid)| (tid, crate::foreground::inspect_foreground(pid)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut changed = Vec::new();
+        {
+            let mut map = self.terminals.lock().unwrap();
+            for (tid, fg) in inspected {
+                let Some(t) = map.get_mut(&tid) else {
+                    continue;
+                };
+                if t.exited {
+                    continue;
+                }
+                if t.record.foreground != fg {
+                    t.record.foreground = fg.clone();
+                    changed.push((tid, fg));
+                }
+            }
+        }
+        for (terminal_id, foreground) in changed {
+            self.emit_worker_event(WorkerEvent::TerminalForegroundChanged {
+                terminal_id,
+                foreground,
+            });
         }
     }
 
@@ -690,6 +777,7 @@ impl TerminalService {
                 t.exited_at = Some(Instant::now());
                 t.frozen_exit_text = Some(frozen);
                 t.active_viewer_id = None;
+                t.record.foreground = None;
                 for obs in &t.observers {
                     obs.queue.lock().unwrap().closed = true;
                     obs.notify.notify_waiters();
@@ -724,7 +812,7 @@ impl TerminalService {
             sb.validate_exec(&params.argv)?;
             let cwd = match params.cwd.as_deref() {
                 Some(c) => Some(sb.validate_path(c, false)?.to_string_lossy().to_string()),
-                None => None,
+                None => sb.default_cwd().map(|p| p.to_string_lossy().to_string()),
             };
             (
                 cwd,
@@ -750,6 +838,7 @@ impl TerminalService {
             status: TerminalStatus::Idle,
             turn: 0,
             pid: None,
+            foreground: None,
             labels: params.labels.unwrap_or_default(),
             created_at_ms: now_unix_ms(),
         };
@@ -810,9 +899,13 @@ impl TerminalService {
             }
         };
 
+        let initial_fg = (pid > 0)
+            .then(|| crate::foreground::inspect_foreground(pid))
+            .flatten();
         let mut map = self.terminals.lock().unwrap();
         if let Some(t) = map.get_mut(&terminal_id) {
             t.record.pid = Some(pid);
+            t.record.foreground = initial_fg;
             Ok(t.record.clone())
         } else {
             Err(RpcError::from_kind(

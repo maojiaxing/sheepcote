@@ -62,6 +62,8 @@ pub struct HolderErrorPayload {
 pub struct HolderActiveTerminal {
     pub terminal_id: String,
     pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_pid: Option<u32>,
     pub cols: u16,
     pub rows: u16,
     pub current_offset: u64,

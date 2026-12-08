@@ -454,6 +454,7 @@ fn dispatch_holder_frame(
                     HolderActiveTerminal {
                         terminal_id: p.terminal_id.clone(),
                         pid: p.pid,
+                        foreground_pid: p.foreground_pid(),
                         cols,
                         rows,
                         current_offset: p.current_offset(),

@@ -55,6 +55,38 @@
               },
               {
                 "properties": {
+                  "foreground": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/definitions/TerminalForeground"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "kind": {
+                    "enum": [
+                      "terminal_foreground_changed"
+                    ],
+                    "type": "string"
+                  },
+                  "machine_id": {
+                    "type": "string"
+                  },
+                  "terminal_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine_id",
+                  "terminal_id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
                   "exit_code": {
                     "format": "int32",
                     "type": [
@@ -320,6 +352,39 @@
             ],
             "type": "string"
           },
+          "TerminalForeground": {
+            "description": "Live foreground process snapshot of a managed PTY terminal.",
+            "properties": {
+              "argv": {
+                "description": "Process argument vector reported by the OS.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "cwd": {
+                "description": "Current working directory of the foreground process.",
+                "type": "string"
+              },
+              "name": {
+                "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                "type": "string"
+              },
+              "pid": {
+                "description": "Foreground process group leader PID.",
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "argv",
+              "cwd",
+              "name",
+              "pid"
+            ],
+            "type": "object"
+          },
           "TerminalStatus": {
             "description": "Terminal status reported via `OSC 7501` or `terminal.report_status`.",
             "enum": [
@@ -400,6 +465,39 @@
             ],
             "type": "string"
           },
+          "TerminalForeground": {
+            "description": "Live foreground process snapshot of a managed PTY terminal.",
+            "properties": {
+              "argv": {
+                "description": "Process argument vector reported by the OS.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "cwd": {
+                "description": "Current working directory of the foreground process.",
+                "type": "string"
+              },
+              "name": {
+                "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                "type": "string"
+              },
+              "pid": {
+                "description": "Foreground process group leader PID.",
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "argv",
+              "cwd",
+              "name",
+              "pid"
+            ],
+            "type": "object"
+          },
           "TerminalStatus": {
             "description": "Terminal status reported via `OSC 7501` or `terminal.report_status`.",
             "enum": [
@@ -443,6 +541,38 @@
               "status",
               "terminal_id",
               "turn"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "foreground": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/TerminalForeground"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "terminal_foreground_changed"
+                ],
+                "type": "string"
+              },
+              "machine_id": {
+                "type": "string"
+              },
+              "terminal_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "machine_id",
+              "terminal_id"
             ],
             "type": "object"
           },
@@ -1815,6 +1945,39 @@
         "schema": {
           "$schema": "http://json-schema.org/draft-07/schema#",
           "definitions": {
+            "TerminalForeground": {
+              "description": "Live foreground process snapshot of a managed PTY terminal.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
             "TerminalStatus": {
               "description": "Terminal status reported via `OSC 7501` or `terminal.report_status`.",
               "enum": [
@@ -1849,6 +2012,16 @@
               "type": [
                 "string",
                 "null"
+              ]
+            },
+            "foreground": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TerminalForeground"
+                },
+                {
+                  "type": "null"
+                }
               ]
             },
             "labels": {
@@ -1964,6 +2137,39 @@
         "schema": {
           "$schema": "http://json-schema.org/draft-07/schema#",
           "definitions": {
+            "TerminalForeground": {
+              "description": "Live foreground process snapshot of a managed PTY terminal.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
             "TerminalRecord": {
               "description": "Metadata record of a managed PTY terminal.",
               "properties": {
@@ -1987,6 +2193,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "foreground": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/TerminalForeground"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "labels": {
@@ -2133,6 +2349,39 @@
         "schema": {
           "$schema": "http://json-schema.org/draft-07/schema#",
           "definitions": {
+            "TerminalForeground": {
+              "description": "Live foreground process snapshot of a managed PTY terminal.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
             "TerminalStatus": {
               "description": "Terminal status reported via `OSC 7501` or `terminal.report_status`.",
               "enum": [
@@ -2167,6 +2416,16 @@
               "type": [
                 "string",
                 "null"
+              ]
+            },
+            "foreground": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TerminalForeground"
+                },
+                {
+                  "type": "null"
+                }
               ]
             },
             "labels": {
@@ -2990,6 +3249,39 @@
         "schema": {
           "$schema": "http://json-schema.org/draft-07/schema#",
           "definitions": {
+            "TerminalForeground": {
+              "description": "Live foreground process snapshot of a managed PTY terminal.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
             "TerminalStatus": {
               "description": "Terminal status reported via `OSC 7501` or `terminal.report_status`.",
               "enum": [
@@ -3024,6 +3316,16 @@
               "type": [
                 "string",
                 "null"
+              ]
+            },
+            "foreground": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TerminalForeground"
+                },
+                {
+                  "type": "null"
+                }
               ]
             },
             "labels": {
@@ -7936,6 +8238,38 @@
                 },
                 {
                   "properties": {
+                    "foreground": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/definitions/TerminalForeground"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "kind": {
+                      "enum": [
+                        "terminal_foreground_changed"
+                      ],
+                      "type": "string"
+                    },
+                    "machine_id": {
+                      "type": "string"
+                    },
+                    "terminal_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "machine_id",
+                    "terminal_id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
                     "exit_code": {
                       "format": "int32",
                       "type": [
@@ -8201,6 +8535,39 @@
               ],
               "type": "string"
             },
+            "TerminalForeground": {
+              "description": "Live foreground process snapshot of a managed PTY terminal.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
             "TerminalStatus": {
               "description": "Terminal status reported via `OSC 7501` or `terminal.report_status`.",
               "enum": [
@@ -8268,6 +8635,39 @@
           "schema": {
             "$schema": "http://json-schema.org/draft-07/schema#",
             "definitions": {
+              "TerminalForeground": {
+                "description": "Live foreground process snapshot of a managed PTY terminal.",
+                "properties": {
+                  "argv": {
+                    "description": "Process argument vector reported by the OS.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "cwd": {
+                    "description": "Current working directory of the foreground process.",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                    "type": "string"
+                  },
+                  "pid": {
+                    "description": "Foreground process group leader PID.",
+                    "format": "uint32",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "argv",
+                  "cwd",
+                  "name",
+                  "pid"
+                ],
+                "type": "object"
+              },
               "TerminalStatus": {
                 "description": "Terminal status reported via `OSC 7501` or `terminal.report_status`.",
                 "enum": [
@@ -8307,6 +8707,34 @@
                       "status",
                       "terminal_id",
                       "turn"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "foreground": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/definitions/TerminalForeground"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "kind": {
+                        "enum": [
+                          "terminal_foreground_changed"
+                        ],
+                        "type": "string"
+                      },
+                      "terminal_id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "terminal_id"
                     ],
                     "type": "object"
                   },

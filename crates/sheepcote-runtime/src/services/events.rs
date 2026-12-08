@@ -419,6 +419,19 @@ impl EventBus {
                     trace_id,
                 );
             }
+            WorkerEvent::TerminalForegroundChanged {
+                terminal_id,
+                foreground,
+            } => {
+                self.publish(
+                    EventPayload::TerminalForegroundChanged {
+                        machine_id: params.machine_id,
+                        terminal_id,
+                        foreground,
+                    },
+                    trace_id,
+                );
+            }
             WorkerEvent::TerminalExited {
                 terminal_id,
                 exit_code,

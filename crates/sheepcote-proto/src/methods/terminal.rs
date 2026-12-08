@@ -39,6 +39,19 @@ pub enum ConflictMode {
     Force,
 }
 
+/// Live foreground process snapshot of a managed PTY terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalForeground {
+    /// Foreground process group leader PID.
+    pub pid: u32,
+    /// Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).
+    pub name: String,
+    /// Process argument vector reported by the OS.
+    pub argv: Vec<String>,
+    /// Current working directory of the foreground process.
+    pub cwd: String,
+}
+
 /// Metadata record of a managed PTY terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TerminalRecord {
@@ -54,6 +67,8 @@ pub struct TerminalRecord {
     pub turn: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<TerminalForeground>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
     pub created_at_ms: u64,

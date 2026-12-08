@@ -845,3 +845,331 @@ async fn cli_herdr_connect_stdio_bridge_herdr_schema_and_put_abort() {
     hub.shutdown();
     let _ = server_task.await;
 }
+
+#[tokio::test]
+async fn terminal_run_without_cwd_uses_allowed_default_and_second_space_inherits_valid_cwd() {
+    // 1. Restricted sandbox (home not in machine_allowed_roots): defaults to work_root, never Hub's cwd
+    let (_dir, sock_path, work_root, hub, shutdown_tx, server_task) =
+        start_standalone_hub_with_herdr().await;
+    let work_root_canon = std::fs::canonicalize(&work_root)
+        .unwrap_or_else(|_| work_root.clone())
+        .to_string_lossy()
+        .into_owned();
+
+    let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
+    let (r, mut w) = tokio::io::split(stream);
+    let mut br = BufReader::new(r);
+
+    // First space.new: empty cwd + empty argv (same as herdr-app's initial space.new)
+    let first = plain_rpc(
+        &mut w,
+        &mut br,
+        1,
+        "terminal.run",
+        json!({ "argv": ["sh"], "cwd": "" }),
+    )
+    .await;
+    assert!(first.get("error").is_none(), "first terminal.run: {first}");
+    let first_cwd = first["result"]["cwd"]
+        .as_str()
+        .expect("cwd string")
+        .to_string();
+    assert_eq!(first_cwd, work_root_canon);
+
+    // Second space.new: herdr-app inherits first pane's cwd and passes it explicitly
+    let second = plain_rpc(
+        &mut w,
+        &mut br,
+        2,
+        "terminal.run",
+        json!({ "argv": ["sh"], "cwd": first_cwd }),
+    )
+    .await;
+    assert!(
+        second.get("error").is_none(),
+        "second terminal.run inheriting cwd failed: {second}"
+    );
+    assert_eq!(second["result"]["cwd"], work_root_canon);
+
+    let _ = shutdown_tx.send(true);
+    hub.shutdown();
+    let _ = server_task.await;
+
+    // 2. When user's home directory is permitted in machine_allowed_roots, omitting cwd enters home
+    if let Some(home_dir) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+    {
+        let dir2 = TempDir::new().expect("tempdir");
+        let hub_state = dir2.path().join("hub");
+        let worker_state = dir2.path().join("worker");
+        let other_root = dir2.path().join("other");
+        std::fs::create_dir_all(&other_root).unwrap();
+
+        let hub2 = HubRuntime::start(
+            HubConfig {
+                role: HubRole::Standalone,
+                state_dir: hub_state,
+                ..HubConfig::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let worker2 = WorkerRuntime::new(
+            "local".to_string(),
+            WorkerConfig {
+                state_dir: worker_state,
+                machine_allowed_roots: vec![other_root, home_dir.clone()],
+                allowed_exec_prefixes: vec![vec!["sh".into()]],
+                ..WorkerConfig::default()
+            },
+            Some(sheepcote_bin()),
+            None,
+        )
+        .unwrap();
+        hub2.attach_local_worker(worker2);
+
+        let sock2 = dir2.path().join("herdr-home.sock");
+        let (tx2, rx2) = tokio::sync::watch::channel(false);
+        let hub2_c = Arc::clone(&hub2);
+        let srv2 = tokio::spawn(async move {
+            let _ = serve_herdr(
+                HerdrConfig {
+                    socket_path: Some(sock2.clone()),
+                    session_name: "home-test".to_string(),
+                    ..HerdrConfig::default()
+                },
+                hub2_c.clone(),
+                hub2_c,
+                rx2,
+            )
+            .await;
+        });
+        for _ in 0..50 {
+            if dir2.path().join("herdr-home.sock").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let stream2 = LocalIpcStream::connect_path(&dir2.path().join("herdr-home.sock"))
+            .await
+            .unwrap();
+        let (r2, mut w2) = tokio::io::split(stream2);
+        let mut br2 = BufReader::new(r2);
+
+        let home_canon = std::fs::canonicalize(&home_dir)
+            .unwrap_or(home_dir)
+            .to_string_lossy()
+            .into_owned();
+
+        let run_home = plain_rpc(
+            &mut w2,
+            &mut br2,
+            10,
+            "terminal.run",
+            json!({ "argv": ["sh"] }),
+        )
+        .await;
+        assert!(
+            run_home.get("error").is_none(),
+            "home terminal.run: {run_home}"
+        );
+        assert_eq!(run_home["result"]["cwd"], home_canon);
+
+        // Follow-up space.new inheriting home cwd also succeeds
+        let run_home2 = plain_rpc(
+            &mut w2,
+            &mut br2,
+            11,
+            "terminal.run",
+            json!({ "argv": ["sh"], "cwd": home_canon }),
+        )
+        .await;
+        assert!(
+            run_home2.get("error").is_none(),
+            "second home terminal.run: {run_home2}"
+        );
+
+        let _ = tx2.send(true);
+        hub2.shutdown();
+        let _ = srv2.await;
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn foreground_cwd_change_emits_herdr_foreground_event_and_updates_terminal_record() {
+    let (_dir, sock_path, work_root, hub, shutdown_tx, server_task) =
+        start_standalone_hub_with_herdr().await;
+    let sub_dir = work_root.join("project-alpha");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub_dir_canon = std::fs::canonicalize(&sub_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
+    let (r, mut w) = tokio::io::split(stream);
+    let mut br = BufReader::new(r);
+
+    // Upgrade to framed mode
+    let hello = plain_rpc(&mut w, &mut br, 1, "hello", json!({ "framed": true })).await;
+    assert_eq!(hello["result"]["framed"], true);
+
+    let mut frame_r = FramedRead::new(br, herdr_wire_codec());
+    let mut frame_w = FramedWrite::new(w, herdr_wire_codec());
+
+    // Subscribe to all events
+    let sub_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "events.subscribe",
+        "params": {}
+    });
+    frame_w
+        .send(Frame::data(0, serde_json::to_vec(&sub_req).unwrap()))
+        .await
+        .unwrap();
+
+    let event_ch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let f = frame_r.next().await.unwrap().unwrap();
+            if f.channel == 0 && f.kind == FrameKind::Data {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap();
+                if v.get("id").and_then(Value::as_i64) == Some(2) {
+                    return v["result"]["channel"].as_u64().unwrap() as u32;
+                }
+            }
+        }
+    })
+    .await
+    .expect("events.subscribe reply");
+
+    // Start interactive shell terminal
+    let run_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "terminal.run",
+        "params": { "argv": ["sh"] }
+    });
+    frame_w
+        .send(Frame::data(0, serde_json::to_vec(&run_req).unwrap()))
+        .await
+        .unwrap();
+
+    let tid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let f = frame_r.next().await.unwrap().unwrap();
+            if f.channel == 0 && f.kind == FrameKind::Data {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap();
+                if v.get("id").and_then(Value::as_i64) == Some(3) {
+                    assert!(v.get("error").is_none(), "terminal.run failed: {v}");
+                    return v["result"]["address"].as_str().unwrap().to_string();
+                }
+            }
+        }
+    })
+    .await
+    .expect("terminal.run reply");
+
+    // Send `cd <sub_dir>` into the shell
+    let send_req = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "terminal.send",
+        "params": {
+            "terminal": tid,
+            "text": format!("cd '{}'\n", sub_dir_canon),
+        }
+    });
+    frame_w
+        .send(Frame::data(0, serde_json::to_vec(&send_req).unwrap()))
+        .await
+        .unwrap();
+
+    // Expect a `foreground` event on `event_ch` carrying the new `cwd`
+    let observed_fg = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let f = frame_r.next().await.unwrap().unwrap();
+            if f.channel == event_ch && f.kind == FrameKind::Data {
+                let text = String::from_utf8_lossy(&f.payload);
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    let msg: Value = serde_json::from_str(line).unwrap();
+                    if msg.get("method").and_then(Value::as_str) == Some("event")
+                        && msg["params"]["type"] == "foreground"
+                        && msg["params"]["terminal"] == tid
+                    {
+                        if let Some(cwd) = msg["params"]["data"]["cwd"].as_str() {
+                            if std::fs::canonicalize(cwd)
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .ok()
+                                .as_deref()
+                                == Some(sub_dir_canon.as_str())
+                            {
+                                return msg["params"]["data"].clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("timeout awaiting herdr foreground event after cd");
+
+    assert!(observed_fg["pid"].as_u64().unwrap_or(0) > 0);
+    assert!(observed_fg["name"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // Verify terminal.get also reflects the updated foreground.cwd
+    let get_req = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "terminal.get",
+        "params": { "terminal": tid }
+    });
+    frame_w
+        .send(Frame::data(0, serde_json::to_vec(&get_req).unwrap()))
+        .await
+        .unwrap();
+
+    let got = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let f = frame_r.next().await.unwrap().unwrap();
+            if f.channel == 0 && f.kind == FrameKind::Data {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap();
+                if v.get("id").and_then(Value::as_i64) == Some(5) {
+                    return v;
+                }
+            }
+        }
+    })
+    .await
+    .expect("terminal.get reply");
+
+    let got_fg_cwd = got["result"]["foreground"]["cwd"]
+        .as_str()
+        .expect("terminal.get foreground.cwd");
+    assert_eq!(
+        std::fs::canonicalize(got_fg_cwd).unwrap().to_string_lossy(),
+        sub_dir_canon
+    );
+
+    // Clean up shell
+    let kill_req = json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "terminal.kill",
+        "params": { "terminal": tid }
+    });
+    let _ = frame_w
+        .send(Frame::data(0, serde_json::to_vec(&kill_req).unwrap()))
+        .await;
+
+    let _ = shutdown_tx.send(true);
+    hub.shutdown();
+    let _ = server_task.await;
+}

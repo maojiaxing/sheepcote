@@ -1635,6 +1635,14 @@ impl WorkerRuntime {
                         status,
                         turn,
                     },
+                    WorkerEvent::TerminalForegroundChanged {
+                        terminal_id,
+                        foreground,
+                    } => EventPayload::TerminalForegroundChanged {
+                        machine_id: w.machine_id.clone(),
+                        terminal_id,
+                        foreground,
+                    },
                     WorkerEvent::TerminalExited {
                         terminal_id,
                         exit_code,

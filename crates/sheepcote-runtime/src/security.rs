@@ -196,6 +196,11 @@ impl HubPolicyEngine {
                 terminal_id,
                 ..
             }
+            | EventPayload::TerminalForegroundChanged {
+                machine_id,
+                terminal_id,
+                ..
+            }
             | EventPayload::TerminalExited {
                 machine_id,
                 terminal_id,
@@ -353,6 +358,34 @@ impl WorkerLocalSandbox {
 
     pub fn strip_env_prefixes(&self) -> &[String] {
         &self.strip_env_prefixes
+    }
+
+    /// Resolves the default working directory when `terminal.run` omits `cwd`:
+    /// 1. Current user's home directory, if it exists, is a directory, and is permitted by
+    ///    `machine_allowed_roots`
+    /// 2. Otherwise, the first existing directory in `machine_allowed_roots`
+    /// 3. `None` if `machine_allowed_roots` contains no existing directory
+    pub fn default_cwd(&self) -> Option<PathBuf> {
+        self.default_cwd_with_home(resolve_user_home_dir().as_deref())
+    }
+
+    pub(crate) fn default_cwd_with_home(&self, home: Option<&Path>) -> Option<PathBuf> {
+        if let Some(home_dir) = home {
+            if let Some(home_str) = home_dir.to_str().filter(|s| !s.is_empty()) {
+                if let Ok(resolved) = self.validate_path(home_str, false) {
+                    if resolved.is_dir() {
+                        return Some(resolved);
+                    }
+                }
+            }
+        }
+        for root in &self.allowed_roots {
+            let root_canon = dunce::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if root_canon.is_dir() {
+                return Some(root_canon);
+            }
+        }
+        None
     }
 
     /// Validates and resolves a filesystem path against `machine_allowed_roots`.
@@ -650,6 +683,40 @@ fn is_windows_83_short_name(name: &str) -> bool {
     false
 }
 
+fn resolve_user_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(home));
+        }
+        if let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::Uid::effective()) {
+            if !user.dir.as_os_str().is_empty() {
+                return Some(user.dir);
+            }
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(profile));
+        }
+        if let (Some(drive), Some(path)) = (
+            std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+            std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+        ) {
+            let mut combined = drive;
+            combined.push(path);
+            return Some(PathBuf::from(combined));
+        }
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
 fn path_starts_with_platform(path: &Path, root: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -715,5 +782,42 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidParams
         );
+    }
+
+    #[test]
+    fn default_cwd_prefers_home_within_allowed_roots_then_falls_back_to_allowed_root() {
+        let base = tempfile::tempdir().unwrap();
+        let root_a = base.path().join("root-a");
+        let fake_home = base.path().join("home-user");
+        let outside_home = base.path().join("outside-home");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&outside_home).unwrap();
+
+        let root_a_canon = dunce::canonicalize(&root_a).unwrap();
+        let fake_home_canon = dunce::canonicalize(&fake_home).unwrap();
+
+        // 1. Home permitted by machine_allowed_roots wins even when another root appears first
+        let sb_with_home = WorkerLocalSandbox::new(
+            vec![root_a.clone(), fake_home.clone()],
+            vec![vec!["sh".into()]],
+            vec![],
+        );
+        assert_eq!(
+            sb_with_home.default_cwd_with_home(Some(&fake_home)),
+            Some(fake_home_canon)
+        );
+
+        // 2. Home outside machine_allowed_roots falls back cleanly to first existing allowed root
+        let sb_restricted =
+            WorkerLocalSandbox::new(vec![root_a.clone()], vec![vec!["sh".into()]], vec![]);
+        assert_eq!(
+            sb_restricted.default_cwd_with_home(Some(&outside_home)),
+            Some(root_a_canon)
+        );
+
+        // 3. Empty machine_allowed_roots returns None
+        let sb_empty = WorkerLocalSandbox::new(vec![], vec![vec!["sh".into()]], vec![]);
+        assert_eq!(sb_empty.default_cwd_with_home(Some(&fake_home)), None);
     }
 }

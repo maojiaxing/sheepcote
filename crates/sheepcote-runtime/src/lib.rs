@@ -6,6 +6,7 @@
 //! - All 8 kernel OpenRPC services (`HubRuntime` & `WorkerRuntime`)
 
 pub mod audit;
+pub mod foreground;
 pub mod holder_client;
 pub mod hub_relay;
 pub mod scheduler;

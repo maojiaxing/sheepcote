@@ -280,6 +280,7 @@ impl MockHolderServer {
                                     .map(|p| HolderActiveTerminal {
                                         terminal_id: p.id.clone(),
                                         pid: p.pid,
+                                        foreground_pid: Some(p.pid),
                                         cols: p.cols,
                                         rows: p.rows,
                                         current_offset: p.offset,

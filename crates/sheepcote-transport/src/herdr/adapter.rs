@@ -221,19 +221,45 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn default_cwd_string() -> String {
-    std::env::current_dir()
+fn user_home_string() -> Option<String> {
+    #[cfg(unix)]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return Some(home);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                return Some(profile);
+            }
+        }
+    }
+    std::env::home_dir()
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "/".to_string())
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn default_cwd_string() -> String {
+    user_home_string()
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "/".to_string())
 }
 
 fn expand_tilde(path: &str) -> String {
     if path == "~" {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = user_home_string() {
             return home;
         }
     } else if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = user_home_string() {
             return format!("{home}/{rest}");
         }
     }
@@ -495,7 +521,12 @@ pub fn to_herdr_terminal(val: Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("live");
 
-    json!({
+    let foreground = obj
+        .and_then(|o| o.get("foreground"))
+        .filter(|v| !v.is_null())
+        .cloned();
+
+    let mut out = json!({
         "address": tid,
         "terminal_id": tid,
         "id": tid,
@@ -526,7 +557,11 @@ pub fn to_herdr_terminal(val: Value) -> Value {
         "die_with_parent": false,
         "parent": Value::Null,
         "template": Value::Null,
-    })
+    });
+    if let (Some(fg), Some(map)) = (foreground, out.as_object_mut()) {
+        map.insert("foreground".to_string(), fg);
+    }
+    out
 }
 
 fn minimal_finished_terminal(tid: &str, reason: &str, signal: Option<i32>) -> Value {
@@ -2019,6 +2054,16 @@ pub fn translate_event_payload(env: &EventEnvelope) -> Value {
                 "turn": turn,
             },
         }),
+        EventPayload::TerminalForegroundChanged {
+            terminal_id,
+            foreground,
+            ..
+        } => json!({
+            "type": "foreground",
+            "seq": env.seq,
+            "terminal": terminal_id,
+            "data": foreground,
+        }),
         EventPayload::TerminalExited {
             terminal_id,
             exit_code,
@@ -2122,6 +2167,16 @@ pub fn translate_event_to_herdr_line(env: &EventEnvelope, seq: u64) -> Option<Ve
                 "status_ms": env.timestamp_ms,
                 "turn": turn,
             }),
+        ),
+        EventPayload::TerminalForegroundChanged {
+            terminal_id,
+            foreground,
+            ..
+        } => format_herdr_event_line(
+            "foreground",
+            seq,
+            Some(terminal_id),
+            serde_json::to_value(foreground).unwrap_or(Value::Null),
         ),
         EventPayload::TerminalExited {
             terminal_id,

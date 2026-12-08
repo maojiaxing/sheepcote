@@ -201,6 +201,23 @@ impl UnixPtySession {
         self.exited.load(Ordering::Acquire)
     }
 
+    /// Returns the current foreground process group leader PID of the PTY (`tcgetpgrp`),
+    /// falling back to the spawned child PID if unavailable.
+    pub fn foreground_pid(&self) -> Option<u32> {
+        if self.is_exited() {
+            return None;
+        }
+        let pgid = {
+            let master = self.master.lock().unwrap();
+            master.process_group_leader()
+        };
+        match pgid {
+            Some(p) if p > 0 => Some(p as u32),
+            _ if self.pid > 0 => Some(self.pid),
+            _ => None,
+        }
+    }
+
     pub fn size(&self) -> (u16, u16) {
         (*self.cols.lock().unwrap(), *self.rows.lock().unwrap())
     }

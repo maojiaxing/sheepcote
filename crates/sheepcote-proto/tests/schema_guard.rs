@@ -421,6 +421,16 @@ fn proto_methods_errors_and_frame_edge_cases() {
             status: TerminalStatus::Working,
             turn: 1,
         },
+        EventPayload::TerminalForegroundChanged {
+            machine_id: "m".into(),
+            terminal_id: "t".into(),
+            foreground: Some(sheepcote_proto::methods::TerminalForeground {
+                pid: 42,
+                name: "zsh".into(),
+                argv: vec!["zsh".into()],
+                cwd: "/tmp".into(),
+            }),
+        },
         EventPayload::TerminalExited {
             machine_id: "m".into(),
             terminal_id: "t".into(),

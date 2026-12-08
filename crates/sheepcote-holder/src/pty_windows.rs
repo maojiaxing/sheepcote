@@ -301,6 +301,14 @@ impl WindowsPtySession {
         self.exited.load(Ordering::Acquire)
     }
 
+    pub fn foreground_pid(&self) -> Option<u32> {
+        if self.is_exited() || self.pid == 0 {
+            None
+        } else {
+            Some(self.pid)
+        }
+    }
+
     pub fn size(&self) -> (u16, u16) {
         (*self.cols.lock().unwrap(), *self.rows.lock().unwrap())
     }

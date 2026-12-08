@@ -2,7 +2,7 @@
 
 use crate::methods::agent::AgentPresence;
 use crate::methods::inbox::InboxState;
-use crate::methods::terminal::TerminalStatus;
+use crate::methods::terminal::{TerminalForeground, TerminalStatus};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +74,11 @@ pub enum WorkerEvent {
         status: TerminalStatus,
         turn: u64,
     },
+    TerminalForegroundChanged {
+        terminal_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreground: Option<TerminalForeground>,
+    },
     TerminalExited {
         terminal_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +97,12 @@ pub enum EventPayload {
         terminal_id: String,
         status: TerminalStatus,
         turn: u64,
+    },
+    TerminalForegroundChanged {
+        machine_id: String,
+        terminal_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreground: Option<TerminalForeground>,
     },
     TerminalExited {
         machine_id: String,
@@ -147,9 +158,9 @@ impl EventPayload {
     /// Returns the scope of this payload (`None` for `ResyncRequired` which applies globally).
     pub fn scope(&self) -> Option<EventScope> {
         match self {
-            EventPayload::TerminalStatusChanged { .. } | EventPayload::TerminalExited { .. } => {
-                Some(EventScope::Terminal)
-            }
+            EventPayload::TerminalStatusChanged { .. }
+            | EventPayload::TerminalForegroundChanged { .. }
+            | EventPayload::TerminalExited { .. } => Some(EventScope::Terminal),
             EventPayload::AgentPresenceChanged { .. } => Some(EventScope::Agent),
             EventPayload::InboxStateChanged { .. } | EventPayload::InboxCancelRequested { .. } => {
                 Some(EventScope::Inbox)
