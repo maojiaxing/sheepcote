@@ -42,6 +42,8 @@ pub struct HerdrConfig {
     pub local_principal: PrincipalRecord,
     /// Maximum inbound `Ch >= 1` frame chunk size forwarded to `HubRuntime` (default: 64 KiB).
     pub max_stream_chunk_len: usize,
+    /// Optional interactive default shell argv for `terminal.run` without argv/cmd/line.
+    pub default_shell: Option<Vec<String>>,
 }
 
 impl Default for HerdrConfig {
@@ -53,6 +55,7 @@ impl Default for HerdrConfig {
             core_name: resolve_hostname(),
             local_principal: default_herdr_principal(None),
             max_stream_chunk_len: MAX_STREAM_FRAME_LEN,
+            default_shell: None,
         }
     }
 }
@@ -67,6 +70,7 @@ impl HerdrConfig {
             core_name: resolve_hostname(),
             local_principal: default_herdr_principal(cfg.principal_id.as_deref()),
             max_stream_chunk_len: cfg.max_stream_chunk_len.clamp(1, MAX_STREAM_FRAME_LEN),
+            default_shell: cfg.default_shell.clone(),
         }
     }
 
@@ -105,7 +109,9 @@ pub fn load_or_create_core_id(state_dir: &Path) -> String {
         }
     }
     let id = generate_core_id();
-    if let Err(e) = std::fs::create_dir_all(state_dir).and_then(|_| std::fs::write(&id_path, format!("{id}\n"))) {
+    if let Err(e) =
+        std::fs::create_dir_all(state_dir).and_then(|_| std::fs::write(&id_path, format!("{id}\n")))
+    {
         tracing::warn!(path = %id_path.display(), error = %e, "failed persisting herdr_core_id");
     }
     id
@@ -145,6 +151,46 @@ pub fn default_herdr_principal(principal_id: Option<&str>) -> PrincipalRecord {
         .unwrap_or(DEFAULT_HERDR_PRINCIPAL_ID);
     p.id = id.to_string();
     p
+}
+
+/// Resolves the interactive default shell argv for `terminal.run` without `argv`/`cmd`/`line`:
+/// 1. Explicit `[herdr].default_shell` config (verbatim, preserving flags/paths)
+/// 2. Unix `$SHELL` environment variable basename (e.g. `/bin/zsh` -> `["zsh"]`) so bare-name
+///    sandbox allowlists like `["zsh"]` match cleanly
+/// 3. Platform fallback: `["sh"]` on Unix, `["pwsh"]` on Windows
+pub fn resolve_default_shell(configured: Option<&[String]>) -> Vec<String> {
+    let env_shell = std::env::var("SHELL").ok();
+    resolve_default_shell_with_env(configured, env_shell.as_deref())
+}
+
+pub(crate) fn resolve_default_shell_with_env(
+    configured: Option<&[String]>,
+    shell_env: Option<&str>,
+) -> Vec<String> {
+    if let Some(argv) = configured {
+        if !argv.is_empty() && !argv[0].trim().is_empty() {
+            return argv.to_vec();
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Some(raw) = shell_env.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(name) = Path::new(raw)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return vec![name.to_string()];
+            }
+        }
+        vec!["sh".to_string()]
+    }
+    #[cfg(windows)]
+    {
+        let _ = shell_env;
+        vec!["pwsh".to_string()]
+    }
 }
 
 /// Shared socket path resolver used by both `serve_herdr` and CLI `herdr-connect` / `herdr-schema`.
@@ -274,5 +320,70 @@ mod tests {
         let custom = default_herdr_principal(Some("herdr-dev"));
         assert_eq!(custom.id, "herdr-dev");
         assert!(custom.is_admin());
+    }
+
+    #[test]
+    fn default_shell_resolution_precedence_and_basename_extraction() {
+        // 1. Explicit config overrides $SHELL verbatim (including flags)
+        let configured = vec!["zsh".to_string(), "-l".to_string()];
+        assert_eq!(
+            resolve_default_shell_with_env(Some(&configured), Some("/bin/bash")),
+            vec!["zsh".to_string(), "-l".to_string()]
+        );
+
+        #[cfg(unix)]
+        {
+            // 2. Unix $SHELL extracts basename so bare-name sandbox allowlist matches
+            assert_eq!(
+                resolve_default_shell_with_env(None, Some("/bin/zsh")),
+                vec!["zsh".to_string()]
+            );
+            assert_eq!(
+                resolve_default_shell_with_env(None, Some("/usr/local/bin/fish")),
+                vec!["fish".to_string()]
+            );
+            // 3. Empty/missing $SHELL falls back to ["sh"]
+            assert_eq!(
+                resolve_default_shell_with_env(None, None),
+                vec!["sh".to_string()]
+            );
+            assert_eq!(
+                resolve_default_shell_with_env(None, Some("   ")),
+                vec!["sh".to_string()]
+            );
+        }
+
+        // Verify translate_request_with_shell uses configured default_shell for no-arg terminal.run
+        // while keeping string `line`/`cmd` on POSIX `sh -c`.
+        let no_arg = sheepcote_proto::rpc::RpcRequest::new(
+            sheepcote_proto::rpc::RpcId::Number(1),
+            "terminal.run",
+            serde_json::json!({}),
+        );
+        match crate::herdr::adapter::translate_request_with_shell(no_arg, true, Some(&configured)) {
+            crate::herdr::adapter::TranslatedRequest::Forward { req, .. } => {
+                assert_eq!(req.params["argv"], serde_json::json!(["zsh", "-l"]));
+            }
+            _ => panic!("expected Forward"),
+        }
+
+        let with_line = sheepcote_proto::rpc::RpcRequest::new(
+            sheepcote_proto::rpc::RpcId::Number(2),
+            "terminal.run",
+            serde_json::json!({ "line": "echo hi" }),
+        );
+        match crate::herdr::adapter::translate_request_with_shell(
+            with_line,
+            true,
+            Some(&configured),
+        ) {
+            crate::herdr::adapter::TranslatedRequest::Forward { req, .. } => {
+                assert_eq!(
+                    req.params["argv"],
+                    serde_json::json!(["sh", "-c", "echo hi"])
+                );
+            }
+            _ => panic!("expected Forward"),
+        }
     }
 }

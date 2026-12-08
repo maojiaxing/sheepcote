@@ -50,11 +50,7 @@ fn resolve_cli_socket(
 }
 
 pub async fn run_connect(config_path: Option<&Path>, args: HerdrConnectArgs) -> Result<()> {
-    let path = resolve_cli_socket(
-        config_path,
-        args.socket.as_deref(),
-        args.session.as_deref(),
-    );
+    let path = resolve_cli_socket(config_path, args.socket.as_deref(), args.session.as_deref());
     run_stdio_bridge(&path).await
 }
 
@@ -62,11 +58,7 @@ pub async fn run_schema(config_path: Option<&Path>, args: HerdrSchemaArgs) -> Re
     let doc = if args.offline {
         herdr_openrpc_document()
     } else {
-        let path = resolve_cli_socket(
-            config_path,
-            args.socket.as_deref(),
-            args.session.as_deref(),
-        );
+        let path = resolve_cli_socket(config_path, args.socket.as_deref(), args.session.as_deref());
         match query_herdr_schema(&path).await {
             Ok(live) => live,
             Err(err) => {

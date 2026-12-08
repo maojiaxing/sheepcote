@@ -83,8 +83,20 @@ pub struct FactsPayload {
     pub cols: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "cell_width")]
+    pub cell_width_px: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "cell_height"
+    )]
+    pub cell_height_px: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_depth: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "fg")]
+    pub fg_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "bg")]
+    pub bg_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readonly: Option<bool>,
 }

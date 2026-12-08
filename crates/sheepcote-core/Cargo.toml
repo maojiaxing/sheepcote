@@ -16,6 +16,7 @@ thiserror = { workspace = true }
 tokio = { version = "1", features = ["io-util", "net", "sync", "time", "fs"] }
 tokio-util = { version = "0.7", default-features = false, features = ["codec"] }
 toml = { workspace = true }
+tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

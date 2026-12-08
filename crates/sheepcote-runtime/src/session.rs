@@ -467,6 +467,10 @@ pub fn spawn_framed_session(
 ) -> SessionHandle {
     let conn_id = next_conn_id();
     let transport_kind = transport.kind();
+    let mut initial_features = transport.initial_features();
+    if !initial_features.contains(&FeatureFlag::FramedBinary) {
+        initial_features.push(FeatureFlag::FramedBinary);
+    }
     let (mut reader, mut writer) = transport.into_split();
 
     let handle = SessionHandle {
@@ -479,7 +483,7 @@ pub fn spawn_framed_session(
             next_rpc_id: AtomicU64::new(1),
             pending_rpcs: Mutex::new(HashMap::new()),
             channel_sinks: Mutex::new(HashMap::new()),
-            negotiated_features: Mutex::new(vec![FeatureFlag::FramedBinary]),
+            negotiated_features: Mutex::new(initial_features),
             closed: AtomicBool::new(false),
             close_signal: tokio::sync::Notify::new(),
             last_rx_instant: Mutex::new(Instant::now()),

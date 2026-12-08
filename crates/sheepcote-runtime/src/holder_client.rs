@@ -392,13 +392,22 @@ impl HolderClient {
             .map_err(|_| anyhow!("holder IPC send failed"))
     }
 
-    pub async fn resize(&self, terminal_id: String, cols: u16, rows: u16) -> Result<()> {
+    pub async fn resize(
+        &self,
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+        pixel_width: Option<u16>,
+        pixel_height: Option<u16>,
+    ) -> Result<()> {
         let _ = self
             .call(|req_id| HolderFrame::Resize {
                 req_id,
                 terminal_id,
                 cols,
                 rows,
+                pixel_width,
+                pixel_height,
             })
             .await?;
         Ok(())

@@ -329,7 +329,13 @@ impl WindowsPtySession {
         Ok(())
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+    pub fn resize(
+        &self,
+        cols: u16,
+        rows: u16,
+        _pixel_width: Option<u16>,
+        _pixel_height: Option<u16>,
+    ) -> Result<()> {
         let c = cols.max(2);
         let r = rows.max(1);
         *self.cols.lock().unwrap() = c;

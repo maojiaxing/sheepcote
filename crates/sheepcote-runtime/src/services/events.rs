@@ -222,10 +222,7 @@ impl EventBus {
                             .map(|e| e.envelope.clone())
                             .filter(|e| {
                                 Self::matches_scopes(&scopes, &e.payload)
-                                    && Self::matches_store_filter(
-                                        store_filter.as_ref(),
-                                        &e.payload,
-                                    )
+                                    && Self::matches_store_filter(store_filter.as_ref(), &e.payload)
                                     && self.is_visible(&principal, &e.payload)
                             })
                             .collect()

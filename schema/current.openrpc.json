@@ -3237,6 +3237,14 @@
           "schema": {
             "$schema": "http://json-schema.org/draft-07/schema#",
             "properties": {
+              "cols": {
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "machine": {
                 "type": [
                   "string",
@@ -3246,6 +3254,14 @@
               "readonly": {
                 "type": [
                   "boolean",
+                  "null"
+                ]
+              },
+              "rows": {
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
                   "null"
                 ]
               },

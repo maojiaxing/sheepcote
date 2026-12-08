@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use base64::Engine;
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
 use sheepcote_core::config::{BootstrapPrincipal, HubConfig, HubRole, WorkerConfig};
@@ -21,7 +22,8 @@ use sheepcote_proto::rpc::{ErrorKind, RpcId, RpcRequest, RpcResponse};
 use sheepcote_runtime::{
     await_stream_barrier, classify_method, spawn_framed_session, AuditLogger, ConcurrencyTier,
     HolderClient, HubPolicyEngine, HubRuntime, OutboundScheduler, SessionConfig, SessionHandle,
-    SessionHandler, SessionRegistry, VtTerminal, WorkerLocalSandbox, WorkerRuntime,
+    SessionHandler, SessionRegistry, SnapshotMode, VtActorHandle, WorkerLocalSandbox,
+    WorkerRuntime,
 };
 use sheepcote_storage::sha256_hex;
 use std::collections::{BTreeMap, HashMap};
@@ -89,13 +91,20 @@ struct MockPtyEntry {
     rows: u16,
     offset: u64,
     exited: bool,
+    history: Vec<u8>,
 }
+
+type RecordedResize = (String, u16, u16, Option<u16>, Option<u16>);
+type RecordedWrite = (String, Vec<u8>);
 
 #[derive(Clone)]
 struct MockHolderServer {
     ptys: Arc<Mutex<HashMap<String, MockPtyEntry>>>,
     out_txs: Arc<Mutex<Vec<mpsc::UnboundedSender<HolderFrame>>>>,
     trigger_redraw_count: Arc<std::sync::atomic::AtomicUsize>,
+    written_inputs: Arc<Mutex<Vec<RecordedWrite>>>,
+    resizes: Arc<Mutex<Vec<RecordedResize>>>,
+    echo_writes: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MockHolderServer {
@@ -104,6 +113,9 @@ impl MockHolderServer {
             ptys: Arc::new(Mutex::new(HashMap::new())),
             out_txs: Arc::new(Mutex::new(Vec::new())),
             trigger_redraw_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            written_inputs: Arc::new(Mutex::new(Vec::new())),
+            resizes: Arc::new(Mutex::new(Vec::new())),
+            echo_writes: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
         let listener = LocalIpcListener::bind(state_dir, LocalEndpointKind::Holder).unwrap();
         let srv_c = srv.clone();
@@ -170,6 +182,7 @@ impl MockHolderServer {
                                         rows,
                                         offset: 0,
                                         exited: false,
+                                        history: Vec::new(),
                                     },
                                 );
                                 let _ = tx.send(HolderFrame::RpcReply {
@@ -182,19 +195,38 @@ impl MockHolderServer {
                                 srv_conn.push_output(&terminal_id, banner);
                             }
                             HolderFrame::Write { terminal_id, data } => {
-                                srv_conn.push_output(&terminal_id, &data);
+                                srv_conn
+                                    .written_inputs
+                                    .lock()
+                                    .unwrap()
+                                    .push((terminal_id.clone(), data.to_vec()));
+                                if srv_conn
+                                    .echo_writes
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    srv_conn.push_output(&terminal_id, &data);
+                                }
                             }
                             HolderFrame::Resize {
                                 req_id,
                                 terminal_id,
                                 cols,
                                 rows,
+                                pixel_width,
+                                pixel_height,
                             } => {
                                 if let Some(p) = srv_conn.ptys.lock().unwrap().get_mut(&terminal_id)
                                 {
                                     p.cols = cols;
                                     p.rows = rows;
                                 }
+                                srv_conn.resizes.lock().unwrap().push((
+                                    terminal_id,
+                                    cols,
+                                    rows,
+                                    pixel_width,
+                                    pixel_height,
+                                ));
                                 let _ = tx.send(HolderFrame::RpcReply {
                                     req_id,
                                     ok: true,
@@ -264,14 +296,31 @@ impl MockHolderServer {
                             HolderFrame::AttachFromOffset {
                                 req_id,
                                 terminal_id,
-                                ..
+                                from_offset,
                             } => {
+                                let replay = srv_conn
+                                    .ptys
+                                    .lock()
+                                    .unwrap()
+                                    .get(&terminal_id)
+                                    .map(|p| {
+                                        let start = (from_offset as usize).min(p.history.len());
+                                        p.history[start..].to_vec()
+                                    })
+                                    .unwrap_or_default();
                                 let _ = tx.send(HolderFrame::RpcReply {
                                     req_id,
                                     ok: true,
-                                    result: Some(json!({ "replay_bytes": [] })),
+                                    result: Some(json!({ "attached": true })),
                                     error: None,
                                 });
+                                if !replay.is_empty() {
+                                    let _ = tx.send(HolderFrame::Output {
+                                        terminal_id: terminal_id.clone(),
+                                        stream_offset: from_offset,
+                                        data: bytes::Bytes::from(replay),
+                                    });
+                                }
                                 let _ = tx.send(HolderFrame::ForegroundProcess {
                                     terminal_id,
                                     pid: 123,
@@ -305,6 +354,7 @@ impl MockHolderServer {
             let Some(p) = g.get_mut(tid) else { return };
             let off = p.offset;
             p.offset += bytes.len() as u64;
+            p.history.extend_from_slice(bytes);
             off
         };
         let mut conns = self.out_txs.lock().unwrap();
@@ -313,6 +363,21 @@ impl MockHolderServer {
                 terminal_id: tid.to_string(),
                 stream_offset: offset,
                 data: bytes::Bytes::copy_from_slice(bytes),
+            })
+            .is_ok()
+        });
+    }
+
+    fn emit_exited(&self, tid: &str, exit_code: Option<i32>) {
+        if let Some(p) = self.ptys.lock().unwrap().get_mut(tid) {
+            p.exited = true;
+        }
+        let mut conns = self.out_txs.lock().unwrap();
+        conns.retain(|tx| {
+            tx.send(HolderFrame::Exited {
+                terminal_id: tid.to_string(),
+                exit_code,
+                signal: None,
             })
             .is_ok()
         });
@@ -1323,14 +1388,40 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
     assert!(sb.validate_exec(&[]).is_err());
     assert!(sb.validate_exec(&["rm".into(), "-rf".into()]).is_err());
 
-    let mut vt = VtTerminal::new(80, 24, 100);
+    let (vt, _pty_rx) = VtActorHandle::spawn();
+    vt.create("vt_cov_1".into(), 80, 24, 1024 * 1024, 1024 * 1024)
+        .await
+        .unwrap();
+    let adv = vt
+        .advance(
+            "vt_cov_1".into(),
+            64,
+            Bytes::from_static(
+                b"\x1b[31;1;4mRedBold\x1b[0m\x1b[?1049hALT\x1b[2J\x1b]7501;status=blocked\x1b\\",
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(adv.status_changed, Some((TerminalStatus::Blocked, 0)));
     let _ = vt
-        .advance(b"\x1b[31;1;4mRedBold\x1b[0m\x1b[?1049hALT\x1b[2J\x1b]7501;status=blocked\x1b\\");
-    assert_eq!(vt.status(), TerminalStatus::Blocked);
-    let _ = vt.serialize_ansi_snapshot();
-    vt.handle_stream_gap();
-    vt.resize(40, 12);
-    let _ = vt.read_text(Some(2));
+        .snapshot(
+            "vt_cov_1".into(),
+            SnapshotMode::FirstPaint {
+                budget_bytes: 512 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+    vt.stream_gap("vt_cov_1".into(), 100).await.unwrap();
+    vt.resize("vt_cov_1".into(), 40, 12, Some(8), Some(16))
+        .await
+        .unwrap();
+    let _ = vt
+        .read_text("vt_cov_1".into(), Some(2), None)
+        .await
+        .unwrap();
+    vt.shutdown();
 
     let sched = OutboundScheduler::new();
     let _ = sched.available_credit(99);
@@ -1912,6 +2003,7 @@ async fn deep_branch_coverage_pass2() {
                 cols: Some(90),
                 rows: Some(30),
                 color_depth: Some(24),
+                ..Default::default()
             },
         )
         .unwrap(),
@@ -2776,13 +2868,31 @@ async fn deep_branch_coverage_pass3() {
         assert!(u1.call_rpc(bad_m, p).await.unwrap().error.is_some());
     }
 
-    // VtTerminal SGR color snapshot & await_stream_barrier timeout
-    let mut vt = VtTerminal::new(40, 10, 10);
-    vt.advance(b"\x1b[38;5;196;48;2;10;20;30;3;7;9mStyled\x1b[0m\x1b]7501;status=working\x18");
-    let _ = vt.size();
-    let _ = vt.turn();
-    let _ = vt.serialize_ansi_snapshot();
-    let _ = vt.read_text(Some(1));
+    // VtActorHandle SGR color snapshot & await_stream_barrier timeout
+    let (vt, _pty_rx) = VtActorHandle::spawn();
+    vt.create("vt_cov_2".into(), 40, 10, 1024 * 1024, 1024 * 1024)
+        .await
+        .unwrap();
+    let _ = vt
+        .advance(
+            "vt_cov_2".into(),
+            64,
+            Bytes::from_static(
+                b"\x1b[38;5;196;48;2;10;20;30;3;7;9mStyled\x1b[0m\x1b]7501;status=working\x18",
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    let _ = vt
+        .snapshot("vt_cov_2".into(), SnapshotMode::ViewportOnly)
+        .await
+        .unwrap();
+    let _ = vt
+        .read_text("vt_cov_2".into(), Some(1), None)
+        .await
+        .unwrap();
+    vt.shutdown();
 
     let (_btx, brx) = tokio::sync::oneshot::channel::<Result<Option<ClosePayload>, _>>();
     assert!(await_stream_barrier(brx, Duration::from_millis(20))
@@ -2799,4 +2909,464 @@ async fn deep_branch_coverage_pass3() {
     rev_worker.shutdown();
     hub.shutdown();
     let _ = std::marker::PhantomData::<(StorePutParams, InboxSendParams)>;
+}
+
+#[tokio::test]
+async fn libghostty_vt_runtime_acceptance_matrix() {
+    use sheepcote_proto::frame::{FactsPayload, FocusState};
+    use sheepcote_proto::methods::FeatureFlag;
+    use std::time::Instant;
+
+    let hub_dir = TempDir::new().unwrap();
+    let w_dir = TempDir::new().unwrap();
+    let work_root = TempDir::new().unwrap();
+    let mock_holder = MockHolderServer::spawn(w_dir.path());
+    mock_holder
+        .echo_writes
+        .store(false, std::sync::atomic::Ordering::Release);
+
+    // ---- 1. Reconcile historical replay WRITE_PTY suppression ----
+    {
+        mock_holder.ptys.lock().unwrap().insert(
+            "surviving_1".into(),
+            MockPtyEntry {
+                id: "surviving_1".into(),
+                pid: 4242,
+                cols: 80,
+                rows: 24,
+                offset: 10,
+                exited: false,
+                history: b"\x1b[c\x1b[6nHI!".to_vec(),
+            },
+        );
+        let w_reconcile = WorkerRuntime::new(
+            "rec-node".into(),
+            WorkerConfig {
+                state_dir: w_dir.path().to_path_buf(),
+                machine_allowed_roots: vec![work_root.path().to_path_buf()],
+                allowed_exec_prefixes: vec![vec!["sh".into()]],
+                ..WorkerConfig::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let count = w_reconcile.terminals.reconcile_existing_holder().await;
+        assert_eq!(count, 1);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            mock_holder.written_inputs.lock().unwrap().is_empty(),
+            "historical replay must suppress headless WRITE_PTY replies"
+        );
+        mock_holder.push_output("surviving_1", b"\x1b[c");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let writes = mock_holder.written_inputs.lock().unwrap();
+            assert!(
+                writes.iter().any(|(tid, bytes)| tid == "surviving_1"
+                    && String::from_utf8_lossy(bytes).contains("\x1b[?64;")),
+                "live DA1 after replay must emit headless reply; got: {writes:?}"
+            );
+        }
+        w_reconcile.shutdown();
+    }
+    mock_holder.ptys.lock().unwrap().clear();
+    mock_holder.written_inputs.lock().unwrap().clear();
+    mock_holder.resizes.lock().unwrap().clear();
+
+    // ---- 2. Active Viewer arbitration, HubRelay Resize filtering, Focus, Facts pixels, Attach cols/rows ----
+    let hub = HubRuntime::start(
+        HubConfig {
+            role: HubRole::Hub,
+            state_dir: hub_dir.path().to_path_buf(),
+            ..HubConfig::default()
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let worker = WorkerRuntime::new(
+        "remote-w1".into(),
+        WorkerConfig {
+            state_dir: w_dir.path().to_path_buf(),
+            machine_allowed_roots: vec![work_root.path().to_path_buf()],
+            allowed_exec_prefixes: vec![vec!["sh".into()]],
+            max_terminals_per_node: 100,
+            ..WorkerConfig::default()
+        },
+        None,
+        None,
+    )
+    .unwrap();
+
+    let dialer: Arc<dyn TransportDialer> = Arc::new(MockViaDialer {
+        worker: worker.clone(),
+    });
+    hub.set_dialer(dialer);
+
+    async fn connect_client(hub: &Arc<HubRuntime>, features: Vec<FeatureFlag>) -> SessionHandle {
+        let (c_side, h_side) = InMemoryTransport::pair(
+            TransportKind::WebSocketDirect,
+            TransportKind::WebSocketDirect,
+            256,
+        );
+        let h_c = Arc::clone(hub);
+        tokio::spawn(async move {
+            h_c.accept_session(PrincipalRecord::local_admin(), h_side)
+                .await;
+        });
+        let sess = spawn_framed_session(
+            PrincipalRecord::local_admin(),
+            c_side,
+            Arc::new(NoopClientHandler),
+            SessionRegistry::new(),
+            SessionConfig::client_default(),
+        );
+        let _ = sess
+            .call_rpc(
+                "system.hello",
+                json!({ "framed": true, "features": features }),
+            )
+            .await
+            .unwrap();
+        sess
+    }
+
+    let client_a = connect_client(
+        &hub,
+        vec![FeatureFlag::FramedBinary, FeatureFlag::ResizeNotifications],
+    )
+    .await;
+    let client_b_no_resize = connect_client(&hub, vec![FeatureFlag::FramedBinary]).await;
+    let client_c = connect_client(
+        &hub,
+        vec![FeatureFlag::FramedBinary, FeatureFlag::ResizeNotifications],
+    )
+    .await;
+
+    let add_m = client_a
+        .call_rpc(
+            "machine.add",
+            json!({ "machine_id": "remote-w1", "via_command": "mock", "via_args": [] }),
+        )
+        .await
+        .unwrap();
+    assert!(add_m.error.is_none(), "machine.add err: {:?}", add_m.error);
+    let wait_m = Instant::now() + Duration::from_secs(3);
+    while hub.relay.get_machine("remote-w1").is_none() && Instant::now() < wait_m {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(hub.relay.get_machine("remote-w1").is_some());
+
+    let run_r = client_a
+        .call_rpc(
+            "terminal.run",
+            json!({ "machine": "remote-w1", "argv": ["sh"], "cols": 120, "rows": 40 }),
+        )
+        .await
+        .unwrap();
+    assert!(run_r.error.is_none(), "run err: {:?}", run_r.error);
+    let tid = run_r.result.unwrap()["terminal_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Client A attaches with initial cols=100, rows=30 -> single-step resize BEFORE First Paint
+    let att_a = client_a
+        .call_rpc(
+            "terminal.attach",
+            json!({ "machine": "remote-w1", "terminal_id": tid, "cols": 100, "rows": 30 }),
+        )
+        .await
+        .unwrap();
+    let ch_a = att_a.result.unwrap()["channel"].as_u64().unwrap() as u32;
+    let mut rx_a = client_a.register_channel(ch_a, 64);
+
+    {
+        let resizes = mock_holder.resizes.lock().unwrap();
+        assert!(
+            resizes
+                .iter()
+                .any(|(t, c, r, _, _)| t == &tid && *c == 100 && *r == 30),
+            "expected initial attach resize 100x30, got {resizes:?}"
+        );
+    }
+
+    let att_b = client_b_no_resize
+        .call_rpc(
+            "terminal.attach",
+            json!({ "machine": "remote-w1", "terminal_id": tid, "readonly": true }),
+        )
+        .await
+        .unwrap();
+    let ch_b = att_b.result.unwrap()["channel"].as_u64().unwrap() as u32;
+    let mut rx_b = client_b_no_resize.register_channel(ch_b, 64);
+
+    let att_c = client_c
+        .call_rpc(
+            "terminal.attach",
+            json!({ "machine": "remote-w1", "terminal_id": tid }),
+        )
+        .await
+        .unwrap();
+    let ch_c = att_c.result.unwrap()["channel"].as_u64().unwrap() as u32;
+    let _rx_c = client_c.register_channel(ch_c, 64);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    while rx_a.try_recv().is_ok() {}
+    while rx_b.try_recv().is_ok() {}
+
+    // Client C resizes to 110x35 -> A receives FrameKind::Resize, B (no ResizeNotifications) does NOT!
+    client_c.send_frame(Frame::resize(ch_c, 110, 35));
+    let got_resize_a = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(f) = rx_a.recv().await {
+            if f.kind == FrameKind::Resize {
+                return Some(f.parse_resize().unwrap());
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(got_resize_a, Some((110, 35)));
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while let Ok(f) = rx_b.try_recv() {
+        assert_ne!(
+            f.kind,
+            FrameKind::Resize,
+            "HubRelay must drop outbound Resize for clients without ResizeNotifications"
+        );
+    }
+
+    // Active viewer sends Facts with cell pixel dimensions & colors -> Holder receives pixel_width/height!
+    mock_holder.resizes.lock().unwrap().clear();
+    client_c.send_frame(
+        Frame::facts(
+            ch_c,
+            &FactsPayload {
+                cell_width_px: Some(9),
+                cell_height_px: Some(18),
+                fg_color: Some("#eeeeee".into()),
+                bg_color: Some("#111111".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let resizes = mock_holder.resizes.lock().unwrap();
+        assert!(
+            resizes.iter().any(|(t, c, r, pw, ph)| {
+                t == &tid && *c == 110 && *r == 35 && *pw == Some(990) && *ph == Some(630)
+            }),
+            "expected pixel resize 990x630, got: {resizes:?}"
+        );
+    }
+
+    // Headless WRITE_PTY is suppressed while active viewer is attached!
+    mock_holder.written_inputs.lock().unwrap().clear();
+    mock_holder.push_output(&tid, b"\x1b[c");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        mock_holder.written_inputs.lock().unwrap().is_empty(),
+        "headless WRITE_PTY must be suppressed while active viewer is attached"
+    );
+
+    // Focus reporting (?1004h) forwards CSI I / CSI O without setting human draft lock!
+    mock_holder.push_output(&tid, b"\x1b[?1004h");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client_c.send_frame(Frame::focus(ch_c, FocusState::Gained));
+    client_c.send_frame(Frame::focus(ch_c, FocusState::Lost));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let writes = mock_holder.written_inputs.lock().unwrap();
+        let joined: Vec<u8> = writes
+            .iter()
+            .filter(|(t, _)| t == &tid)
+            .flat_map(|(_, b)| b.iter().copied())
+            .collect();
+        assert!(
+            joined.windows(3).any(|w| w == b"\x1b[I") && joined.windows(3).any(|w| w == b"\x1b[O"),
+            "expected Focus CSI I / CSI O writes, got: {:?}",
+            String::from_utf8_lossy(&joined)
+        );
+    }
+    let send_ok = client_a
+        .call_rpc(
+            "terminal.send",
+            json!({ "machine": "remote-w1", "terminal_id": tid, "text": "ok\r" }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        send_ok.error.is_none(),
+        "Focus must not set human draft lock: {:?}",
+        send_ok.error
+    );
+
+    // Mode-aware KeyEncoder via terminal.keys: enable DECCKM (?1h) -> Up encodes as \x1bOA
+    mock_holder.written_inputs.lock().unwrap().clear();
+    mock_holder.push_output(&tid, b"\x1b[?1h");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let keys_r = client_a
+        .call_rpc(
+            "terminal.keys",
+            json!({ "machine": "remote-w1", "terminal_id": tid, "keys": ["Up", "Shift+Tab", "F1"] }),
+        )
+        .await
+        .unwrap();
+    assert!(keys_r.error.is_none(), "keys err: {:?}", keys_r.error);
+    let keys_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let found = {
+            let writes = mock_holder.written_inputs.lock().unwrap();
+            writes
+                .iter()
+                .any(|(t, b)| t == &tid && b.as_slice() == b"\x1bOA\x1b[Z\x1bOP")
+        };
+        if found {
+            break;
+        }
+        assert!(
+            Instant::now() < keys_deadline,
+            "timed out waiting for mode-aware keys write; got: {:?}",
+            mock_holder.written_inputs.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Active viewer steps down via Facts { readonly: true }
+    client_c.send_frame(
+        Frame::facts(
+            ch_c,
+            &FactsPayload {
+                readonly: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // ---- 3. Attach watermark dedup under concurrent output stream ----
+    let mock_c = mock_holder.clone();
+    let tid_c = tid.clone();
+    let pump = tokio::spawn(async move {
+        for i in 0..25 {
+            mock_c.push_output(&tid_c, format!("WM_MARKER_{i:02}\r\n").as_bytes());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+    let att_wm = client_a
+        .call_rpc(
+            "terminal.attach",
+            json!({ "machine": "remote-w1", "terminal_id": tid, "readonly": true }),
+        )
+        .await
+        .unwrap();
+    let ch_wm = att_wm.result.unwrap()["channel"].as_u64().unwrap() as u32;
+    let mut rx_wm = client_a.register_channel(ch_wm, 128);
+    pump.await.unwrap();
+
+    let mut wm_bytes = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while !String::from_utf8_lossy(&wm_bytes).contains("WM_MARKER_24") {
+            let Some(f) = rx_wm.recv().await else {
+                break;
+            };
+            if f.kind == FrameKind::Data {
+                client_a.send_credit(ch_wm, f.payload.len() as u32);
+                wm_bytes.extend_from_slice(&f.payload);
+            }
+        }
+    })
+    .await;
+    let wm_str = String::from_utf8_lossy(&wm_bytes);
+    for i in 0..25 {
+        let marker = format!("WM_MARKER_{i:02}");
+        assert!(
+            wm_str.contains(&marker),
+            "missing {marker} in attach stream"
+        );
+    }
+
+    let _ = client_a
+        .call_rpc(
+            "terminal.kill",
+            json!({ "machine": "remote-w1", "terminal_id": tid }),
+        )
+        .await;
+
+    // ---- 4. Exited terminal text freeze + immediate VtSession drop + 70-terminal LRU cap (<= 64) ----
+    let mut last_exited_tid = String::new();
+    for idx in 0..70 {
+        let r = client_a
+            .call_rpc(
+                "terminal.run",
+                json!({ "machine": "remote-w1", "argv": ["sh"], "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap();
+        assert!(r.error.is_none(), "run #{idx} failed: {:?}", r.error);
+        let t = r.result.unwrap()["terminal_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        mock_holder.push_output(
+            &t,
+            format!("line1_{idx}\r\nline2_{idx}\r\nline3_{idx}\r\nline4_{idx}\r\n").as_bytes(),
+        );
+        mock_holder.emit_exited(&t, Some(0));
+        last_exited_tid = t;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.terminals.vt_session_count().await > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        worker.terminals.vt_session_count().await,
+        0,
+        "all exited terminals must drop their C VtSession immediately"
+    );
+    assert!(
+        worker.terminals.retained_terminal_count() <= 64,
+        "exited metadata must be LRU-evicted to <= 64, got {}",
+        worker.terminals.retained_terminal_count()
+    );
+
+    let read_exited = client_a
+        .call_rpc(
+            "terminal.read",
+            json!({ "machine": "remote-w1", "terminal_id": last_exited_tid, "last_lines": 2 }),
+        )
+        .await
+        .unwrap();
+    assert!(read_exited.error.is_none());
+    let text = read_exited.result.unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        text.contains("line3_69") && text.contains("line4_69"),
+        "expected frozen exit text last 2 lines, got: {text:?}"
+    );
+
+    let att_exited = client_a
+        .call_rpc(
+            "terminal.attach",
+            json!({ "machine": "remote-w1", "terminal_id": last_exited_tid }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(att_exited.error.unwrap().kind(), ErrorKind::Conflict);
+
+    client_a.close();
+    client_b_no_resize.close();
+    client_c.close();
+    worker.shutdown();
+    hub.shutdown();
 }

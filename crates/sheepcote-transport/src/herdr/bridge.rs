@@ -58,10 +58,12 @@ pub async fn query_herdr_schema(socket_path: &Path) -> Result<serde_json::Value>
     let mut reader = BufReader::new(r);
     let n = reader.read_line(&mut line).await?;
     if n == 0 {
-        return Err(anyhow!("herdr endpoint closed before returning rpc.discover"));
+        return Err(anyhow!(
+            "herdr endpoint closed before returning rpc.discover"
+        ));
     }
-    let val: serde_json::Value = serde_json::from_str(line.trim())
-        .context("invalid JSON response from rpc.discover")?;
+    let val: serde_json::Value =
+        serde_json::from_str(line.trim()).context("invalid JSON response from rpc.discover")?;
     if let Some(err) = val.get("error") {
         return Err(anyhow!("rpc.discover error: {err}"));
     }

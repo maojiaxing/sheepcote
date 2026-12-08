@@ -1566,7 +1566,8 @@ impl WorkerRuntime {
             Arc::clone(&sandbox),
             filesystem.clone(),
             cfg.draft_idle_timeout_s,
-            cfg.vt_scrollback_lines,
+            cfg.effective_vt_scrollback_bytes()?,
+            cfg.vt_kitty_image_storage_limit_bytes()?,
             cfg.attach_backlog_limit_bytes()?,
             cfg.max_terminals_per_node,
         );
@@ -1693,7 +1694,8 @@ impl WorkerRuntime {
         );
         self.terminals.update_config(
             new_cfg.draft_idle_timeout_s,
-            new_cfg.vt_scrollback_lines,
+            new_cfg.effective_vt_scrollback_bytes()?,
+            new_cfg.vt_kitty_image_storage_limit_bytes()?,
             new_cfg.attach_backlog_limit_bytes()?,
             new_cfg.max_terminals_per_node,
         );
@@ -1703,6 +1705,8 @@ impl WorkerRuntime {
             "worker.allowed_exec_prefixes".into(),
             "worker.strip_env_prefixes".into(),
             "worker.draft_idle_timeout_s".into(),
+            "worker.vt_scrollback_bytes".into(),
+            "worker.vt_kitty_image_storage_bytes".into(),
             "worker.max_terminals_per_node".into(),
         ])
     }
@@ -1872,7 +1876,7 @@ impl WorkerRuntime {
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
             "terminal.read" => match parse_params(&req.params) {
-                Ok(p) => match self.terminals.read(p) {
+                Ok(p) => match self.terminals.read(p).await {
                     Ok(r) => ok_json(req.id, r),
                     Err(e) => RpcResponse::err(Some(req.id), e),
                 },
@@ -1914,7 +1918,7 @@ impl WorkerRuntime {
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
             "terminal.report_status" => match parse_params(&req.params) {
-                Ok(p) => match self.terminals.report_status(p) {
+                Ok(p) => match self.terminals.report_status(p).await {
                     Ok(r) => ok_json(req.id, r),
                     Err(e) => RpcResponse::err(Some(req.id), e),
                 },

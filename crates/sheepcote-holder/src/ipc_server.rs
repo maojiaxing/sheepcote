@@ -369,10 +369,12 @@ fn dispatch_holder_frame(
             terminal_id,
             cols,
             rows,
+            pixel_width,
+            pixel_height,
         } => {
             let pty = state.lock().unwrap().terminals.get(&terminal_id).cloned();
             match pty {
-                Some(p) => match p.resize(cols, rows) {
+                Some(p) => match p.resize(cols, rows, pixel_width, pixel_height) {
                     Ok(()) => {
                         let _ = tx.send(ok_reply(req_id, json!({ "ok": true })));
                     }

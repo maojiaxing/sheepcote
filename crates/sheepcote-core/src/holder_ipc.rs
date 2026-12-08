@@ -96,6 +96,8 @@ pub enum HolderFrame {
         terminal_id: String,
         cols: u16,
         rows: u16,
+        pixel_width: Option<u16>,
+        pixel_height: Option<u16>,
     },
     Signal {
         req_id: u64,
@@ -182,6 +184,10 @@ struct ResizeBody {
     terminal_id: String,
     cols: u16,
     rows: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pixel_width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pixel_height: Option<u16>,
 }
 #[derive(Serialize, Deserialize)]
 struct SignalBody {
@@ -301,6 +307,8 @@ impl Decoder for HolderIpcCodec {
                     terminal_id: b.terminal_id,
                     cols: b.cols,
                     rows: b.rows,
+                    pixel_width: b.pixel_width,
+                    pixel_height: b.pixel_height,
                 }
             }
             TAG_SIGNAL => {
@@ -466,6 +474,8 @@ impl Encoder<HolderFrame> for HolderIpcCodec {
                 terminal_id,
                 cols,
                 rows,
+                pixel_width,
+                pixel_height,
             } => {
                 body.put_u8(TAG_RESIZE);
                 body.extend_from_slice(&serde_json::to_vec(&ResizeBody {
@@ -473,6 +483,8 @@ impl Encoder<HolderFrame> for HolderIpcCodec {
                     terminal_id,
                     cols,
                     rows,
+                    pixel_width,
+                    pixel_height,
                 })?);
             }
             HolderFrame::Signal {

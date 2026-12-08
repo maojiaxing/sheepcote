@@ -129,7 +129,7 @@
           | * Zero Inbound Network Ports |        | * User-Session Task (NOT S0) |
           | * LocalIpc + Local Audit Log |        | * Zero Inbound Network Ports |
           | * WorkerLocalSandbox         |        | * LocalIpc + Local Audit Log |
-          | * alacritty_terminal + vte   |        | * WorkerLocalSandbox + VT    |
+          | * libghostty-vt (VT Actor)   |        | * WorkerLocalSandbox + VT    |
           +---------------+--------------+        +---------------+--------------+
                           | Holder IPC (OS User ACL)              | Holder IPC (OS User ACL)
                           | Auto-spawned detached daemon          | Auto-spawned detached daemon
@@ -273,8 +273,8 @@
 
 *   **`OSC 7501` 语法与语义**：格式为 `ESC ] 7501 ; <key=value;...> BEL`（或 `ST` 终止 `ESC \`），由受控 CLI 或终端包装脚本发射。`status` 合法枚举为 `idle`、`working`、`done`、`blocked`、`error`（默认 `idle`）；`turn` 为无符号单调计数器（初值 `0`），每当状态离开 `working` 进入其他态时 `turn += 1`。未发射 `OSC 7501` 的普通 Shell/CLI 保持 `status = idle`；Windows ConPTY 过滤自定义 OSC 时可通过 `terminal.report_status` 侧信道 RPC 等价上报。
 *   **`holder` 缓冲 vs. `attach` 观察者缓冲与平台重绘**：
-    *   `2 MiB` 为 `sheepcote-holder` 单终端上游偏移环形缓冲；当突发输出导致 `core` 落后超过 `2 MiB` 时，`holder` 推进读游标并发出 `StreamGap`，`core` 注入 `CAN (0x18)` 仅用于中止截断转义序列并重置本地 `alacritty_terminal` 解析器，随后由 `holder` 触发平台原生全屏重绘（POSIX `TIOCSWINSZ` 与 Windows `ResizePseudoConsole` 均执行 `cols ± 1` 微调再复原以触发应用重绘）。
-    *   `4 MiB` 为 `core` 面向单个慢速 `terminal.attach` 观察者的待发背压队列上限；超限时清空该观察者积压，从 `alacritty_terminal` 当前权威屏幕状态重新序列化全屏 ANSI 快照（前导 `CAN` + 清屏重绘帧）下发，不影响其他观察者。
+    *   `2 MiB` 为 `sheepcote-holder` 单终端上游偏移环形缓冲；当突发输出导致 `core` 落后超过 `2 MiB` 时，`holder` 推进读游标并发出 `StreamGap`，`core` 注入 `CAN (0x18)` 仅用于中止截断转义序列并重置本地 `libghostty-vt` 解析器与 `OSC 7501` 扫描器，随后由 `holder` 触发平台原生全屏重绘（POSIX `TIOCSWINSZ` 保留像素尺寸并执行 `cols ± 1` 微调复原，Windows `ResizePseudoConsole` 执行 `cols ± 1` 微调复原）。
+    *   `4 MiB` 为 `core` 面向单个慢速 `terminal.attach` 观察者的待发背压队列上限；超限时清空该观察者积压，经 `libghostty-vt` `VT Formatter`（`ViewportOnly` 档位）重新序列化含完整终端模式与光标状态的权威视口快照（前导 `CAN` + 清屏重绘帧）下发，不影响其他观察者；首次 `terminal.attach` 下发带预算保护（`attach_backlog_limit / 2`）的 `FirstPaint` 快照并通过 `applied_offset` 水位实现零竞态衔接。
 
 #### 4.4 并发防死锁、2 级并发隔离、流完成屏障与多跳中继
 
@@ -349,7 +349,7 @@
 | **SSH 服务端与客户端** | Hub 进程内嵌 `russh`（`:2222` 专有 subsystem，字节 0 起 Framed）；Worker 仅作 `russh` 出站客户端（零入站监听），`--via` 为外部管道穿透通道 | 同一份内嵌 `russh` 代码，零系统 `sshd`、零 OS 账户、无 `ControlMaster` 依赖 |
 | **本地 IPC（OpenRPC 与 `holder`）** | `0700` 运行目录下的 `0600` Unix Domain Socket（`sheepcote.sock` 与 `holder.sock` 分离），以 OS 用户边界作为唯一本地信任边界 | Named Pipe（`sheepcote-rpc-<session>` 与 `sheepcote-holder-<session>` 分离，拒绝远端 SMB 客户端 + 当前用户 SID DACL），以 OS 用户边界作为唯一本地信任边界 |
 | **PTY 托管与进程树** | `portable-pty` + POSIX 进程组探测与信号 + `TIOCSWINSZ`（`cols ± 1` 抖动触发 `SIGWINCH` 重绘） | 直调 Win32 ConPTY（`CreatePseudoConsole` + `CREATE_SUSPENDED` 先绑定 Windows Job Object 再恢复执行消除挂载竞态；ETX `0x03` 经 ConPTY 输入管道投递；Job Object 探测与完整清除子进程树；`ResizePseudoConsole` `cols ± 1` 抖动屏幕重绘） |
-| **VT 解析与 OSC 7501** | 纯 Rust `alacritty_terminal` + `vte` 预扫描提取 OSC 7501 | 同一套纯 Rust 解析器；提供 `terminal.report_status` 侧信道兜底应对 ConPTY 过滤未知 OSC |
+| **VT 解析与 OSC 7501** | 静态链接 `libghostty-vt`（Single VT Actor 线程 + `kitty-graphics`）+ 字节级 `OSC 7501` 扫描器 | 同一套静态链接 `libghostty-vt` 解析器；提供 `terminal.report_status` 侧信道兜底应对 ConPTY 过滤未知 OSC |
 | **`holder` 自拉起与重连** | `core` 探测并脱离会话拉起单实例 `holder`；单 `2 MiB` 偏移环形缓冲 + `StreamGap`（握手含 `protocol_version: u32`） | `core` 探测并脱离会话拉起单实例 `holder`；单 `2 MiB` 偏移环形缓冲 + `StreamGap` |
 | **路径越界防护** | 规范化真实路径并逐组件校验（未创建目标校验已存在父目录） | 规范化处理扩展路径前缀 + 大小写折叠比对 + 拦截 NTFS 备用数据流、8.3 短名与保留设备名 |
 | **配置重载与 OS 服务** | `system.reload` RPC（兼容 `SIGHUP`）；Hub/Worker 用 `systemd --user` / `launchd` | `system.reload` RPC（无 `SIGHUP`）；Worker 用用户登录会话计划任务（避开 Session 0），Hub 支持用户计划任务（免提权）或可选无头 Windows Service |
@@ -445,7 +445,7 @@
 ### Performance & Latency
 
 *   **目标规模容量基线与 SLO（5–10 人 / ~50 Agent）**：控制面峰值 50–150 RPC/s；单写者 Actor 通过自适应 Group Commit（32–64 条/批，事务内纯元数据执行 `< 1 ms` 不含 `fsync`）、内存心跳隔离以及事务外 I/O 池解耦 `blobs/` 磁盘操作，目标持久写吞吐 SLO `>= 150 RPC/s`（Linux P95 事务提交延迟目标 `< 10 ms`，Windows NTFS 延迟在阶段 1 基准压测中实测校准）。
-*   **内存与硬件预算**：单 Hub 实例内存预算 `<= 512 MiB`（1 vCPU），由**全局中继缓冲硬上限 `128 MiB`**、单通道 `256 KiB` 缓冲、`EventBus` 环形缓冲 `16,384` 条（`<= 32 MiB`）与单条 Ch 0 帧 `<= 2 MiB`（文本响应 `<= 1 MiB`）共同约束；每台 Worker 单 PTY 底座内存 `~12–16 MiB`（`vt_scrollback_lines = 2000` + 单 `2 MiB` `holder` 环形缓冲），50 个并发 CLI Agent 建议分摊在 2–4 台 Worker 主机。
+*   **内存与硬件预算**：单 Hub 实例内存预算 `<= 512 MiB`（1 vCPU），由**全局中继缓冲硬上限 `128 MiB`**、单通道 `256 KiB` 缓冲、`EventBus` 环形缓冲 `16,384` 条（`<= 32 MiB`）与单条 Ch 0 帧 `<= 2 MiB`（文本响应 `<= 1 MiB`）共同约束；每台 Worker 单 PTY 底座由 `vt_scrollback_bytes = "10MiB"`、`vt_kitty_image_storage_bytes = "16MiB"` 与单 `2 MiB` `holder` 环形缓冲共同封顶（终端退出后立即冻结尾部 `<= 1 MiB` 纯文本并释放 C 层资源，已退出元数据最多保留 `64` 条 / `24h`），50 个并发 CLI Agent 建议分摊在 2–4 台 Worker 主机。
 *   **多路复用延迟与心跳活性**：在 10 Mbps / 50 ms RTT 仿真限速下同时承载 200 MiB 慢读下载与交互流量时，统一采用固定 `16 KiB` 数据块、`256 KiB` 应用层 `CREDIT` 窗口、标准 `TCP_NODELAY` 与 2 级出站队列（Ch 0 控制帧优先于 `Ch >= 1` 数据帧）保障 **Hub 进程内部控制面转发与排队 P95 `< 50 ms`**（不含底层 WAN 传播 RTT；若阶段 2 基准未达标再按实测补 OS 级调优）；双栈强制 15 秒 Ch 0 `system.ping` 心跳，连续 3 个窗口（45 秒）无响应经 RAII 回收。
 
 ### Rollout & Rollback
@@ -510,7 +510,7 @@
 | 协议、配置与错误 | `serde = "1"`、`serde_json = "1"`、`schemars = "0.8"`、`toml = "0.8"`、`base64 = "0.22"`、`hex = "0.4"`、`sha2 = "0.10"`、`rand = "0.8"`、`subtle = "2"`、`ulid = "1"`、`thiserror = "2"`、`anyhow = "1"` | `schemars 0.8` 产出 OpenRPC 1.x 兼容 JSON Schema Draft-07；`subtle` 用于 `token_hashes` 常量时间比对 |
 | 存储与基准 | `redb = ">=2.4, <3"`、`directories = "5"`、`tempfile = "3"` | 需 `>= 2.4` 提供 `ReadOnlyDatabase::open` 供离线 `db-dump` 使用；`benches/group_commit.rs` 采用 `[[bench]] harness = false` 自统计吞吐与 P95 |
 | 双栈传输与 TLS | `russh = "0.49"`、`russh-keys = "0.49"`、`ssh-key = "0.6"`、`axum = "0.8"`（`features = ["ws"]`）、`hyper = "1"`、`hyper-util = "0.1"`、`tower = "0.5"`、`http-body-util = "0.1"`、`tokio-rustls = "0.26"`、`rustls = "0.23"`、`rustls-pki-types = "1"`、`rustls-pemfile = "2"`、`tokio-tungstenite = "0.26"`（`features = ["rustls-tls-webpki-roots"]`，**无 `ring` feature**）、`tower-http = "0.6"`、`rcgen = "0.13"`（dev-dep） | **全工作空间对 `rustls`、`tokio-rustls`、`russh` 显式设 `default-features = false` 关闭 `aws-lc-rs`，统一启用 `ring`**（`rustls`：`["ring","std","tls12","logging"]`；`tokio-rustls`：`["ring","tls12","logging"]`；`russh`：`["ring"]`），启动调用 `CryptoProvider::install_default()`；`hyper` + `http-body-util` 驱动自定义 `tokio-rustls` `axum` 服务与出站 HTTPS 客户端 |
-| 终端、路径与 OS | `portable-pty = "0.8"`（仅 POSIX）、`alacritty_terminal = "0.24"`、`vte = "0.13"`、`dunce = "1"`、`nix = "0.29"`、`windows-sys = "0.59"` | Windows PTY 直调 Win32 ConPTY + `Windows Job Object`；路径规范化用 `dunce` |
+| 终端、路径与 OS | `portable-pty = "0.8"`（仅 POSIX）、`libghostty-vt = "0.2.2"`（静态链接 + `kitty-graphics`，构建期需 Zig `0.15.2`）、`dunce = "1"`、`nix = "0.29"`、`windows-sys = "0.59"` | Windows PTY 直调 Win32 ConPTY + `Windows Job Object`；路径规范化用 `dunce`；支持 `GHOSTTY_SOURCE_DIR` / `GHOSTTY_ZIG_SYSTEM_DIR` / `LIBGHOSTTY_VT_SYS_OPTIMIZE` 离线与优化构建 |
 | CLI 与可观测性 | `clap = "4"`、`tracing = "0.1"`、`tracing-subscriber = "0.3"`、`metrics = "0.24"`、`metrics-exporter-prometheus = "0.16"` | `/metrics` 导出标准 Prometheus 文本格式 |
 
 *   **显式套接字与 mTLS 接线**：`ssh/server.rs`、`ssh/client.rs`、`http/server.rs` 与 `http/client.rs` 统一显式通过 `tokio::net::TcpListener::accept()` / `TcpStream::connect()` 调用 `set_nodelay(true)`，再交由 `russh::server::run_stream` / `connect_stream`、自定义 `tokio-rustls` + `hyper-util` 接受循环（在 TLS 握手完成时提取客户端 mTLS DER 证书指纹注入 `axum` 请求扩展）及出站 HTTPS/WSS 客户端。
@@ -623,7 +623,7 @@
 #### E. `sheepcote.toml` 配置基线与 `machine: None` 路由
 
 *   **`[hub]` 默认项**：`role = "hub" | "standalone"`、`ssh_listen = "127.0.0.1:2222"`、`http_listen = "127.0.0.1:8443"`、`tls_cert`、`tls_key`（缺失时报错拒启）、`mtls_ca?`、`ssh_host_key`、`state_dir`、`[[hub.bootstrap_principals]]`（仅首次启动 `principals` 表为空时写入）、`immediate_concurrency_per_session = 64`、`long_wait_concurrency_per_session = 16`、`rpc_rate_limit_per_principal_min = 600`、`agent_heartbeat_timeout_s = 45`、`group_commit_max_batch = 64`、`global_relay_buffer_limit = "128MiB"`、`event_bus_ring_capacity = 16384`、`total_blobs_quota = "10GiB"` 及 §5 `inbox` 默认租约/熔断参数。
-*   **`[worker]` 默认项**：`state_dir`（统一存放 `node_identity.key`、`node_token.json`、`staging/`、`audit/`、`run/`）、`machine_allowed_roots`、`allowed_exec_prefixes`、`strip_env_prefixes = ["SHEEPCOTE_"]`、`draft_idle_timeout_s = 60`、`vt_scrollback_lines = 2000`、`holder_ring_buffer = "2MiB"`、`attach_backlog_limit = "4MiB"`、`max_terminals_per_node = 32`、`terminal_staging_quota = "256MiB"`、`node_staging_quota = "1GiB"`。
+*   **`[worker]` 默认项**：`state_dir`（统一存放 `node_identity.key`、`node_token.json`、`staging/`、`audit/`、`run/`）、`machine_allowed_roots`、`allowed_exec_prefixes`、`strip_env_prefixes = ["SHEEPCOTE_"]`、`draft_idle_timeout_s = 60`、`vt_scrollback_bytes = "10MiB"`（兼容旧字段 `vt_scrollback_lines`）、`vt_kitty_image_storage_bytes = "16MiB"`、`holder_ring_buffer = "2MiB"`、`attach_backlog_limit = "4MiB"`、`max_terminals_per_node = 32`、`terminal_staging_quota = "256MiB"`、`node_staging_quota = "1GiB"`。`[herdr]` 支持可选 `default_shell`（未配置时 Unix 回退 `$SHELL` basename → `"sh"`，Windows 回退 `"pwsh"`）。
 *   **`<session>` 派生与目录回退**：`<session>` 取自 `[hub].state_dir` 或 `[worker].state_dir` 规范路径的 `SHA-256` 前 12 位小写 hex；POSIX `XDG_RUNTIME_DIR` 未设置时，运行目录回退至 `<state_dir>/run`（权限 `0700`）。
 *   **`Standalone` 与 `machine: None` 路由**：`--with-local-worker` 通过一对内存双工 `mpsc<Frame>` `SessionTransport` 将本机 Worker 注册为 `"local"` 至 `hub_relay.rs`（控制面与 `Ch >= 1` 流复用同一中继路径），`machine: None` 路由至 `"local"`；纯 Hub 模式收到 `machine: None` 的 Worker 类方法返回 `ErrorKind::NotFound`。
 
@@ -787,7 +787,7 @@
 
 ##### 28. `./crates/sheepcote-runtime/src/vt.rs` & `./crates/sheepcote-runtime/src/holder_client.rs` (Create)
 *   **Type / Scope**：纯 Rust VT 屏幕状态、`OSC 7501` 扫描、ANSI 快照序列化与 `holder` 自动拉起/IPC 客户端
-*   **Proposed Changes**：`vt.rs` 封装 `alacritty_terminal` 与轻量 `OSC 7501` 扫描器（更新 `status` 与 `turn`），实现 `alacritty_terminal::Grid` 到全屏 ANSI 转义序列序列化器（覆盖 SGR 属性、光标位置与备用屏模式，供慢观察者 `> 4 MiB` 重绘），收到 `StreamGap` 时中止残余转义序列、重置本地解析器并通知 `holder` 触发屏幕重绘；`holder_client.rs` 复用 `sheepcote-core::local_ipc` 探测本机 `holder`，未运行时以脱离会话方式自动拉起 `sheepcote holder` 并按 `50ms -> 200ms`（总超时 `5s`）轮询就绪。
+*   **Proposed Changes**：`vt.rs` 通过共享单专用 OS 线程（`sheepcote-vt` Single VT Actor）托管 `!Send` 的 `libghostty_vt::Terminal`（启用 `kitty-graphics`）与 `key::Encoder`，保留字节级 `OSC 7501` 扫描器，提供双档位 `VT Formatter` 快照（`FirstPaint` 预算保护 + `ViewportOnly` 慢观察者重置）、`PLAIN Formatter` 软折行还原读屏、增量尾部窗口 `MatchOutput`、模式感知 `KeyEncoder`、Focus 编码、无头 `on_pty_write` 应答与 `StreamGap` `CAN (0x18)` 复位；`holder_client.rs` 复用 `sheepcote-core::local_ipc` 探测本机 `holder`，支持像素级 `Resize` 透传，未运行时以脱离会话方式自动拉起 `sheepcote holder` 并按 `50ms -> 200ms`（总超时 `5s`）轮询就绪。
 
 ##### 29. `./crates/sheepcote-runtime/src/services/`（`mod.rs`, `router.rs`, `system.rs`, `terminal.rs`, `filesystem.rs`, `store.rs`, `agent.rs`, `inbox.rs`, `events.rs`, `machine.rs`） (Create)
 *   **Type / Scope**：8 个内核命名空间业务逻辑与路由

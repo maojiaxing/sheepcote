@@ -81,6 +81,11 @@ pub trait FrameWriter: Send + 'static {
 /// Full-duplex 9-byte framed transport accepted by `SessionAcceptor`.
 pub trait SessionTransport: Send + 'static {
     fn kind(&self) -> TransportKind;
+    /// Optional pre-negotiated session feature flags (e.g. for `herdr` connections whose
+    /// `hello` upgrade occurred in Plain NDJSON mode before framing began).
+    fn initial_features(&self) -> Vec<sheepcote_proto::methods::FeatureFlag> {
+        Vec::new()
+    }
     fn into_split(self: Box<Self>) -> (Box<dyn FrameReader>, Box<dyn FrameWriter>);
 }
 

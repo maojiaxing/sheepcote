@@ -100,6 +100,7 @@ machine_allowed_roots = ["/tmp/sheepcote-work"]
 allowed_exec_prefixes = [
     ["sh"],
     ["bash"],
+    ["zsh"],
     ["git"],
     ["cargo"],
 ]
@@ -110,8 +111,12 @@ strip_env_prefixes = ["SHEEPCOTE_"]
 # [RELOADABLE] Seconds of human idle before releasing uncommitted draft lock on terminal.send
 draft_idle_timeout_s = 60
 
-# [RELOADABLE] Terminal VT scrollback lines
-vt_scrollback_lines = 2000
+# [RELOADABLE] Per-terminal VT scrollback byte cap for libghostty-vt (default: "10MiB")
+# Legacy `vt_scrollback_lines` is still accepted as a deprecated fallback (1 line ≈ 512B).
+vt_scrollback_bytes = "10MiB"
+
+# [RELOADABLE] Per-terminal Kitty Graphics image storage limit (default: "16MiB", "0" disables)
+vt_kitty_image_storage_bytes = "16MiB"
 
 # [RESTART] Holder per-terminal ring buffer size (e.g. "2MiB")
 holder_ring_buffer = "2MiB"
@@ -137,4 +142,9 @@ session = "default"
 # socket_path = "/run/user/1000/herdr-core/default.sock"
 # Audit principal ID for the synthetic OS-user-gated local admin principal (default: "local-herdr")
 # principal_id = "local-herdr"
+# Optional interactive default shell for `terminal.run` without argv/cmd/line.
+# Accepts a single command string ("zsh") or an argv array (["zsh", "-l"]).
+# When unset, resolves basename($SHELL) on Unix (falling back to "sh", or "pwsh" on Windows).
+# Note: ensure the resolved program name is permitted in `[worker].allowed_exec_prefixes`.
+# default_shell = ["zsh", "-l"]
 

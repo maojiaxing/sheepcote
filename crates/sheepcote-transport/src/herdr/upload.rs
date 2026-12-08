@@ -171,7 +171,10 @@ mod tests {
         assert_eq!(reg.get_mut("fup_1").unwrap().available_credit, 0);
 
         // Queue deferred finish while 1 chunk is still awaiting credit
-        let finish_rpc = Frame::data(0, br#"{"jsonrpc":"2.0","id":9,"method":"filesystem.upload_finish"}"#.as_slice());
+        let finish_rpc = Frame::data(
+            0,
+            br#"{"jsonrpc":"2.0","id":9,"method":"filesystem.upload_finish"}"#.as_slice(),
+        );
         {
             let up = reg.get_mut("fup_1").unwrap();
             up.deferred_finish = Some(finish_rpc.clone());

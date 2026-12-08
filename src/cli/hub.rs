@@ -149,9 +149,7 @@ pub async fn run(config_path: Option<&Path>, args: HubArgs) -> Result<()> {
         let hub_herdr = Arc::clone(&hub);
         let sd_herdr = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            if let Err(e) =
-                serve_herdr(herdr_cfg, hub_herdr.clone(), hub_herdr, sd_herdr).await
-            {
+            if let Err(e) = serve_herdr(herdr_cfg, hub_herdr.clone(), hub_herdr, sd_herdr).await {
                 tracing::error!(error = %e, "Hub herdr compat listener exited with error");
             }
         }))

@@ -12,7 +12,7 @@ use crate::herdr::errors::{
     not_supported_response,
 };
 use crate::herdr::upload::HerdrUploadRegistry;
-use crate::herdr::{HerdrConfig, HERDR_DOC_NAMESPACE};
+use crate::herdr::{resolve_default_shell, HerdrConfig, HERDR_DOC_NAMESPACE};
 use anyhow::Result;
 use async_trait::async_trait;
 use base64::Engine;
@@ -22,7 +22,9 @@ use sheepcote_core::ports::{
     CallContext, FrameReader, FrameWriter, RpcDispatcher, SessionTransport, TransportKind,
 };
 use sheepcote_proto::frame::{Frame, FrameKind};
-use sheepcote_proto::methods::{EventEnvelope, EventPayload, EventScope, StoreEventFilter};
+use sheepcote_proto::methods::{
+    EventEnvelope, EventPayload, EventScope, FeatureFlag, StoreEventFilter,
+};
 use sheepcote_proto::rpc::{
     ErrorKind, RpcId, RpcMessage, RpcRequest, RpcResponse, JSONRPC_VERSION,
 };
@@ -259,10 +261,7 @@ fn resolve_file_path_with_cwd(obj: &mut Map<String, Value>) -> Option<String> {
         .remove("cwd")
         .and_then(|v| v.as_str().map(expand_tilde))
         .filter(|s| !s.trim().is_empty());
-    let raw_path = obj
-        .get("path")
-        .and_then(Value::as_str)
-        .map(expand_tilde)?;
+    let raw_path = obj.get("path").and_then(Value::as_str).map(expand_tilde)?;
     let resolved = if Path::new(&raw_path).is_absolute() {
         raw_path
     } else if let Some(base) = cwd {
@@ -338,7 +337,11 @@ fn normalize_machine_only(obj: &mut Map<String, Value>) {
     }
 }
 
-fn extract_argv(obj: &mut Map<String, Value>, default_shell: bool) -> Result<Vec<String>, String> {
+fn extract_argv(
+    obj: &mut Map<String, Value>,
+    default_shell: bool,
+    configured_default_shell: Option<&[String]>,
+) -> Result<Vec<String>, String> {
     let line = obj
         .remove("line")
         .and_then(|v| v.as_str().map(ToString::to_string))
@@ -363,7 +366,7 @@ fn extract_argv(obj: &mut Map<String, Value>, default_shell: bool) -> Result<Vec
                     return Ok(vec!["sh".to_string(), "-c".to_string(), l]);
                 }
                 if default_shell {
-                    return Ok(vec!["sh".to_string()]);
+                    return Ok(resolve_default_shell(configured_default_shell));
                 }
                 return Err("argv/cmd/line must not be empty".to_string());
             }
@@ -375,7 +378,7 @@ fn extract_argv(obj: &mut Map<String, Value>, default_shell: bool) -> Result<Vec
                     return Ok(vec!["sh".to_string(), "-c".to_string(), l]);
                 }
                 if default_shell {
-                    return Ok(vec!["sh".to_string()]);
+                    return Ok(resolve_default_shell(configured_default_shell));
                 }
                 return Err("cmd must not be empty".to_string());
             }
@@ -386,7 +389,7 @@ fn extract_argv(obj: &mut Map<String, Value>, default_shell: bool) -> Result<Vec
                 return Ok(vec!["sh".to_string(), "-c".to_string(), l]);
             }
             if default_shell {
-                return Ok(vec!["sh".to_string()]);
+                return Ok(resolve_default_shell(configured_default_shell));
             }
             Err("missing required `argv`, `line`, or `cmd` parameter".to_string())
         }
@@ -467,7 +470,10 @@ pub fn to_herdr_terminal(val: Value) -> Value {
         .and_then(|o| o.get("turn"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let pid = obj.and_then(|o| o.get("pid")).cloned().unwrap_or(Value::Null);
+    let pid = obj
+        .and_then(|o| o.get("pid"))
+        .cloned()
+        .unwrap_or(Value::Null);
     let labels = obj
         .and_then(|o| o.get("labels"))
         .cloned()
@@ -562,6 +568,15 @@ fn minimal_finished_terminal(tid: &str, reason: &str, signal: Option<i32>) -> Va
 /// Translates an inbound `herdr-core` JSON-RPC request into a `sheepcote` `RpcRequest`
 /// (or a local response / upload action).
 pub fn translate_request(req: RpcRequest, is_framed: bool) -> TranslatedRequest {
+    translate_request_with_shell(req, is_framed, None)
+}
+
+/// Translates an inbound `herdr-core` JSON-RPC request with an optional configured `[herdr].default_shell`.
+pub fn translate_request_with_shell(
+    req: RpcRequest,
+    is_framed: bool,
+    default_shell: Option<&[String]>,
+) -> TranslatedRequest {
     let id = req.id.clone();
     let method = req.method.as_str();
 
@@ -600,10 +615,7 @@ pub fn translate_request(req: RpcRequest, is_framed: bool) -> TranslatedRequest 
                 || params_obj
                     .get("features")
                     .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        arr.iter()
-                            .any(|v| v.as_str() == Some("framed_binary"))
-                    });
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("framed_binary")));
             // Strip ExecStderrFrame so Hub never emits FrameKind::Stderr (kind = 7) to herdr clients.
             if let Some(features) = params_obj.get_mut("features").and_then(Value::as_array_mut) {
                 features.retain(|v| v.as_str() != Some("exec_stderr_frame"));
@@ -628,7 +640,10 @@ pub fn translate_request(req: RpcRequest, is_framed: bool) -> TranslatedRequest 
             normalize_machine_only(&mut params_obj);
             normalize_cwd_param(&mut params_obj);
             // Upstream `terminal.run` passes `size: { cols, rows }`
-            if let Some(size_obj) = params_obj.remove("size").and_then(|v| v.as_object().cloned()) {
+            if let Some(size_obj) = params_obj
+                .remove("size")
+                .and_then(|v| v.as_object().cloned())
+            {
                 if !params_obj.contains_key("cols") {
                     if let Some(c) = size_obj.get("cols") {
                         params_obj.insert("cols".to_string(), c.clone());
@@ -640,7 +655,7 @@ pub fn translate_request(req: RpcRequest, is_framed: bool) -> TranslatedRequest 
                     }
                 }
             }
-            match extract_argv(&mut params_obj, true) {
+            match extract_argv(&mut params_obj, true, default_shell) {
                 Ok(argv) => {
                     params_obj.insert("argv".to_string(), json!(argv));
                     TranslatedRequest::Forward {
@@ -1056,7 +1071,7 @@ pub fn translate_request(req: RpcRequest, is_framed: bool) -> TranslatedRequest 
                     params_obj.insert("timeout_ms".to_string(), json!(ms));
                 }
             }
-            match extract_argv(&mut params_obj, false) {
+            match extract_argv(&mut params_obj, false, None) {
                 Ok(argv) => {
                     params_obj.insert("argv".to_string(), json!(argv));
                     TranslatedRequest::Forward {
@@ -1072,7 +1087,7 @@ pub fn translate_request(req: RpcRequest, is_framed: bool) -> TranslatedRequest 
         "exec" => {
             normalize_machine_only(&mut params_obj);
             normalize_cwd_param(&mut params_obj);
-            match extract_argv(&mut params_obj, false) {
+            match extract_argv(&mut params_obj, false, None) {
                 Ok(argv) => {
                     params_obj.insert("argv".to_string(), json!(argv));
                     TranslatedRequest::Forward {
@@ -1546,7 +1561,13 @@ pub fn translate_response(
         } => {
             let ch = result.get("channel").and_then(Value::as_u64).unwrap_or(0);
             let mut term = conn_state
-                .and_then(|st| st.lock().unwrap().known_terminals.get(&terminal_id).cloned())
+                .and_then(|st| {
+                    st.lock()
+                        .unwrap()
+                        .known_terminals
+                        .get(&terminal_id)
+                        .cloned()
+                })
                 .unwrap_or_else(|| {
                     to_herdr_terminal(json!({
                         "terminal_id": terminal_id,
@@ -1565,7 +1586,7 @@ pub fn translate_response(
             json!({
                 "channel": ch,
                 "terminal": term,
-                "resize_notifications": false,
+                "resize_notifications": true,
                 "automatic_input": true,
             })
         }
@@ -1628,12 +1649,7 @@ pub fn translate_response(
         }
         PendingRpcKind::TerminalKill { terminal_id } => {
             let mut t = conn_state
-                .and_then(|st| {
-                    st.lock()
-                        .unwrap()
-                        .known_terminals
-                        .remove(&terminal_id)
-                })
+                .and_then(|st| st.lock().unwrap().known_terminals.remove(&terminal_id))
                 .unwrap_or_else(|| minimal_finished_terminal(&terminal_id, "killed", Some(9)));
             if let Some(obj) = t.as_object_mut() {
                 obj.insert("state".to_string(), json!("finished"));
@@ -1711,10 +1727,8 @@ pub fn translate_response(
                                 if let Some(mid) = obj.get("machine_id").cloned() {
                                     obj.entry("name".to_string()).or_insert(mid);
                                 }
-                                let online = obj
-                                    .get("online")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false);
+                                let online =
+                                    obj.get("online").and_then(Value::as_bool).unwrap_or(false);
                                 obj.entry("state".to_string()).or_insert(json!(if online {
                                     "connected"
                                 } else {
@@ -1743,8 +1757,7 @@ pub fn translate_response(
                 .unwrap_or_else(|| {
                     decode_b64_lossy(result.get("content_b64").and_then(Value::as_str))
                 });
-            let value: Value =
-                serde_json::from_str(&raw_str).unwrap_or(Value::String(raw_str));
+            let value: Value = serde_json::from_str(&raw_str).unwrap_or(Value::String(raw_str));
             json!({
                 "value": value,
                 "version": version,
@@ -2378,6 +2391,14 @@ where
         TransportKind::LocalIpc
     }
 
+    fn initial_features(&self) -> Vec<FeatureFlag> {
+        vec![
+            FeatureFlag::FramedBinary,
+            FeatureFlag::AutomaticInput,
+            FeatureFlag::ResizeNotifications,
+        ]
+    }
+
     fn into_split(self: Box<Self>) -> (Box<dyn FrameReader>, Box<dyn FrameWriter>) {
         let (read_half, write_half) = tokio::io::split(self.inner);
         let (synthetic_rx_tx, synthetic_rx_rx) = mpsc::unbounded_channel::<Frame>();
@@ -2417,6 +2438,7 @@ where
             state: Arc::clone(&state),
             local_queue: VecDeque::new(),
             max_stream_chunk_len: self.cfg.max_stream_chunk_len,
+            default_shell: self.cfg.default_shell.clone(),
         };
         let writer = HerdrFrameWriter {
             wire_out_tx,
@@ -2437,6 +2459,7 @@ struct HerdrFrameReader<R> {
     state: Arc<Mutex<HerdrConnectionState>>,
     local_queue: VecDeque<Frame>,
     max_stream_chunk_len: usize,
+    default_shell: Option<Vec<String>>,
 }
 
 impl<R> HerdrFrameReader<R> {
@@ -2459,132 +2482,133 @@ impl<R> HerdrFrameReader<R> {
         };
 
         match parsed {
-            RpcMessage::Request(req) => match translate_request(req, true) {
-                TranslatedRequest::Forward { req: fwd, kind } => {
-                    self.state
-                        .lock()
-                        .unwrap()
-                        .pending_rpcs
-                        .insert(fwd.id.clone(), kind);
-                    if let Ok(bytes) = RpcMessage::Request(fwd).to_vec() {
-                        self.local_queue.push_back(Frame::data(0, bytes));
-                    }
-                }
-                TranslatedRequest::LocalResponse(val) => {
-                    self.send_direct_client_json(&val);
-                }
-                TranslatedRequest::UploadAction(action) => match action {
-                    UploadAction::Chunk {
-                        id,
-                        client_id,
-                        bytes,
-                    } => {
-                        let (ready_frames, total_received) = {
-                            let mut st = self.state.lock().unwrap();
-                            let Some(up) = st.uploads.get_mut(&client_id) else {
-                                drop(st);
-                                self.send_direct_client_json(&not_found_response(
-                                    &id,
-                                    format!("transfer `{client_id}` not found"),
-                                ));
-                                return;
-                            };
-                            up.push_chunk(&bytes, self.max_stream_chunk_len);
-                            (up.drain_ready_frames(), up.total_bytes)
-                        };
-                        for f in ready_frames {
-                            self.local_queue.push_back(f);
-                        }
-                        self.send_direct_client_json(&json!({
-                            "jsonrpc": JSONRPC_VERSION,
-                            "id": id,
-                            "result": {
-                                "ok": true,
-                                "bytes": total_received,
-                                "bytes_received": total_received,
-                            }
-                        }));
-                    }
-                    UploadAction::Finish { id, client_id } => {
-                        let finish_info = {
-                            let mut st = self.state.lock().unwrap();
-                            let Some(up) = st.uploads.get_mut(&client_id) else {
-                                drop(st);
-                                self.send_direct_client_json(&not_found_response(
-                                    &id,
-                                    format!("transfer `{client_id}` not found"),
-                                ));
-                                return;
-                            };
-                            let sha256 = up.current_sha256_hex();
-                            let mut params = Map::new();
-                            if let Some(ref m) = up.machine {
-                                params.insert("machine".to_string(), json!(m));
-                            }
-                            params.insert("upload_id".to_string(), json!(up.hub_upload_id));
-                            params.insert("sha256".to_string(), json!(sha256));
-                            let finish_req = RpcRequest::new(
-                                id.clone(),
-                                "filesystem.upload_finish",
-                                Value::Object(params),
-                            );
-                            let finish_bytes = RpcMessage::Request(finish_req)
-                                .to_vec()
-                                .unwrap_or_default();
-                            let finish_frame = Frame::data(0, finish_bytes);
-                            up.deferred_finish = Some(finish_frame);
-                            let frames = up.drain_ready_frames();
-                            st.pending_rpcs.insert(
-                                id,
-                                PendingRpcKind::TerminalPutFinish {
-                                    client_id: client_id.clone(),
-                                },
-                            );
-                            frames
-                        };
-                        for f in finish_info {
-                            self.local_queue.push_back(f);
-                        }
-                    }
-                    UploadAction::Abort { id, client_id } => {
-                        let (machine, hub_upload_id) = {
-                            let mut st = self.state.lock().unwrap();
-                            let info = st
-                                .uploads
-                                .get_mut(&client_id)
-                                .map(|u| (u.machine.clone(), u.hub_upload_id.clone()));
-                            let Some((machine, hub_id)) = info else {
-                                drop(st);
-                                self.send_direct_client_json(&not_found_response(
-                                    &id,
-                                    format!("transfer `{client_id}` not found"),
-                                ));
-                                return;
-                            };
-                            st.pending_rpcs.insert(
-                                id.clone(),
-                                PendingRpcKind::TerminalPutAbort {
-                                    client_id: client_id.clone(),
-                                },
-                            );
-                            (machine, hub_id)
-                        };
-                        let mut params = Map::new();
-                        if let Some(m) = machine {
-                            params.insert("machine".to_string(), json!(m));
-                        }
-                        params.insert("upload_id".to_string(), json!(hub_upload_id));
-                        let abort_req = RpcRequest::new(
-                            id,
-                            "filesystem.upload_abort",
-                            Value::Object(params),
-                        );
-                        if let Ok(bytes) = RpcMessage::Request(abort_req).to_vec() {
+            RpcMessage::Request(req) => {
+                match translate_request_with_shell(req, true, self.default_shell.as_deref()) {
+                    TranslatedRequest::Forward { req: fwd, kind } => {
+                        self.state
+                            .lock()
+                            .unwrap()
+                            .pending_rpcs
+                            .insert(fwd.id.clone(), kind);
+                        if let Ok(bytes) = RpcMessage::Request(fwd).to_vec() {
                             self.local_queue.push_back(Frame::data(0, bytes));
                         }
                     }
-                },
-            },
+                    TranslatedRequest::LocalResponse(val) => {
+                        self.send_direct_client_json(&val);
+                    }
+                    TranslatedRequest::UploadAction(action) => match action {
+                        UploadAction::Chunk {
+                            id,
+                            client_id,
+                            bytes,
+                        } => {
+                            let (ready_frames, total_received) = {
+                                let mut st = self.state.lock().unwrap();
+                                let Some(up) = st.uploads.get_mut(&client_id) else {
+                                    drop(st);
+                                    self.send_direct_client_json(&not_found_response(
+                                        &id,
+                                        format!("transfer `{client_id}` not found"),
+                                    ));
+                                    return;
+                                };
+                                up.push_chunk(&bytes, self.max_stream_chunk_len);
+                                (up.drain_ready_frames(), up.total_bytes)
+                            };
+                            for f in ready_frames {
+                                self.local_queue.push_back(f);
+                            }
+                            self.send_direct_client_json(&json!({
+                                "jsonrpc": JSONRPC_VERSION,
+                                "id": id,
+                                "result": {
+                                    "ok": true,
+                                    "bytes": total_received,
+                                    "bytes_received": total_received,
+                                }
+                            }));
+                        }
+                        UploadAction::Finish { id, client_id } => {
+                            let finish_info = {
+                                let mut st = self.state.lock().unwrap();
+                                let Some(up) = st.uploads.get_mut(&client_id) else {
+                                    drop(st);
+                                    self.send_direct_client_json(&not_found_response(
+                                        &id,
+                                        format!("transfer `{client_id}` not found"),
+                                    ));
+                                    return;
+                                };
+                                let sha256 = up.current_sha256_hex();
+                                let mut params = Map::new();
+                                if let Some(ref m) = up.machine {
+                                    params.insert("machine".to_string(), json!(m));
+                                }
+                                params.insert("upload_id".to_string(), json!(up.hub_upload_id));
+                                params.insert("sha256".to_string(), json!(sha256));
+                                let finish_req = RpcRequest::new(
+                                    id.clone(),
+                                    "filesystem.upload_finish",
+                                    Value::Object(params),
+                                );
+                                let finish_bytes =
+                                    RpcMessage::Request(finish_req).to_vec().unwrap_or_default();
+                                let finish_frame = Frame::data(0, finish_bytes);
+                                up.deferred_finish = Some(finish_frame);
+                                let frames = up.drain_ready_frames();
+                                st.pending_rpcs.insert(
+                                    id,
+                                    PendingRpcKind::TerminalPutFinish {
+                                        client_id: client_id.clone(),
+                                    },
+                                );
+                                frames
+                            };
+                            for f in finish_info {
+                                self.local_queue.push_back(f);
+                            }
+                        }
+                        UploadAction::Abort { id, client_id } => {
+                            let (machine, hub_upload_id) = {
+                                let mut st = self.state.lock().unwrap();
+                                let info = st
+                                    .uploads
+                                    .get_mut(&client_id)
+                                    .map(|u| (u.machine.clone(), u.hub_upload_id.clone()));
+                                let Some((machine, hub_id)) = info else {
+                                    drop(st);
+                                    self.send_direct_client_json(&not_found_response(
+                                        &id,
+                                        format!("transfer `{client_id}` not found"),
+                                    ));
+                                    return;
+                                };
+                                st.pending_rpcs.insert(
+                                    id.clone(),
+                                    PendingRpcKind::TerminalPutAbort {
+                                        client_id: client_id.clone(),
+                                    },
+                                );
+                                (machine, hub_id)
+                            };
+                            let mut params = Map::new();
+                            if let Some(m) = machine {
+                                params.insert("machine".to_string(), json!(m));
+                            }
+                            params.insert("upload_id".to_string(), json!(hub_upload_id));
+                            let abort_req = RpcRequest::new(
+                                id,
+                                "filesystem.upload_abort",
+                                Value::Object(params),
+                            );
+                            if let Ok(bytes) = RpcMessage::Request(abort_req).to_vec() {
+                                self.local_queue.push_back(Frame::data(0, bytes));
+                            }
+                        }
+                    },
+                }
+            }
             RpcMessage::Notification(_) | RpcMessage::Response(_) => {
                 self.local_queue.push_back(frame);
             }
@@ -2690,11 +2714,8 @@ impl HerdrFrameWriter {
         let Some(ref disp) = self.dispatcher else {
             return Vec::new();
         };
-        let mut ctx = CallContext::new(
-            self.cfg.local_principal.clone(),
-            TransportKind::LocalIpc,
-            0,
-        );
+        let mut ctx =
+            CallContext::new(self.cfg.local_principal.clone(), TransportKind::LocalIpc, 0);
         ctx.is_framed = false;
         let req = RpcRequest::new(
             RpcId::String("_herdr_sub_list".into()),
@@ -2729,11 +2750,8 @@ impl HerdrFrameWriter {
         terminal_id: &str,
     ) -> Option<Value> {
         let disp = self.dispatcher.as_ref()?;
-        let mut ctx = CallContext::new(
-            self.cfg.local_principal.clone(),
-            TransportKind::LocalIpc,
-            0,
-        );
+        let mut ctx =
+            CallContext::new(self.cfg.local_principal.clone(), TransportKind::LocalIpc, 0);
         ctx.is_framed = false;
         let mut params = Map::new();
         if let Some(m) = machine {
@@ -2804,12 +2822,6 @@ impl FrameWriter for HerdrFrameWriter {
                                 rows,
                                 observe,
                             } if is_ok => {
-                                let ch = resp
-                                    .result
-                                    .as_ref()
-                                    .and_then(|r| r.get("channel"))
-                                    .and_then(Value::as_u64)
-                                    .map(|c| c as u32);
                                 let fetched = self
                                     .fetch_terminal_record(machine.as_deref(), terminal_id)
                                     .await;
@@ -2842,18 +2854,6 @@ impl FrameWriter for HerdrFrameWriter {
                                 }
                                 let bytes = serde_json::to_vec(&rewritten)?;
                                 self.send_wire(Frame::data(0, bytes))?;
-                                // Apply initial viewer resize on attach (matching upstream herdr-core)
-                                if !observe_flag {
-                                    if let (Some(channel), Some(c), Some(r)) =
-                                        (ch, req_cols, req_rows)
-                                    {
-                                        if c > 0 && r > 0 {
-                                            let _ = self
-                                                .synthetic_rx_tx
-                                                .send(Frame::resize(channel, c, r));
-                                        }
-                                    }
-                                }
                                 return Ok(());
                             }
                             _ => {}
@@ -3199,14 +3199,12 @@ mod tests {
         writer.flush().await.unwrap();
 
         // Reader must immediately yield the synthetic ping reply back to HubRuntime
-        let reply_frame = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            reader.next_frame(),
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+        let reply_frame =
+            tokio::time::timeout(std::time::Duration::from_secs(1), reader.next_frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
         assert_eq!(reply_frame.channel, 0);
         let RpcMessage::Response(resp) = RpcMessage::parse_slice(&reply_frame.payload).unwrap()
         else {

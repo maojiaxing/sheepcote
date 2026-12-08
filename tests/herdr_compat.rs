@@ -71,13 +71,8 @@ async fn start_standalone_hub_with_herdr() -> (
         allowed_exec_prefixes: vec![vec!["sh".into()], vec!["cat".into()]],
         ..WorkerConfig::default()
     };
-    let worker = WorkerRuntime::new(
-        "local".to_string(),
-        worker_cfg,
-        Some(sheepcote_bin()),
-        None,
-    )
-    .unwrap();
+    let worker =
+        WorkerRuntime::new("local".to_string(), worker_cfg, Some(sheepcote_bin()), None).unwrap();
     hub.attach_local_worker(worker);
 
     let sock_path = dir.path().join("herdr-test.sock");
@@ -449,8 +444,7 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
         } else if f.channel == event_ch && f.kind == FrameKind::Data {
             let n = f.payload.len() as u32;
             frame_w.send(Frame::credit(event_ch, n)).await.unwrap();
-            let msg: Value =
-                serde_json::from_slice(f.payload.as_ref().trim_ascii()).unwrap();
+            let msg: Value = serde_json::from_slice(f.payload.as_ref().trim_ascii()).unwrap();
             if msg.get("method").and_then(Value::as_str) == Some("event") {
                 let p = &msg["params"];
                 if p.get("type").and_then(Value::as_str) == Some("doc") {
@@ -491,12 +485,12 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
     assert_eq!(run_resp["result"]["terminal_id"], tid);
     assert_eq!(run_resp["result"]["state"], "live");
 
-    // Attach to PTY using `local/<tid>` composite address!
+    // Attach to PTY using `local/<tid>` composite address with initial cols/rows resize!
     let attach_req = json!({
         "jsonrpc": "2.0",
         "id": 11,
         "method": "terminal.attach",
-        "params": { "target": format!("local/{tid}"), "cols": 80, "rows": 24 }
+        "params": { "target": format!("local/{tid}"), "cols": 100, "rows": 30 }
     });
     frame_w
         .send(Frame::data(0, serde_json::to_vec(&attach_req).unwrap()))
@@ -511,6 +505,9 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
     assert!(attach_resp.get("error").is_none(), "attach: {attach_resp}");
     let pty_ch = attach_resp["result"]["channel"].as_u64().unwrap() as u32;
     assert_eq!(attach_resp["result"]["terminal"]["address"], tid);
+    assert_eq!(attach_resp["result"]["terminal"]["cols"], 100);
+    assert_eq!(attach_resp["result"]["terminal"]["rows"], 30);
+    assert_eq!(attach_resp["result"]["resize_notifications"], true);
     assert_eq!(attach_resp["result"]["automatic_input"], true);
 
     // Send Resize + Focus + command input on pty_ch
@@ -597,7 +594,10 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
             break m;
         }
     };
-    assert!(finish_resp.get("error").is_none(), "put_finish: {finish_resp}");
+    assert!(
+        finish_resp.get("error").is_none(),
+        "put_finish: {finish_resp}"
+    );
     let staged_path = PathBuf::from(finish_resp["result"]["path"].as_str().unwrap());
     assert_eq!(finish_resp["result"]["bytes_written"], 320 * 1024);
     assert_eq!(std::fs::read(&staged_path).unwrap(), raw_upload);
@@ -754,11 +754,7 @@ async fn cli_herdr_connect_stdio_bridge_herdr_schema_and_put_abort() {
             "doc.set",
             json!({ "name": "notes", "value": {"a": 1}, "version": 0 }),
         ),
-        (
-            2,
-            "doc.delete",
-            json!({ "name": "notes", "version": 1 }),
-        ),
+        (2, "doc.delete", json!({ "name": "notes", "version": 1 })),
         (3, "doc.get", json!({ "name": "notes" })),
     ] {
         let mut line = serde_json::to_vec(&json!({

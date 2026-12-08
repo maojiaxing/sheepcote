@@ -9,6 +9,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  ZIG_VERSION: "0.15.2"
+  ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
 
 jobs:
   lint-and-schema:
@@ -19,6 +21,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}
+          key: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -34,6 +44,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}
+          key: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-
       - uses: Swatinem/rust-cache@v2
 
       - name: Configure MSVC on Windows
@@ -57,8 +75,14 @@ jobs:
 
       - name: Dynamic Link Audit (Windows)
         if: runner.os == 'Windows'
-        shell: cmd
-        run: dumpbin /dependents target\release\sheepcote.exe
+        shell: pwsh
+        run: |
+          $deps = dumpbin /dependents target\release\sheepcote.exe
+          $deps
+          if ($deps -match '(?i)(ghostty-vt\.dll|libgcc|libstdc\+\+|libwinpthread|zig)') {
+            Write-Error "Unexpected third-party runtime DLL dependency detected!"
+            exit 1
+          }
 
       - name: Unit Tests
         run: cargo test --workspace --lib
@@ -85,6 +109,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}
+          key: ${{ runner.os }}-musl-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-musl-zig-${{ env.ZIG_VERSION }}-
       - uses: Swatinem/rust-cache@v2
       - name: Build static musl binary
         env:
@@ -104,6 +136,14 @@ jobs:
         with:
           components: llvm-tools-preview
       - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}
+          key: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-
       - uses: Swatinem/rust-cache@v2
       - run: >
           cargo llvm-cov

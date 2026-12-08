@@ -33,6 +33,8 @@ pub struct UnixPtySession {
     pub pid: u32,
     cols: Mutex<u16>,
     rows: Mutex<u16>,
+    pixel_width: Mutex<u16>,
+    pixel_height: Mutex<u16>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
@@ -117,6 +119,8 @@ impl UnixPtySession {
             pid,
             cols: Mutex::new(cols),
             rows: Mutex::new(rows),
+            pixel_width: Mutex::new(0),
+            pixel_height: Mutex::new(0),
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             child: Arc::clone(&child_arc),
@@ -212,18 +216,38 @@ impl UnixPtySession {
         Ok(())
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+    pub fn resize(
+        &self,
+        cols: u16,
+        rows: u16,
+        pixel_width: Option<u16>,
+        pixel_height: Option<u16>,
+    ) -> Result<()> {
         let c = cols.max(2);
         let r = rows.max(1);
         *self.cols.lock().unwrap() = c;
         *self.rows.lock().unwrap() = r;
+        let pw = {
+            let mut g = self.pixel_width.lock().unwrap();
+            if let Some(w) = pixel_width {
+                *g = w;
+            }
+            *g
+        };
+        let ph = {
+            let mut g = self.pixel_height.lock().unwrap();
+            if let Some(h) = pixel_height {
+                *g = h;
+            }
+            *g
+        };
         let master = self.master.lock().unwrap();
         master
             .resize(PtySize {
                 rows: r,
                 cols: c,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width: pw,
+                pixel_height: ph,
             })
             .map_err(|e| anyhow!("PTY resize failed: {e}"))
     }
@@ -231,20 +255,22 @@ impl UnixPtySession {
     /// Triggers platform-native full-screen redraw via `TIOCSWINSZ` `cols ± 1` jitter (`SIGWINCH`).
     pub fn trigger_redraw(&self) -> Result<()> {
         let (cols, rows) = self.size();
+        let pixel_width = *self.pixel_width.lock().unwrap();
+        let pixel_height = *self.pixel_height.lock().unwrap();
         let jitter = if cols > 2 { cols - 1 } else { cols + 1 };
         let master = self.master.lock().unwrap();
         let _ = master.resize(PtySize {
             rows,
             cols: jitter,
-            pixel_width: 0,
-            pixel_height: 0,
+            pixel_width,
+            pixel_height,
         });
         master
             .resize(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             })
             .map_err(|e| anyhow!("PTY trigger_redraw failed: {e}"))
     }
@@ -361,4 +387,61 @@ fn is_stripped(key: &str, prefixes: &[String]) -> bool {
     prefixes
         .iter()
         .any(|p| key.starts_with(p.as_str()) || upper.starts_with(&p.to_ascii_uppercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_dimensions_survive_resize_and_trigger_redraw() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let sess = UnixPtySession::spawn(
+            "px_test".into(),
+            &["sh".into(), "-c".into(), "sleep 5".into()],
+            None,
+            &BTreeMap::new(),
+            &[],
+            80,
+            24,
+            64 * 1024,
+            tx,
+        )
+        .expect("spawn pty");
+
+        sess.resize(100, 30, Some(900), Some(540))
+            .expect("resize with pixels");
+        {
+            let master = sess.master.lock().unwrap();
+            let sz = master.get_size().expect("TIOCGWINSZ");
+            assert_eq!(sz.cols, 100);
+            assert_eq!(sz.rows, 30);
+            assert_eq!(sz.pixel_width, 900);
+            assert_eq!(sz.pixel_height, 540);
+        }
+
+        // trigger_redraw jitters cols and restores exact cols/rows AND pixel dimensions!
+        sess.trigger_redraw().expect("trigger_redraw");
+        {
+            let master = sess.master.lock().unwrap();
+            let sz = master.get_size().expect("TIOCGWINSZ after redraw");
+            assert_eq!(sz.cols, 100);
+            assert_eq!(sz.rows, 30);
+            assert_eq!(sz.pixel_width, 900);
+            assert_eq!(sz.pixel_height, 540);
+        }
+
+        // Subsequent char-only resize (None pixels) preserves stored pixel dims
+        sess.resize(110, 32, None, None).expect("char-only resize");
+        {
+            let master = sess.master.lock().unwrap();
+            let sz = master.get_size().expect("TIOCGWINSZ after char resize");
+            assert_eq!(sz.cols, 110);
+            assert_eq!(sz.rows, 32);
+            assert_eq!(sz.pixel_width, 900);
+            assert_eq!(sz.pixel_height, 540);
+        }
+
+        let _ = sess.kill_tree();
+    }
 }

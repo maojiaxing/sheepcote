@@ -199,7 +199,11 @@ fn frame_codec_roundtrip_dos_bounds_and_truncated_eof() {
             &FactsPayload {
                 cols: Some(120),
                 rows: Some(40),
+                cell_width_px: Some(9),
+                cell_height_px: Some(18),
                 color_depth: Some(24),
+                fg_color: Some("#eeeeee".to_string()),
+                bg_color: Some("#111111".to_string()),
                 readonly: Some(true),
             },
         )

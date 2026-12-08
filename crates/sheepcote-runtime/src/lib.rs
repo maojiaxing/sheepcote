@@ -2,7 +2,7 @@
 //! - `HubPolicyEngine`, `WorkerLocalSandbox`, async daily JSONL `AuditLogger`
 //! - 2-tier inbound concurrency & 2-tier outbound priority scheduler
 //! - Full-duplex framed `SessionHandle` & `HubRelay` multi-hop channel remapper
-//! - Pure-Rust VT screen engine (`alacritty_terminal` + `OSC 7501`), `holder` IPC client
+//! - `libghostty-vt` VT screen engine (Single VT Actor Thread + `OSC 7501`), `holder` IPC client
 //! - All 8 kernel OpenRPC services (`HubRuntime` & `WorkerRuntime`)
 
 pub mod audit;
@@ -29,4 +29,4 @@ pub use session::{
     SessionHandle, SessionHandler, SessionRegistry, KEEPALIVE_DEAD_TIMEOUT, KEEPALIVE_INTERVAL,
     STREAM_BARRIER_TIMEOUT,
 };
-pub use vt::VtTerminal;
+pub use vt::{AdvanceOutcome, PtyWriteEvent, SnapshotMode, SnapshotOutput, VtActorHandle, VtError};

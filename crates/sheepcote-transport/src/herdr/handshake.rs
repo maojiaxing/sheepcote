@@ -1,7 +1,7 @@
 //! Plain NDJSON loop and lossless `hello { framed: true }` -> `HerdrFramedTransport` upgrade.
 
 use crate::herdr::adapter::{
-    translate_request, translate_response, PendingRpcKind, TranslatedRequest,
+    translate_request_with_shell, translate_response, PendingRpcKind, TranslatedRequest,
 };
 use crate::herdr::errors::invalid_state_response;
 use crate::herdr::{HerdrConfig, HerdrFramedTransport};
@@ -50,49 +50,56 @@ where
             };
 
             match msg {
-                RpcMessage::Request(req) => match translate_request(req, false) {
-                    TranslatedRequest::LocalResponse(val) => {
-                        write_ndjson(&mut stream, &val).await?;
-                    }
-                    TranslatedRequest::UploadAction(_) => {
-                        // Should never occur when is_framed=false, guard defensively
-                        let resp = invalid_state_response(
-                            &sheepcote_proto::rpc::RpcId::Number(0),
-                            "upload requires framed mode",
-                            "send hello with {\"framed\": true} first",
-                        );
-                        write_ndjson(&mut stream, &resp).await?;
-                    }
-                    TranslatedRequest::Forward { req: fwd, kind } => {
-                        let wants_framed =
-                            matches!(kind, PendingRpcKind::Hello { framed: true });
-                        let mut ctx = CallContext::new(
-                            cfg.local_principal.clone(),
-                            TransportKind::LocalIpc,
-                            0,
-                        );
-                        ctx.is_framed = false;
+                RpcMessage::Request(req) => {
+                    match translate_request_with_shell(req, false, cfg.default_shell.as_deref()) {
+                        TranslatedRequest::LocalResponse(val) => {
+                            write_ndjson(&mut stream, &val).await?;
+                        }
+                        TranslatedRequest::UploadAction(_) => {
+                            // Should never occur when is_framed=false, guard defensively
+                            let resp = invalid_state_response(
+                                &sheepcote_proto::rpc::RpcId::Number(0),
+                                "upload requires framed mode",
+                                "send hello with {\"framed\": true} first",
+                            );
+                            write_ndjson(&mut stream, &resp).await?;
+                        }
+                        TranslatedRequest::Forward { req: fwd, kind } => {
+                            let wants_framed =
+                                matches!(kind, PendingRpcKind::Hello { framed: true });
+                            let mut ctx = CallContext::new(
+                                cfg.local_principal.clone(),
+                                TransportKind::LocalIpc,
+                                0,
+                            );
+                            ctx.is_framed = false;
 
-                        let hub_resp = dispatcher.dispatch(&ctx, fwd).await;
-                        let ok = hub_resp.error.is_none();
-                        let out_val =
-                            translate_response(hub_resp, kind, None, &cfg.core_id, &cfg.core_name);
-                        write_ndjson(&mut stream, &out_val).await?;
+                            let hub_resp = dispatcher.dispatch(&ctx, fwd).await;
+                            let ok = hub_resp.error.is_none();
+                            let out_val = translate_response(
+                                hub_resp,
+                                kind,
+                                None,
+                                &cfg.core_id,
+                                &cfg.core_name,
+                            );
+                            write_ndjson(&mut stream, &out_val).await?;
 
-                        if wants_framed && ok {
-                            let prefixed = PrefixedStream::new(buf, stream);
-                            let transport = Box::new(HerdrFramedTransport::with_context(
-                                prefixed,
-                                cfg.clone(),
-                                Some(Arc::clone(&dispatcher)),
-                            ));
-                            acceptor
-                                .accept_session(cfg.local_principal, transport)
-                                .await;
-                            return Ok(());
+                            if wants_framed && ok {
+                                let prefixed = PrefixedStream::new(buf, stream);
+                                let transport = Box::new(HerdrFramedTransport::with_context(
+                                    prefixed,
+                                    cfg.clone(),
+                                    Some(Arc::clone(&dispatcher)),
+                                ));
+                                acceptor
+                                    .accept_session(cfg.local_principal, transport)
+                                    .await;
+                                return Ok(());
+                            }
                         }
                     }
-                },
+                }
                 RpcMessage::Notification(_) => {
                     // Ignore notifications before framing upgrade
                 }
@@ -150,7 +157,11 @@ mod tests {
 
     #[async_trait]
     impl RpcDispatcher for EchoDispatcher {
-        async fn dispatch(&self, _ctx: &CallContext, req: sheepcote_proto::rpc::RpcRequest) -> RpcResponse {
+        async fn dispatch(
+            &self,
+            _ctx: &CallContext,
+            req: sheepcote_proto::rpc::RpcRequest,
+        ) -> RpcResponse {
             if req.method == "system.hello" {
                 RpcResponse::ok(
                     req.id,

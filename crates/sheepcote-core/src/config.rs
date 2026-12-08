@@ -1,10 +1,38 @@
 //! Shared `sheepcote.toml` configuration structures, defaults, and byte-size parser.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sheepcote_proto::methods::{NamespaceAccess, PrincipalRecord};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Once;
 use thiserror::Error;
+
+/// Default byte-based scrollback capacity for `libghostty-vt` terminals (`10 MiB`).
+pub const DEFAULT_VT_SCROLLBACK_BYTES: usize = 10 * 1024 * 1024;
+/// Default per-terminal Kitty Graphics image storage limit (`16 MiB`).
+pub const DEFAULT_VT_KITTY_IMAGE_STORAGE_BYTES: &str = "16MiB";
+
+fn default_vt_kitty_image_storage_bytes() -> String {
+    DEFAULT_VT_KITTY_IMAGE_STORAGE_BYTES.to_string()
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ShellArgvInput {
+    Single(String),
+    Argv(Vec<String>),
+}
+
+fn deserialize_optional_shell_argv<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<ShellArgvInput>::deserialize(deserializer)?;
+    Ok(opt.map(|input| match input {
+        ShellArgvInput::Single(s) => vec![s],
+        ShellArgvInput::Argv(v) => v,
+    }))
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -84,6 +112,11 @@ pub struct HerdrCompatConfig {
     pub socket_path: Option<PathBuf>,
     pub principal_id: Option<String>,
     pub max_stream_chunk_len: usize,
+    /// Optional interactive default shell argv for `terminal.run` without argv/cmd/line.
+    /// Accepts either a single string (`"zsh"`) or argv array (`["zsh", "-l"]`).
+    /// When unset, falls back to basename of `$SHELL` on Unix, then `"sh"` (or `"pwsh"` on Windows).
+    #[serde(default, deserialize_with = "deserialize_optional_shell_argv")]
+    pub default_shell: Option<Vec<String>>,
 }
 
 impl Default for HerdrCompatConfig {
@@ -94,6 +127,7 @@ impl Default for HerdrCompatConfig {
             socket_path: None,
             principal_id: None,
             max_stream_chunk_len: sheepcote_proto::frame::MAX_STREAM_FRAME_LEN,
+            default_shell: None,
         }
     }
 }
@@ -105,7 +139,8 @@ impl HerdrCompatConfig {
                 "herdr.session must not be empty".to_string(),
             ));
         }
-        if self.session.contains('/') || self.session.contains('\\') || self.session.contains("..") {
+        if self.session.contains('/') || self.session.contains('\\') || self.session.contains("..")
+        {
             return Err(ConfigError::Validation(
                 "herdr.session must not contain path separators or '..'".to_string(),
             ));
@@ -117,6 +152,14 @@ impl HerdrCompatConfig {
                 "herdr.max_stream_chunk_len must be in 1..={}",
                 sheepcote_proto::frame::MAX_STREAM_FRAME_LEN
             )));
+        }
+        if let Some(ref argv) = self.default_shell {
+            if argv.is_empty() || argv[0].trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "herdr.default_shell must be non-empty with a non-empty program name"
+                        .to_string(),
+                ));
+            }
         }
         Ok(())
     }
@@ -311,7 +354,15 @@ pub struct WorkerConfig {
     pub allowed_exec_prefixes: Vec<Vec<String>>,
     pub strip_env_prefixes: Vec<String>,
     pub draft_idle_timeout_s: u64,
-    pub vt_scrollback_lines: usize,
+    /// Preferred byte-based scrollback cap for `libghostty-vt` (default: `"10MiB"`).
+    #[serde(default)]
+    pub vt_scrollback_bytes: Option<String>,
+    /// Deprecated line-based fallback (used only if `vt_scrollback_bytes` is unset; 1 line ≈ 512B).
+    #[serde(default)]
+    pub vt_scrollback_lines: Option<usize>,
+    /// Per-terminal Kitty Graphics image storage limit (default: `"16MiB"`, `"0"` disables).
+    #[serde(default = "default_vt_kitty_image_storage_bytes")]
+    pub vt_kitty_image_storage_bytes: String,
     pub holder_ring_buffer: String,
     pub attach_backlog_limit: String,
     pub max_terminals_per_node: usize,
@@ -327,7 +378,9 @@ impl Default for WorkerConfig {
             allowed_exec_prefixes: Vec::new(),
             strip_env_prefixes: vec!["SHEEPCOTE_".to_string()],
             draft_idle_timeout_s: 60,
-            vt_scrollback_lines: 2000,
+            vt_scrollback_bytes: None,
+            vt_scrollback_lines: None,
+            vt_kitty_image_storage_bytes: default_vt_kitty_image_storage_bytes(),
             holder_ring_buffer: "2MiB".to_string(),
             attach_backlog_limit: "4MiB".to_string(),
             max_terminals_per_node: 32,
@@ -338,6 +391,31 @@ impl Default for WorkerConfig {
 }
 
 impl WorkerConfig {
+    /// Resolves the effective byte-based VT scrollback cap:
+    /// 1. Explicit `vt_scrollback_bytes` if configured
+    /// 2. Deprecated `vt_scrollback_lines * 512` if configured (logs a one-time warning)
+    /// 3. Default `10 MiB`
+    pub fn effective_vt_scrollback_bytes(&self) -> Result<usize, ConfigError> {
+        if let Some(ref raw) = self.vt_scrollback_bytes {
+            return Ok(parse_byte_size(raw)? as usize);
+        }
+        if let Some(lines) = self.vt_scrollback_lines {
+            static WARN_ONCE: Once = Once::new();
+            WARN_ONCE.call_once(|| {
+                tracing::warn!(
+                    vt_scrollback_lines = lines,
+                    "worker.vt_scrollback_lines is deprecated; migrate to worker.vt_scrollback_bytes (e.g. \"10MiB\")"
+                );
+            });
+            return Ok(lines.saturating_mul(512));
+        }
+        Ok(DEFAULT_VT_SCROLLBACK_BYTES)
+    }
+
+    pub fn vt_kitty_image_storage_limit_bytes(&self) -> Result<usize, ConfigError> {
+        Ok(parse_byte_size(&self.vt_kitty_image_storage_bytes)? as usize)
+    }
+
     pub fn holder_ring_buffer_bytes(&self) -> Result<usize, ConfigError> {
         Ok(parse_byte_size(&self.holder_ring_buffer)? as usize)
     }
@@ -362,6 +440,10 @@ impl WorkerConfig {
                 ));
             }
         }
+        if let Some(ref raw) = self.vt_scrollback_bytes {
+            parse_byte_size(raw)?;
+        }
+        self.vt_kitty_image_storage_limit_bytes()?;
         self.holder_ring_buffer_bytes()?;
         self.attach_backlog_limit_bytes()?;
         self.terminal_staging_quota_bytes()?;
@@ -453,5 +535,62 @@ principal_id = "local-herdr-custom"
 
         assert!(SheepcoteConfig::from_toml_str("[herdr]\nsession = \"../bad\"\n").is_err());
         assert!(SheepcoteConfig::from_toml_str("[herdr]\nmax_stream_chunk_len = 0\n").is_err());
+
+        // default_shell accepts single string or argv array, rejects empty
+        let single = SheepcoteConfig::from_toml_str("[herdr]\ndefault_shell = \"zsh\"\n").unwrap();
+        assert_eq!(single.herdr.default_shell, Some(vec!["zsh".to_string()]));
+
+        let array =
+            SheepcoteConfig::from_toml_str("[herdr]\ndefault_shell = [\"zsh\", \"-l\"]\n").unwrap();
+        assert_eq!(
+            array.herdr.default_shell,
+            Some(vec!["zsh".to_string(), "-l".to_string()])
+        );
+
+        assert!(SheepcoteConfig::from_toml_str("[herdr]\ndefault_shell = []\n").is_err());
+        assert!(SheepcoteConfig::from_toml_str("[herdr]\ndefault_shell = \"   \"\n").is_err());
+        assert!(SheepcoteConfig::from_toml_str("[herdr]\ndefault_shell = [\"\"]\n").is_err());
+    }
+
+    #[test]
+    fn worker_vt_scrollback_and_kitty_storage_precedence() {
+        // Default: 10 MiB scrollback, 16 MiB kitty image storage
+        let def = SheepcoteConfig::from_toml_str("").unwrap();
+        assert_eq!(
+            def.worker.effective_vt_scrollback_bytes().unwrap(),
+            DEFAULT_VT_SCROLLBACK_BYTES
+        );
+        assert_eq!(
+            def.worker.vt_kitty_image_storage_limit_bytes().unwrap(),
+            16 * 1024 * 1024
+        );
+
+        // Deprecated vt_scrollback_lines fallback (1 line ≈ 512 B)
+        let legacy =
+            SheepcoteConfig::from_toml_str("[worker]\nvt_scrollback_lines = 4000\n").unwrap();
+        assert_eq!(
+            legacy.worker.effective_vt_scrollback_bytes().unwrap(),
+            4000 * 512
+        );
+
+        // Explicit vt_scrollback_bytes overrides legacy vt_scrollback_lines
+        let both = SheepcoteConfig::from_toml_str(
+            "[worker]\nvt_scrollback_bytes = \"2MiB\"\nvt_scrollback_lines = 4000\nvt_kitty_image_storage_bytes = \"0\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            both.worker.effective_vt_scrollback_bytes().unwrap(),
+            2 * 1024 * 1024
+        );
+        assert_eq!(both.worker.vt_kitty_image_storage_limit_bytes().unwrap(), 0);
+
+        // Invalid byte size rejected
+        assert!(
+            SheepcoteConfig::from_toml_str("[worker]\nvt_scrollback_bytes = \"bad\"\n").is_err()
+        );
+        assert!(SheepcoteConfig::from_toml_str(
+            "[worker]\nvt_kitty_image_storage_bytes = \"bad\"\n"
+        )
+        .is_err());
     }
 }

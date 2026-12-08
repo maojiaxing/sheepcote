@@ -73,6 +73,9 @@ struct RelayPeer {
     close_is_half_close: bool,
     /// If true, rewrite `FrameKind::Stderr` -> `FrameKind::Data` for clients without `ExecStderrFrame`.
     downgrade_stderr_to_data: bool,
+    /// If true, drop `FrameKind::Resize` frames in worker -> client direction when the client did
+    /// not negotiate `FeatureFlag::ResizeNotifications`.
+    drop_outbound_resize: bool,
 }
 
 struct RelayState {
@@ -335,6 +338,8 @@ impl HubRelay {
                 let client_half_close = req.method == "machine.exec_stream";
                 let downgrade_stderr = req.method == "machine.exec_stream"
                     && !client_sess.has_feature(&FeatureFlag::ExecStderrFrame);
+                let drop_outbound_resize = req.method == "terminal.attach"
+                    && !client_sess.has_feature(&FeatureFlag::ResizeNotifications);
                 st.routes.insert(
                     client_key,
                     RelayPeer {
@@ -346,6 +351,7 @@ impl HubRelay {
                         owns_reservation: true,
                         close_is_half_close: client_half_close,
                         downgrade_stderr_to_data: false,
+                        drop_outbound_resize: false,
                     },
                 );
                 st.routes.insert(
@@ -359,6 +365,7 @@ impl HubRelay {
                         owns_reservation: false,
                         close_is_half_close: false,
                         downgrade_stderr_to_data: downgrade_stderr,
+                        drop_outbound_resize,
                     },
                 );
                 // Drain any early frames buffered in machine.session before route installation
@@ -396,7 +403,7 @@ impl HubRelay {
 
     /// Marks the worker->client direction ready and flushes any early-buffered frames to client.
     pub fn mark_worker_channel_ready(&self, worker_conn_id: u64, worker_ch: u32) {
-        let flushed: Option<(SessionHandle, u32, VecDeque<Frame>, bool, bool)> = {
+        let flushed: Option<(SessionHandle, u32, VecDeque<Frame>, bool, bool, bool)> = {
             let mut st = self.state.lock().unwrap();
             let key = EndpointKey {
                 conn_id: worker_conn_id,
@@ -412,6 +419,7 @@ impl HubRelay {
                         frames,
                         saw_close,
                         route.downgrade_stderr_to_data,
+                        route.drop_outbound_resize,
                     ))
                 } else {
                     None
@@ -421,8 +429,19 @@ impl HubRelay {
             }
         };
 
-        if let Some((peer_sess, peer_ch, frames, saw_close, downgrade_stderr)) = flushed {
+        if let Some((
+            peer_sess,
+            peer_ch,
+            frames,
+            saw_close,
+            downgrade_stderr,
+            drop_outbound_resize,
+        )) = flushed
+        {
             for mut f in frames {
+                if drop_outbound_resize && f.kind == FrameKind::Resize {
+                    continue;
+                }
                 f.channel = peer_ch;
                 if downgrade_stderr && f.kind == FrameKind::Stderr {
                     f.kind = FrameKind::Data;
@@ -495,6 +514,8 @@ impl HubRelay {
                     held.push_back(frame);
                     Action::Buffered
                 }
+            } else if route.drop_outbound_resize && frame.kind == FrameKind::Resize {
+                Action::Buffered
             } else {
                 // Enforce hard per-channel 256 KiB queued cap on peer outbound scheduler
                 if !frame.kind.is_control()
