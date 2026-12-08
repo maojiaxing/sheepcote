@@ -92,13 +92,27 @@ pub struct FactsPayload {
     )]
     pub cell_height_px: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_depth: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "fg")]
     pub fg_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "bg")]
     pub bg_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "cursor")]
+    pub cursor_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readonly: Option<bool>,
+}
+
+impl FactsPayload {
+    /// Resolves cell pixel dimensions from either explicit `cell_width_px`/`cell_height_px`
+    /// fields or upstream `herdr-core` `cell: [width, height]`.
+    pub fn resolved_cell_px(&self) -> (Option<u32>, Option<u32>) {
+        let cw = self.cell_width_px.or_else(|| self.cell.map(|c| c[0]));
+        let ch = self.cell_height_px.or_else(|| self.cell.map(|c| c[1]));
+        (cw, ch)
+    }
 }
 
 /// Focus event carried by `FrameKind::Focus`.

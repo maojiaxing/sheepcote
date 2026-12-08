@@ -1646,18 +1646,14 @@ impl TerminalService {
                                 continue;
                             }
 
+                            let (cell_w, cell_h) = facts.resolved_cell_px();
                             let resize_req = {
                                 let map = svc.terminals.lock().unwrap();
                                 if let Some(t) = map.get(&tid) {
                                     if t.active_viewer_id == Some(obs_id) {
                                         let target_cols = facts.cols.unwrap_or(t.record.cols);
                                         let target_rows = facts.rows.unwrap_or(t.record.rows);
-                                        Some((
-                                            target_cols,
-                                            target_rows,
-                                            facts.cell_width_px,
-                                            facts.cell_height_px,
-                                        ))
+                                        Some((target_cols, target_rows, cell_w, cell_h))
                                     } else {
                                         None
                                     }

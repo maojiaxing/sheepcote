@@ -509,15 +509,21 @@ impl VtSession {
                 let _ = self.term.set_default_bg_color(Some(rgb));
             }
         }
+        if let Some(ref cursor) = facts.cursor_color {
+            if let Ok(rgb) = RgbColor::parse(cursor) {
+                let _ = self.term.set_default_cursor_color(Some(rgb));
+            }
+        }
         let (mut cw, mut ch) = self.cell_px.get();
+        let (facts_cw, facts_ch) = facts.resolved_cell_px();
         let mut px_changed = false;
-        if let Some(w) = facts.cell_width_px {
+        if let Some(w) = facts_cw {
             if w != cw {
                 cw = w;
                 px_changed = true;
             }
         }
-        if let Some(h) = facts.cell_height_px {
+        if let Some(h) = facts_ch {
             if h != ch {
                 ch = h;
                 px_changed = true;
@@ -629,13 +635,18 @@ impl VtSession {
             None
         };
 
+        // Intentionally disable `palette` and `tabstops`:
+        // - `with_palette(true)` emits all 256 default OSC 4 entries (~5.6 KiB) on every attach,
+        //   overwriting the viewer's own theme palette.
+        // - `with_tabstops(true)` in `libghostty-vt` v0.2.2 emits `\x1b[3g\x1b[9G\x1bH...` *after*
+        //   cursor placement, stranding the viewer's cursor at the end of row 1!
         let mut opts = FormatterOptions::new()
             .with_format(Format::Vt)
             .with_trim(true)
-            .with_palette(true)
+            .with_palette(false)
             .with_modes(true)
             .with_scrolling_region(true)
-            .with_tabstops(true)
+            .with_tabstops(false)
             .with_pwd(true)
             .with_keyboard(true)
             .with_cursor(true)
@@ -651,9 +662,23 @@ impl VtSession {
         let mut formatter = Formatter::new(&self.term, opts)?;
         let body = format_to_vec(&mut formatter)?;
 
-        let mut out = Vec::with_capacity(SNAPSHOT_RESET_PREFIX.len() + body.len());
+        let mut out = Vec::with_capacity(SNAPSHOT_RESET_PREFIX.len() + body.len() + 16);
         out.extend_from_slice(SNAPSHOT_RESET_PREFIX);
         out.extend_from_slice(&body);
+        // `libghostty-vt` v0.2.2 also emits DECSTBM (`\x1b[top;bot r`) *after* its internal CUP,
+        // which resets cursor position to (1,1). Explicitly re-emit CUP at the end when Origin Mode
+        // (?6h) is inactive so the viewer cursor always lands on the exact active cell.
+        if !self.term.mode(Mode::ORIGIN).unwrap_or(false) {
+            if let (Ok(cx), Ok(cy)) = (self.term.cursor_x(), self.term.cursor_y()) {
+                use std::io::Write;
+                let _ = write!(
+                    out,
+                    "\x1b[{};{}H",
+                    u32::from(cy).saturating_add(1),
+                    u32::from(cx).saturating_add(1)
+                );
+            }
+        }
         Ok(out)
     }
 
@@ -1689,6 +1714,78 @@ mod tests {
             "missing alt screen mode: {alt_str:?}"
         );
         assert!(alt_str.contains("ALT_CONTENT"));
+
+        // 5. Exact cursor position round-trip into a fresh observer VT (no tabstops/DECSTBM drift,
+        //    no 256-entry default OSC 4 palette dump overwriting client theme)
+        vt.create("t_prompt".into(), 80, 24, 1024 * 1024, 1024 * 1024)
+            .await
+            .unwrap();
+        vt.advance(
+            "t_prompt".into(),
+            13,
+            Bytes::from_static(b"root@host:~# "),
+            false,
+        )
+        .await
+        .unwrap();
+        let prompt_snap = vt
+            .snapshot(
+                "t_prompt".into(),
+                SnapshotMode::FirstPaint {
+                    budget_bytes: 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap();
+        let prompt_str = String::from_utf8_lossy(&prompt_snap.bytes);
+        assert!(
+            !prompt_str.contains("\x1b]4;0;"),
+            "snapshot must not emit default OSC 4 palette dump"
+        );
+        assert!(
+            !prompt_str.contains("\x1b[3g"),
+            "snapshot must not emit tabstops sequence after cursor"
+        );
+        let mut viewer_prompt = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 1024 * 1024,
+        })
+        .unwrap();
+        viewer_prompt.vt_write(&prompt_snap.bytes);
+        assert_eq!(viewer_prompt.cursor_x().unwrap(), 13);
+        assert_eq!(viewer_prompt.cursor_y().unwrap(), 0);
+
+        // 6. Scroll-region active: cursor still lands on exact cell rather than (0,0)
+        vt.create("t_scroll".into(), 80, 24, 1024 * 1024, 1024 * 1024)
+            .await
+            .unwrap();
+        vt.advance(
+            "t_scroll".into(),
+            20,
+            Bytes::from_static(b"\x1b[3;20r\x1b[5;10Hhello"),
+            false,
+        )
+        .await
+        .unwrap();
+        let scroll_snap = vt
+            .snapshot(
+                "t_scroll".into(),
+                SnapshotMode::FirstPaint {
+                    budget_bytes: 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap();
+        let mut viewer_scroll = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 1024 * 1024,
+        })
+        .unwrap();
+        viewer_scroll.vt_write(&scroll_snap.bytes);
+        assert_eq!(viewer_scroll.cursor_x().unwrap(), 14);
+        assert_eq!(viewer_scroll.cursor_y().unwrap(), 4);
 
         vt.shutdown();
     }
