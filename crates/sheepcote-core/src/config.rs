@@ -1,7 +1,9 @@
 //! Shared `sheepcote.toml` configuration structures, defaults, and byte-size parser.
 
 use serde::{Deserialize, Deserializer, Serialize};
-use sheepcote_proto::methods::{NamespaceAccess, PrincipalRecord};
+use sheepcote_proto::methods::{
+    AgentAccessLevel, McpServerSpec, NamespaceAccess, PrincipalRecord,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Once;
@@ -201,6 +203,8 @@ pub struct BootstrapPrincipal {
     pub allowed_namespaces: BTreeMap<String, NamespaceAccess>,
     #[serde(default)]
     pub allowed_machines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_agent_profiles: Option<Vec<String>>,
 }
 
 impl From<BootstrapPrincipal> for PrincipalRecord {
@@ -214,6 +218,7 @@ impl From<BootstrapPrincipal> for PrincipalRecord {
             allowed_methods: b.allowed_methods,
             allowed_namespaces: b.allowed_namespaces,
             allowed_machines: b.allowed_machines,
+            allowed_agent_profiles: b.allowed_agent_profiles,
         }
     }
 }
@@ -259,6 +264,7 @@ pub struct HubConfig {
     pub inbox_archive_retention_days: u64,
     pub store_tombstone_retention_days: u64,
     pub idempotency_ttl_hours: u64,
+    pub agent_closed_session_retention_days: u64,
 }
 
 impl Default for HubConfig {
@@ -300,6 +306,7 @@ impl Default for HubConfig {
             inbox_archive_retention_days: 30,
             store_tombstone_retention_days: 7,
             idempotency_ttl_hours: 24,
+            agent_closed_session_retention_days: 30,
         }
     }
 }
@@ -345,6 +352,196 @@ impl HubConfig {
     }
 }
 
+/// Optional Phase 3 `InboxBridge` binding on a Worker Agent Profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentInboxBridgeConfig {
+    pub enabled: bool,
+    pub agent_id: String,
+    pub default_cwd: Option<PathBuf>,
+    pub labels: BTreeMap<String, String>,
+    pub allow_from: Vec<String>,
+    pub allowed_pollers: Vec<String>,
+    /// Optional Hub `store` namespace for persisting `thread_id -> native_session_id` mappings.
+    pub thread_store_namespace: Option<String>,
+    /// Poll wait timeout in milliseconds (default: 15_000).
+    pub poll_wait_ms: u64,
+    /// Heartbeat cadence in seconds (default: 15).
+    pub heartbeat_interval_s: u64,
+}
+
+/// Optional per-access-level extra CLI arguments for backend capability downscoping (L3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentAccessArgsConfig {
+    pub read_only: Vec<String>,
+    pub workspace: Vec<String>,
+    pub full: Vec<String>,
+}
+
+/// Model switching strategy for an ACP profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentModelStrategy {
+    AcpConfigOption,
+    AcpSetModel,
+    CliArg,
+}
+
+/// Static `[worker.agent_profiles.<id>]` configuration entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentProfileConfig {
+    /// Backend kind: `"acp"` (default), `"native"`, or `"template"`.
+    pub kind: String,
+    /// Built-in preset name (e.g. `"pi"`, `"acp"`, `"gemini"`, `"opencode"`, `"cursor"`, `"kiro"`).
+    pub preset: Option<String>,
+    /// Optional executable override (e.g. `"/usr/local/bin/my-acp"` or `"npx"`).
+    pub binary: Option<String>,
+    /// Leading arguments passed before preset/model/dir args.
+    pub args: Vec<String>,
+    /// Trailing subcommand arguments (e.g. `["acp"]` for `cursor-agent --model X acp`).
+    pub sub_args: Vec<String>,
+    /// Optional model switching strategy override.
+    pub model_strategy: Option<AgentModelStrategy>,
+    /// Optional ACP `session/set_config_option` ID for model selection (default `"model"`).
+    pub model_config_id: Option<String>,
+    /// Maximum access level permitted for sessions using this profile.
+    pub max_access: AgentAccessLevel,
+    /// Optional default model name.
+    pub default_model: Option<String>,
+    /// Optional per-profile idle process recycle timeout override (seconds).
+    pub idle_timeout_s: Option<u64>,
+    /// Named MCP references allowed to be injected from Hub `store` (`system:mcp/<name>`).
+    pub mcp_refs: Vec<String>,
+    /// Worker-local static MCP server definitions (override Hub `system:mcp/<name>` on same name).
+    pub mcp_servers: BTreeMap<String, McpServerSpec>,
+    /// Profile-level extra environment variables (filtered by `strip_env_prefixes`).
+    pub env: BTreeMap<String, String>,
+    /// Optional backend CLI arguments applied per `AgentAccessLevel`.
+    pub access_args: AgentAccessArgsConfig,
+    /// Optional fallback to `session/new` when remote `session/resume` / `session/load` reports missing session.
+    pub fallback_to_new_on_missing_session: bool,
+    /// Optional `InboxBridge` configuration for async `inbox.poll` consumption.
+    pub inbox_bridge: Option<AgentInboxBridgeConfig>,
+}
+
+impl Default for AgentProfileConfig {
+    fn default() -> Self {
+        Self {
+            kind: "acp".to_string(),
+            preset: None,
+            binary: None,
+            args: Vec::new(),
+            sub_args: Vec::new(),
+            model_strategy: None,
+            model_config_id: None,
+            max_access: AgentAccessLevel::Workspace,
+            default_model: None,
+            idle_timeout_s: None,
+            mcp_refs: Vec::new(),
+            mcp_servers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            access_args: AgentAccessArgsConfig::default(),
+            fallback_to_new_on_missing_session: true,
+            inbox_bridge: None,
+        }
+    }
+}
+
+impl AgentProfileConfig {
+    pub fn validate(&self, profile_id: &str) -> Result<(), ConfigError> {
+        if profile_id.trim().is_empty()
+            || profile_id.contains('/')
+            || profile_id.contains('\\')
+            || profile_id.contains("..")
+        {
+            return Err(ConfigError::Validation(format!(
+                "invalid agent profile id `{profile_id}`"
+            )));
+        }
+        match self.kind.as_str() {
+            "acp" | "native" | "template" => {}
+            other => {
+                return Err(ConfigError::Validation(format!(
+                    "worker.agent_profiles.{profile_id}.kind `{other}` must be one of: acp, native, template"
+                )));
+            }
+        }
+        if self.kind == "acp" {
+            let known_preset = match self.preset.as_deref() {
+                None => false,
+                Some("pi" | "acp" | "gemini" | "opencode" | "cursor" | "kiro") => true,
+                Some(other) => {
+                    return Err(ConfigError::Validation(format!(
+                        "worker.agent_profiles.{profile_id}.preset `{other}` is unknown"
+                    )));
+                }
+            };
+            let has_binary = self
+                .binary
+                .as_deref()
+                .is_some_and(|b| !b.trim().is_empty());
+            if (!known_preset || self.preset.as_deref() == Some("acp")) && !has_binary {
+                return Err(ConfigError::Validation(format!(
+                    "worker.agent_profiles.{profile_id} requires `binary` when preset is unset or `acp`"
+                )));
+            }
+        }
+        if let Some(ref bin) = self.binary {
+            if bin.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "worker.agent_profiles.{profile_id}.binary must not be empty"
+                )));
+            }
+        }
+        if let Some(idle) = self.idle_timeout_s {
+            if idle == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "worker.agent_profiles.{profile_id}.idle_timeout_s must be >= 1"
+                )));
+            }
+        }
+        for mcp_ref in &self.mcp_refs {
+            if mcp_ref.trim().is_empty() || mcp_ref.contains('/') || mcp_ref.contains("..") {
+                return Err(ConfigError::Validation(format!(
+                    "worker.agent_profiles.{profile_id}.mcp_refs contains invalid name `{mcp_ref}`"
+                )));
+            }
+        }
+        for (key, spec) in &self.mcp_servers {
+            if key.trim().is_empty() || spec.name().trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "worker.agent_profiles.{profile_id}.mcp_servers.{key} must have a non-empty name"
+                )));
+            }
+            match spec {
+                McpServerSpec::Stdio { command, .. } if command.trim().is_empty() => {
+                    return Err(ConfigError::Validation(format!(
+                        "worker.agent_profiles.{profile_id}.mcp_servers.{key}.command must not be empty"
+                    )));
+                }
+                McpServerSpec::Http { url, .. } | McpServerSpec::Sse { url, .. }
+                    if url.trim().is_empty() =>
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "worker.agent_profiles.{profile_id}.mcp_servers.{key}.url must not be empty"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if let Some(ref bridge) = self.inbox_bridge {
+            if bridge.enabled && bridge.agent_id.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "worker.agent_profiles.{profile_id}.inbox_bridge.agent_id must not be empty when enabled"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `[worker]` section configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -368,6 +565,19 @@ pub struct WorkerConfig {
     pub max_terminals_per_node: usize,
     pub terminal_staging_quota: String,
     pub node_staging_quota: String,
+
+    // Managed Agent Harness settings
+    pub max_concurrent_agent_turns: usize,
+    pub agent_idle_timeout_s: u64,
+    pub agent_cancel_grace_s: u64,
+    pub agent_max_turn_duration_s: u64,
+    pub agent_turn_retention_s: u64,
+    pub agent_turn_event_buffer: String,
+    pub agent_total_event_buffer: String,
+    pub agent_max_image_bytes: String,
+    pub agent_attach_stall_timeout_s: u64,
+    pub agent_detach_grace_s: u64,
+    pub agent_profiles: BTreeMap<String, AgentProfileConfig>,
 }
 
 impl Default for WorkerConfig {
@@ -386,6 +596,18 @@ impl Default for WorkerConfig {
             max_terminals_per_node: 32,
             terminal_staging_quota: "256MiB".to_string(),
             node_staging_quota: "1GiB".to_string(),
+
+            max_concurrent_agent_turns: 8,
+            agent_idle_timeout_s: 120,
+            agent_cancel_grace_s: 10,
+            agent_max_turn_duration_s: 1800,
+            agent_turn_retention_s: 300,
+            agent_turn_event_buffer: "1MiB".to_string(),
+            agent_total_event_buffer: "32MiB".to_string(),
+            agent_max_image_bytes: "10MiB".to_string(),
+            agent_attach_stall_timeout_s: 30,
+            agent_detach_grace_s: 0,
+            agent_profiles: BTreeMap::new(),
         }
     }
 }
@@ -432,6 +654,18 @@ impl WorkerConfig {
         parse_byte_size(&self.node_staging_quota)
     }
 
+    pub fn agent_turn_event_buffer_bytes(&self) -> Result<usize, ConfigError> {
+        Ok(parse_byte_size(&self.agent_turn_event_buffer)? as usize)
+    }
+
+    pub fn agent_total_event_buffer_bytes(&self) -> Result<usize, ConfigError> {
+        Ok(parse_byte_size(&self.agent_total_event_buffer)? as usize)
+    }
+
+    pub fn agent_max_image_bytes_limit(&self) -> Result<usize, ConfigError> {
+        Ok(parse_byte_size(&self.agent_max_image_bytes)? as usize)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         for prefix in &self.allowed_exec_prefixes {
             if prefix.is_empty() || prefix[0].is_empty() {
@@ -448,6 +682,49 @@ impl WorkerConfig {
         self.attach_backlog_limit_bytes()?;
         self.terminal_staging_quota_bytes()?;
         self.node_staging_quota_bytes()?;
+
+        if self.max_concurrent_agent_turns == 0 {
+            return Err(ConfigError::Validation(
+                "worker.max_concurrent_agent_turns must be >= 1".to_string(),
+            ));
+        }
+        if self.agent_idle_timeout_s == 0 {
+            return Err(ConfigError::Validation(
+                "worker.agent_idle_timeout_s must be >= 1".to_string(),
+            ));
+        }
+        if self.agent_cancel_grace_s == 0 {
+            return Err(ConfigError::Validation(
+                "worker.agent_cancel_grace_s must be >= 1".to_string(),
+            ));
+        }
+        if self.agent_max_turn_duration_s == 0 {
+            return Err(ConfigError::Validation(
+                "worker.agent_max_turn_duration_s must be >= 1".to_string(),
+            ));
+        }
+        if self.agent_attach_stall_timeout_s == 0 {
+            return Err(ConfigError::Validation(
+                "worker.agent_attach_stall_timeout_s must be >= 1".to_string(),
+            ));
+        }
+        let turn_buf = self.agent_turn_event_buffer_bytes()?;
+        let total_buf = self.agent_total_event_buffer_bytes()?;
+        if turn_buf < 64 * 1024 {
+            return Err(ConfigError::Validation(
+                "worker.agent_turn_event_buffer must be >= 64KiB".to_string(),
+            ));
+        }
+        if total_buf < turn_buf {
+            return Err(ConfigError::Validation(
+                "worker.agent_total_event_buffer must be >= worker.agent_turn_event_buffer"
+                    .to_string(),
+            ));
+        }
+        self.agent_max_image_bytes_limit()?;
+        for (profile_id, profile) in &self.agent_profiles {
+            profile.validate(profile_id)?;
+        }
         Ok(())
     }
 }
@@ -590,6 +867,114 @@ principal_id = "local-herdr-custom"
         );
         assert!(SheepcoteConfig::from_toml_str(
             "[worker]\nvt_kitty_image_storage_bytes = \"bad\"\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn worker_agent_profiles_and_hub_retention_defaults_and_validation() {
+        let def = SheepcoteConfig::from_toml_str("").unwrap();
+        assert_eq!(def.hub.agent_closed_session_retention_days, 30);
+        assert_eq!(def.worker.max_concurrent_agent_turns, 8);
+        assert_eq!(def.worker.agent_idle_timeout_s, 120);
+        assert_eq!(def.worker.agent_cancel_grace_s, 10);
+        assert_eq!(def.worker.agent_max_turn_duration_s, 1800);
+        assert_eq!(def.worker.agent_turn_retention_s, 300);
+        assert_eq!(
+            def.worker.agent_turn_event_buffer_bytes().unwrap(),
+            1024 * 1024
+        );
+        assert_eq!(
+            def.worker.agent_total_event_buffer_bytes().unwrap(),
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            def.worker.agent_max_image_bytes_limit().unwrap(),
+            10 * 1024 * 1024
+        );
+        assert_eq!(def.worker.agent_attach_stall_timeout_s, 30);
+        assert_eq!(def.worker.agent_detach_grace_s, 0);
+        assert!(def.worker.agent_profiles.is_empty());
+
+        let full = SheepcoteConfig::from_toml_str(
+            r#"
+[hub]
+agent_closed_session_retention_days = 14
+
+[worker]
+max_concurrent_agent_turns = 4
+agent_idle_timeout_s = 90
+agent_turn_event_buffer = "512KiB"
+agent_total_event_buffer = "4MiB"
+agent_max_image_bytes = "5MiB"
+
+[worker.agent_profiles.pi]
+kind = "acp"
+preset = "pi"
+max_access = "workspace"
+mcp_refs = ["github", "context7"]
+env = { PI_OFFLINE = "1" }
+
+[worker.agent_profiles.pi.access_args]
+read_only = ["--read-only"]
+
+[worker.agent_profiles.pi.mcp_servers.local_fs]
+transport = "stdio"
+name = "local_fs"
+command = "mcp-server-filesystem"
+args = ["/tmp"]
+
+[worker.agent_profiles.custom_acp]
+kind = "acp"
+binary = "/usr/local/bin/my-acp"
+args = ["--stdio"]
+model_strategy = "acp_config_option"
+model_config_id = "model"
+max_access = "read_only"
+idle_timeout_s = 180
+
+[worker.agent_profiles.pi.inbox_bridge]
+enabled = true
+agent_id = "worker-dev-pi"
+allow_from = ["role:admin", "role:member"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(full.hub.agent_closed_session_retention_days, 14);
+        assert_eq!(full.worker.agent_profiles.len(), 2);
+        let pi = &full.worker.agent_profiles["pi"];
+        assert_eq!(pi.preset.as_deref(), Some("pi"));
+        assert_eq!(pi.mcp_refs, vec!["github", "context7"]);
+        assert_eq!(pi.access_args.read_only, vec!["--read-only"]);
+        assert!(pi.inbox_bridge.as_ref().unwrap().enabled);
+
+        // Validation failures
+        assert!(SheepcoteConfig::from_toml_str(
+            "[worker.agent_profiles.bad]\nkind = \"unknown\"\n"
+        )
+        .is_err());
+        assert!(SheepcoteConfig::from_toml_str(
+            "[worker.agent_profiles.no_bin]\nkind = \"acp\"\n"
+        )
+        .is_err());
+        assert!(SheepcoteConfig::from_toml_str(
+            "[worker.agent_profiles.generic_no_bin]\nkind = \"acp\"\npreset = \"acp\"\n"
+        )
+        .is_err());
+        assert!(SheepcoteConfig::from_toml_str(
+            "[worker.agent_profiles.bad_preset]\nkind = \"acp\"\npreset = \"nonexistent\"\n"
+        )
+        .is_err());
+        assert!(SheepcoteConfig::from_toml_str(
+            "[worker]\nagent_turn_event_buffer = \"2MiB\"\nagent_total_event_buffer = \"1MiB\"\n"
+        )
+        .is_err());
+        assert!(SheepcoteConfig::from_toml_str(
+            "[worker]\nagent_turn_event_buffer = \"1KiB\"\n"
+        )
+        .is_err());
+        assert!(SheepcoteConfig::from_toml_str(
+            "[worker.agent_profiles.pi]\nkind = \"acp\"\npreset = \"pi\"\n[worker.agent_profiles.pi.inbox_bridge]\nenabled = true\n"
         )
         .is_err());
     }

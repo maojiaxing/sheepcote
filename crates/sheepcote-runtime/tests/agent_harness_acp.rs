@@ -1,0 +1,2174 @@
+//! Comprehensive Phase 1, Phase 2, Phase 3, and real `pi-acp` integration tests for
+//! Sheepcote Agent Harness & ACP multi-backend integration.
+
+use async_trait::async_trait;
+use serde_json::json;
+use sheepcote_core::config::{
+    AgentInboxBridgeConfig, AgentProfileConfig, BootstrapPrincipal, HubConfig, HubRole,
+    WorkerConfig,
+};
+use sheepcote_core::ports::{
+    CallContext, InMemoryTransport, PrincipalRecord, RpcDispatcher, SessionTransport,
+    TransportDialer, TransportKind,
+};
+use sheepcote_proto::frame::{Frame, FrameKind};
+use sheepcote_proto::methods::{
+    AgentAccessLevel, AgentProfileListResult, AgentPromptBlock, AgentSessionRecord,
+    AgentTurnAttachResult, AgentTurnClientFrame, AgentTurnStartResult, AgentTurnState,
+    AgentTurnStreamEnvelope, AgentTurnStreamEvent, ApprovalMode, EventPayload, FeatureFlag,
+    InboxMessage, InboxState, McpServerSpec, NamespaceAccess,
+};
+use sheepcote_proto::rpc::{ErrorKind, RpcId, RpcRequest, RpcResponse};
+use sheepcote_runtime::harness::acp::AcpHarness;
+use sheepcote_runtime::harness::event_log::{
+    TurnEventLog, TurnEventLogSink, MAX_DELTA_CHUNK_BYTES, MAX_TOOL_FIELD_BYTES,
+};
+use sheepcote_runtime::harness::permission::{
+    CompositePermissionBroker, PendingPermissionRegistry,
+};
+use sheepcote_runtime::harness::{
+    ForkSessionRequest, Harness, HarnessError, HostBridges, ResolvedPromptBlock, TurnRequest,
+};
+use sheepcote_runtime::security::WorkerLocalSandbox;
+use sheepcote_runtime::{
+    spawn_framed_session, HubRuntime, SessionConfig, SessionHandle, SessionHandler,
+    SessionRegistry, WorkerRuntime,
+};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+struct DummyClientHandler;
+
+#[async_trait]
+impl SessionHandler for DummyClientHandler {
+    async fn handle_request(&self, _session: SessionHandle, req: RpcRequest) -> RpcResponse {
+        RpcResponse::ok(req.id, json!({}))
+    }
+}
+
+/// Writes a full-featured Mock ACP v1 NDJSON server in Node.js for deterministic testing.
+fn write_mock_acp_script(dir: &Path) -> PathBuf {
+    let script = r#"#!/usr/bin/env node
+const readline = require("readline");
+const { spawn } = require("child_process");
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let sessionCounter = 0;
+let currentModel = "mock/model-a";
+let currentThought = "medium";
+let currentMode = "default";
+let activePromptTimer = null;
+let activePromptResolve = null;
+let pendingReqId = 1000;
+const pendingClientReqs = new Map();
+
+const SUPPORTS_FORK = process.env.MOCK_SUPPORTS_FORK !== "0";
+const FAKE_FORK = process.env.MOCK_FAKE_FORK === "1";
+const SUPPORTS_RESUME = process.env.MOCK_SUPPORTS_RESUME !== "0";
+const RESUME_NOT_FOUND = process.env.MOCK_RESUME_NOT_FOUND === "1";
+const IGNORE_CANCEL = process.env.MOCK_IGNORE_CANCEL === "1";
+const STARTUP_BANNER = process.env.MOCK_STARTUP_BANNER || "pi-acp v0.0.35 banner";
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
+function requestClient(method, params) {
+  const id = ++pendingReqId;
+  return new Promise((resolve, reject) => {
+    pendingClientReqs.set(id, { resolve, reject });
+    send({ jsonrpc: "2.0", id, method, params });
+  });
+}
+
+// Emit a non-JSON noise line on startup to verify stdout noise filtering
+process.stdout.write("mock-acp-startup-noise-line\n");
+
+rl.on("line", async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let msg;
+  try { msg = JSON.parse(trimmed); } catch { return; }
+
+  // Response to our Agent->Client request
+  if (!msg.method && msg.id !== undefined) {
+    const p = pendingClientReqs.get(msg.id);
+    if (p) {
+      pendingClientReqs.delete(msg.id);
+      if (msg.error) p.reject(msg.error);
+      else p.resolve(msg.result);
+    }
+    return;
+  }
+
+  const { id, method, params } = msg;
+
+  if (method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mock-acp", version: "1.2.3" },
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: {
+            resume: SUPPORTS_RESUME ? {} : false,
+            fork: SUPPORTS_FORK ? {} : false,
+          },
+          mcpCapabilities: { http: true, sse: false },
+          promptCapabilities: { image: true, embeddedContext: false },
+        },
+      },
+    });
+    return;
+  }
+
+  if (method === "session/new") {
+    const sid = `native_${++sessionCounter}`;
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessionId: sid,
+        models: {
+          currentModelId: currentModel,
+          availableModels: [
+            { modelId: "mock/model-a", name: "Model A" },
+            { modelId: "mock/model-b", name: "Model B" },
+          ],
+        },
+        modes: {
+          currentModeId: currentMode,
+          availableModes: [
+            { id: "default", name: "Default" },
+            { id: "fast", name: "Fast" },
+          ],
+        },
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            currentValue: currentModel,
+            options: [
+              { value: "mock/model-a", name: "Model A" },
+              { value: "mock/model-b", name: "Model B" },
+            ],
+          },
+          {
+            id: "thought_level",
+            name: "Thought Level",
+            category: "thought_level",
+            currentValue: currentThought,
+            options: [
+              { value: "low", name: "Low" },
+              { value: "medium", name: "Medium" },
+              { value: "high", name: "High" },
+            ],
+          },
+        ],
+        _meta: { piAcp: { startupInfo: STARTUP_BANNER } },
+      },
+    });
+    // Async startup banner tick (mimics pi-acp@0.0.35!)
+    setImmediate(() => {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: STARTUP_BANNER },
+          },
+        },
+      });
+    });
+    return;
+  }
+
+  if (method === "session/resume") {
+    if (RESUME_NOT_FOUND) {
+      send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: { sessionId: params.sessionId },
+    });
+    return;
+  }
+
+  if (method === "session/load") {
+    // Emit historical replay noise BEFORE responding (must be filtered out of turn final_text!)
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "HISTORICAL_REPLAY_NOISE" },
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: { sessionId: params.sessionId },
+    });
+    return;
+  }
+
+  if (method === "session/fork") {
+    const newSid = FAKE_FORK ? params.sessionId : `forked_${++sessionCounter}`;
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: { sessionId: newSid },
+    });
+    return;
+  }
+
+  if (method === "session/set_config_option") {
+    if (params.configId === "model") currentModel = params.value;
+    if (params.configId === "thought_level") currentThought = params.value;
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        configOptions: [
+          { id: "model", name: "Model", category: "model", currentValue: currentModel, options: [] },
+          { id: "thought_level", name: "Thought Level", category: "thought_level", currentValue: currentThought, options: [] },
+        ],
+      },
+    });
+    return;
+  }
+
+  if (method === "session/set_model") {
+    currentModel = params.modelId;
+    send({ jsonrpc: "2.0", id, result: {} });
+    return;
+  }
+
+  if (method === "session/set_mode") {
+    currentMode = params.modeId;
+    send({ jsonrpc: "2.0", id, result: {} });
+    return;
+  }
+
+  if (method === "session/cancel") {
+    if (!IGNORE_CANCEL && activePromptResolve) {
+      if (activePromptTimer) clearTimeout(activePromptTimer);
+      const r = activePromptResolve;
+      activePromptResolve = null;
+      r("cancelled");
+    }
+    return;
+  }
+
+  if (method === "session/prompt") {
+    const sid = params.sessionId;
+    const blocks = params.prompt || [];
+    const text = blocks.filter(b => b.type === "text").map(b => b.text).join("\n");
+    const hasImage = blocks.some(b => b.type === "image");
+
+    if (text.includes("CMD:HUGE")) {
+      // Emit > 32 KiB UTF-8 delta + > 12 KiB tool output
+      const hugeText = "中".repeat(15000); // 45,000 bytes
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking..." } } },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_huge",
+            kind: "execute",
+            title: "Huge command",
+            status: "completed",
+            rawOutput: "X".repeat(20000),
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "plan", entries: [{ content: "step 1", status: "completed", priority: "high" }] },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: hugeText } } },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 1234, size: 128000 } },
+      });
+      send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.includes("CMD:PERM")) {
+      try {
+        const dec = await requestClient("session/request_permission", {
+          sessionId: sid,
+          toolCall: {
+            toolCallId: "tc_perm_1",
+            title: "Run shell build",
+            kind: "execute",
+            locations: [],
+          },
+          options: [
+            { optionId: "opt_yes", name: "Allow Once", kind: "allow_once" },
+            { optionId: "opt_no", name: "Reject Once", kind: "reject_once" },
+          ],
+        });
+        const chosen = dec?.outcome?.optionId || dec?.outcome?.outcome || "unknown";
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `perm_result:${chosen}` } } },
+        });
+        send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      } catch (e) {
+        send({ jsonrpc: "2.0", id, error: { code: -32000, message: String(e) } });
+      }
+      return;
+    }
+
+    if (text.includes("CMD:HANG")) {
+      // Optionally spawn a grandchild sleep process and write its PID to a file
+      const match = text.match(/PIDFILE:(\S+)/);
+      if (match) {
+        const sub = spawn("sleep", ["60"], { stdio: "ignore" });
+        require("fs").writeFileSync(match[1], String(sub.pid));
+      }
+      await new Promise((resolve) => {
+        activePromptResolve = resolve;
+        activePromptTimer = setTimeout(() => resolve("end_turn"), 60000);
+      }).then((reason) => {
+        send({ jsonrpc: "2.0", id, result: { stopReason: reason } });
+      });
+      return;
+    }
+
+    if (text.includes("CMD:SLOW")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "part1-" } } },
+      });
+      await new Promise((resolve) => {
+        activePromptResolve = resolve;
+        activePromptTimer = setTimeout(() => resolve("end_turn"), 300);
+      }).then((reason) => {
+        if (reason !== "cancelled") {
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "part2" } } },
+          });
+        }
+        send({ jsonrpc: "2.0", id, result: { stopReason: reason } });
+      });
+      return;
+    }
+
+    // Default echo response including PID, model, thought, mode, image flag, and prompt text
+    const reply = `pid=${process.pid}|sid=${sid}|model=${currentModel}|thought=${currentThought}|mode=${currentMode}|img=${hasImage}|text=${text}`;
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 420, size: 64000 } },
+    });
+    send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+    return;
+  }
+
+  if (id !== undefined) {
+    send({ jsonrpc: "2.0", id, error: { code: -32601, message: `unknown method ${method}` } });
+  }
+});
+"#;
+    let path = dir.join("mock_acp.js");
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+fn make_mock_profile(script: &Path) -> AgentProfileConfig {
+    AgentProfileConfig {
+        kind: "acp".to_string(),
+        preset: Some("acp".to_string()),
+        binary: Some(script.to_string_lossy().into_owned()),
+        args: vec![],
+        max_access: AgentAccessLevel::Workspace,
+        ..Default::default()
+    }
+}
+
+fn connect_framed_client(hub: &Arc<HubRuntime>, principal: PrincipalRecord) -> SessionHandle {
+    let (client_t, server_t) =
+        InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 256);
+    let hub_clone = Arc::clone(hub);
+    tokio::spawn(async move {
+        use sheepcote_core::ports::SessionAcceptor;
+        hub_clone.accept_session(principal, server_t).await;
+    });
+    let sess = spawn_framed_session(
+        PrincipalRecord::local_admin(),
+        client_t,
+        Arc::new(DummyClientHandler),
+        SessionRegistry::new(),
+        SessionConfig {
+            is_initiator: true,
+            enable_keepalive: false,
+            ..SessionConfig::client_default()
+        },
+    );
+    sess.set_negotiated_features(vec![
+        FeatureFlag::FramedBinary,
+        FeatureFlag::AutomaticInput,
+        FeatureFlag::ResizeNotifications,
+        FeatureFlag::ExecStderrFrame,
+    ]);
+    sess
+}
+
+#[tokio::test]
+async fn mock_acp_phase1_core_harness_and_pool_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_mock_acp_script(dir.path());
+    let workdir = dir.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let sandbox = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+        vec![dir.path().to_path_buf()],
+        vec![],
+        vec!["SHEEPCOTE_".into()],
+    )));
+
+    let profile = make_mock_profile(&script);
+    let harness = AcpHarness::new("mock".into(), profile.clone(), 60, 1, 1024); // 1 KiB max_image_bytes
+
+    // 1) Lightweight probe before initialize: available=true, version=None
+    let p0 = harness.probe().await;
+    assert!(p0.available);
+    assert!(p0.version.is_none());
+
+    let base_env = sandbox.read().unwrap().build_child_env(None);
+
+    // 2) First turn: initialize backfills version & capabilities; startup banner suppressed;
+    //    models/modes/config_options emitted in SessionBound.
+    let log1 = TurnEventLog::new(512 * 1024, 512, None);
+    let sink1 = TurnEventLogSink::new(log1.clone(), None);
+    let pending1 = PendingPermissionRegistry::new();
+    let refused1 = Arc::new(Mutex::new(Vec::new()));
+    let perm1 = CompositePermissionBroker::new(
+        sandbox.clone(),
+        AgentAccessLevel::Workspace,
+        ApprovalMode::Policy,
+        5_000,
+        sink1.clone(),
+        pending1,
+        refused1,
+        None,
+    );
+
+    let out1 = harness
+        .run_turn(
+            TurnRequest {
+                turn_id: "t1".into(),
+                session_id: "s1".into(),
+                native_session_id: None,
+                prompt: vec![ResolvedPromptBlock::Text {
+                    text: "hello-1".into(),
+                }],
+                cwd: workdir.clone(),
+                extra_dirs: vec![],
+                model: None,
+                effort: None,
+                mode: None,
+                config_overrides: BTreeMap::new(),
+                access: AgentAccessLevel::Workspace,
+                env: base_env.clone(),
+                mcp_servers: vec![],
+            },
+            CancellationToken::new(),
+            sink1,
+            perm1,
+            HostBridges::default(),
+        )
+        .await
+        .unwrap();
+
+    assert!(out1.final_text.contains("hello-1"));
+    assert!(
+        !out1.final_text.contains("pi-acp v0.0.35 banner"),
+        "startup banner must not pollute final_text: {}",
+        out1.final_text
+    );
+    let pid1 = out1
+        .final_text
+        .split('|')
+        .find(|s| s.starts_with("pid="))
+        .unwrap()
+        .to_string();
+    let nsid1 = out1.native_session_id.clone().unwrap();
+
+    // Probe cache now has backfilled version 1.2.3 & capabilities
+    let p1 = harness.probe().await;
+    assert_eq!(p1.version.as_deref(), Some("1.2.3"));
+    assert!(p1.capabilities.supports_fork);
+    assert!(p1.capabilities.supports_image_prompt);
+
+    // Verify SessionBound carried models/modes/config_options
+    let (_, evs1, _) = log1.read_after(0);
+    let bound = evs1
+        .iter()
+        .find_map(|e| match &e.event {
+            AgentTurnStreamEvent::SessionBound {
+                models,
+                modes,
+                config_options,
+                ..
+            } => Some((models.clone(), modes.clone(), config_options.clone())),
+            _ => None,
+        })
+        .expect("SessionBound must be emitted");
+    assert!(bound.0.is_some());
+    assert!(bound.1.is_some());
+    assert_eq!(bound.2.len(), 2);
+
+    // 3) Second turn on SAME session switching model + effort + mode -> MUST REUSE SAME PID (R3)!
+    let log2 = TurnEventLog::new(512 * 1024, 512, None);
+    let sink2 = TurnEventLogSink::new(log2.clone(), None);
+    let perm2 = CompositePermissionBroker::new(
+        sandbox.clone(),
+        AgentAccessLevel::Workspace,
+        ApprovalMode::Policy,
+        5_000,
+        sink2.clone(),
+        PendingPermissionRegistry::new(),
+        Arc::new(Mutex::new(Vec::new())),
+        None,
+    );
+    let out2 = harness
+        .run_turn(
+            TurnRequest {
+                turn_id: "t2".into(),
+                session_id: "s1".into(),
+                native_session_id: Some(nsid1.clone()),
+                prompt: vec![ResolvedPromptBlock::Text {
+                    text: "hello-2".into(),
+                }],
+                cwd: workdir.clone(),
+                extra_dirs: vec![],
+                model: Some("mock/model-b".into()),
+                effort: Some("high".into()),
+                mode: Some("fast".into()),
+                config_overrides: BTreeMap::new(),
+                access: AgentAccessLevel::Workspace,
+                env: base_env.clone(),
+                mcp_servers: vec![],
+            },
+            CancellationToken::new(),
+            sink2,
+            perm2,
+            HostBridges::default(),
+        )
+        .await
+        .unwrap();
+    let pid2 = out2
+        .final_text
+        .split('|')
+        .find(|s| s.starts_with("pid="))
+        .unwrap()
+        .to_string();
+    assert_eq!(pid1, pid2, "ACP runtime model/effort/mode switch must reuse warm PID");
+    assert!(out2.final_text.contains("model=mock/model-b"));
+    assert!(out2.final_text.contains("thought=high"));
+    assert!(out2.final_text.contains("mode=fast"));
+
+    // 4) Huge delta (>32KiB UTF-8) + huge tool output (>12KiB) + usage_update(used/size)
+    let log3 = TurnEventLog::new(512 * 1024, 512, None);
+    let sink3 = TurnEventLogSink::new(log3.clone(), None);
+    let perm3 = CompositePermissionBroker::new(
+        sandbox.clone(),
+        AgentAccessLevel::Workspace,
+        ApprovalMode::Policy,
+        5_000,
+        sink3.clone(),
+        PendingPermissionRegistry::new(),
+        Arc::new(Mutex::new(Vec::new())),
+        None,
+    );
+    let out3 = harness
+        .run_turn(
+            TurnRequest {
+                turn_id: "t3".into(),
+                session_id: "s1".into(),
+                native_session_id: Some(nsid1.clone()),
+                prompt: vec![ResolvedPromptBlock::Text {
+                    text: "CMD:HUGE".into(),
+                }],
+                cwd: workdir.clone(),
+                extra_dirs: vec![],
+                model: None,
+                effort: None,
+                mode: None,
+                config_overrides: BTreeMap::new(),
+                access: AgentAccessLevel::Workspace,
+                env: base_env.clone(),
+                mcp_servers: vec![],
+            },
+            CancellationToken::new(),
+            sink3,
+            perm3,
+            HostBridges::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out3.final_text.len(), 45_000);
+    assert_eq!(out3.usage.as_ref().and_then(|u| u.context_used), Some(1234));
+    assert_eq!(out3.usage.as_ref().and_then(|u| u.context_size), Some(128_000));
+
+    let (_, evs3, _) = log3.read_after(0);
+    let text_deltas: Vec<&str> = evs3
+        .iter()
+        .filter_map(|e| match &e.event {
+            AgentTurnStreamEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(text_deltas.len() >= 2, "45KB UTF-8 text must split into >= 2 frames");
+    for td in &text_deltas {
+        assert!(td.len() <= MAX_DELTA_CHUNK_BYTES);
+    }
+    assert_eq!(text_deltas.concat(), out3.final_text);
+
+    let tool_ev = evs3
+        .iter()
+        .find_map(|e| match &e.event {
+            AgentTurnStreamEvent::ToolCall {
+                output_summary,
+                truncated,
+                original_bytes,
+                ..
+            } => Some((output_summary.clone(), *truncated, *original_bytes)),
+            _ => None,
+        })
+        .expect("ToolCall event expected");
+    assert!(tool_ev.1, "oversized tool output must be marked truncated");
+    assert_eq!(tool_ev.2, Some(20_000));
+    assert!(tool_ev.0.unwrap().len() <= MAX_TOOL_FIELD_BYTES);
+
+    // 5) Image attachment <= 1KiB sent as ACP image block; > 1KiB falls back to text + Warning
+    let small_img = workdir.join("small.png");
+    std::fs::write(&small_img, vec![0x89u8; 200]).unwrap();
+    let big_img = workdir.join("big.png");
+    std::fs::write(&big_img, vec![0x89u8; 2048]).unwrap();
+
+    let log_img = TurnEventLog::new(256 * 1024, 256, None);
+    let sink_img = TurnEventLogSink::new(log_img.clone(), None);
+    let perm_img = CompositePermissionBroker::new(
+        sandbox.clone(),
+        AgentAccessLevel::Workspace,
+        ApprovalMode::Policy,
+        5_000,
+        sink_img.clone(),
+        PendingPermissionRegistry::new(),
+        Arc::new(Mutex::new(Vec::new())),
+        None,
+    );
+    let out_small = harness
+        .run_turn(
+            TurnRequest {
+                turn_id: "t_img_s".into(),
+                session_id: "s1".into(),
+                native_session_id: Some(nsid1.clone()),
+                prompt: vec![ResolvedPromptBlock::LocalFile {
+                    path: small_img,
+                    mime_type: Some("image/png".into()),
+                    name: Some("small.png".into()),
+                }],
+                cwd: workdir.clone(),
+                extra_dirs: vec![],
+                model: None,
+                effort: None,
+                mode: None,
+                config_overrides: BTreeMap::new(),
+                access: AgentAccessLevel::Workspace,
+                env: base_env.clone(),
+                mcp_servers: vec![],
+            },
+            CancellationToken::new(),
+            sink_img,
+            perm_img,
+            HostBridges::default(),
+        )
+        .await
+        .unwrap();
+    assert!(out_small.final_text.contains("img=true"));
+
+    let log_big = TurnEventLog::new(256 * 1024, 256, None);
+    let sink_big = TurnEventLogSink::new(log_big.clone(), None);
+    let perm_big = CompositePermissionBroker::new(
+        sandbox.clone(),
+        AgentAccessLevel::Workspace,
+        ApprovalMode::Policy,
+        5_000,
+        sink_big.clone(),
+        PendingPermissionRegistry::new(),
+        Arc::new(Mutex::new(Vec::new())),
+        None,
+    );
+    let out_big = harness
+        .run_turn(
+            TurnRequest {
+                turn_id: "t_img_b".into(),
+                session_id: "s1".into(),
+                native_session_id: Some(nsid1.clone()),
+                prompt: vec![ResolvedPromptBlock::LocalFile {
+                    path: big_img,
+                    mime_type: Some("image/png".into()),
+                    name: Some("big.png".into()),
+                }],
+                cwd: workdir.clone(),
+                extra_dirs: vec![],
+                model: None,
+                effort: None,
+                mode: None,
+                config_overrides: BTreeMap::new(),
+                access: AgentAccessLevel::Workspace,
+                env: base_env.clone(),
+                mcp_servers: vec![],
+            },
+            CancellationToken::new(),
+            sink_big,
+            perm_big,
+            HostBridges::default(),
+        )
+        .await
+        .unwrap();
+    assert!(out_big.final_text.contains("img=false"));
+    let (_, big_evs, _) = log_big.read_after(0);
+    assert!(big_evs.iter().any(|e| matches!(
+        &e.event,
+        AgentTurnStreamEvent::Warning { message } if message.contains("agent_max_image_bytes")
+    )));
+
+    // 6) Env change changes `launch_key` -> drains old PID & spawns new PID + session/resume -32601 falls back to session/load!
+    let mut env_load = base_env.clone();
+    env_load.insert("MOCK_RESUME_NOT_FOUND".into(), "1".into());
+    let log_load = TurnEventLog::new(256 * 1024, 256, None);
+    let sink_load = TurnEventLogSink::new(log_load.clone(), None);
+    let perm_load = CompositePermissionBroker::new(
+        sandbox.clone(),
+        AgentAccessLevel::Workspace,
+        ApprovalMode::Policy,
+        5_000,
+        sink_load.clone(),
+        PendingPermissionRegistry::new(),
+        Arc::new(Mutex::new(Vec::new())),
+        None,
+    );
+    let out_load = harness
+        .run_turn(
+            TurnRequest {
+                turn_id: "t_load".into(),
+                session_id: "s1".into(),
+                native_session_id: Some(nsid1.clone()),
+                prompt: vec![ResolvedPromptBlock::Text {
+                    text: "after-load".into(),
+                }],
+                cwd: workdir.clone(),
+                extra_dirs: vec![],
+                model: None,
+                effort: None,
+                mode: None,
+                config_overrides: BTreeMap::new(),
+                access: AgentAccessLevel::Workspace,
+                env: env_load,
+                mcp_servers: vec![],
+            },
+            CancellationToken::new(),
+            sink_load,
+            perm_load,
+            HostBridges::default(),
+        )
+        .await
+        .unwrap();
+    let pid_load = out_load
+        .final_text
+        .split('|')
+        .find(|s| s.starts_with("pid="))
+        .unwrap()
+        .to_string();
+    assert_ne!(pid_load, pid1, "env change must spawn new process");
+    assert!(
+        !out_load.final_text.contains("HISTORICAL_REPLAY_NOISE"),
+        "session/load history replay must not leak into final_text"
+    );
+
+    // 7) `fork_session`: valid fork returns new_sid != old_sid; fake fork (same sid) rejected!
+    let forked = harness
+        .fork_session(ForkSessionRequest {
+            new_session_id: "s_fork_ok".into(),
+            from_native_session_id: nsid1.clone(),
+            cwd: workdir.clone(),
+            extra_dirs: vec![],
+            model: None,
+            access: AgentAccessLevel::Workspace,
+            env: base_env.clone(),
+            mcp_servers: vec![],
+        })
+        .await
+        .unwrap();
+    assert_ne!(forked.native_session_id, nsid1);
+
+    let mut fake_fork_env = base_env.clone();
+    fake_fork_env.insert("MOCK_FAKE_FORK".into(), "1".into());
+    let fake_err = harness
+        .fork_session(ForkSessionRequest {
+            new_session_id: "s_fork_bad".into(),
+            from_native_session_id: nsid1.clone(),
+            cwd: workdir.clone(),
+            extra_dirs: vec![],
+            model: None,
+            access: AgentAccessLevel::Workspace,
+            env: fake_fork_env,
+            mcp_servers: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(fake_err, HarnessError::Protocol(_)));
+
+    // 8) Cancel grace timeout kills entire process group (including grandchild sleep) & destroys tainted conn!
+    let mut hang_env = base_env.clone();
+    hang_env.insert("MOCK_IGNORE_CANCEL".into(), "1".into());
+    let pidfile = workdir.join("grandchild.pid");
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        cancel_trigger.cancel();
+    });
+
+    let log_hang = TurnEventLog::new(256 * 1024, 256, None);
+    let sink_hang = TurnEventLogSink::new(log_hang, None);
+    let perm_hang = CompositePermissionBroker::new(
+        sandbox,
+        AgentAccessLevel::Workspace,
+        ApprovalMode::Policy,
+        5_000,
+        sink_hang.clone(),
+        PendingPermissionRegistry::new(),
+        Arc::new(Mutex::new(Vec::new())),
+        None,
+    );
+    let hang_res = harness
+        .run_turn(
+            TurnRequest {
+                turn_id: "t_hang".into(),
+                session_id: "s_hang".into(),
+                native_session_id: None,
+                prompt: vec![ResolvedPromptBlock::Text {
+                    text: format!("CMD:HANG PIDFILE:{}", pidfile.display()),
+                }],
+                cwd: workdir,
+                extra_dirs: vec![],
+                model: None,
+                effort: None,
+                mode: None,
+                config_overrides: BTreeMap::new(),
+                access: AgentAccessLevel::Workspace,
+                env: hang_env,
+                mcp_servers: vec![],
+            },
+            cancel,
+            sink_hang,
+            perm_hang,
+            HostBridges::default(),
+        )
+        .await;
+    assert!(matches!(hang_res, Err(HarnessError::Cancelled(_))));
+    #[cfg(unix)]
+    if let Ok(pid_str) = std::fs::read_to_string(&pidfile) {
+        if let Ok(gpid) = pid_str.trim().parse::<u32>() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while pid_is_alive(gpid) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                !pid_is_alive(gpid),
+                "grandchild pid {gpid} must be terminated with process group"
+            );
+        }
+    }
+
+    harness.shutdown().await;
+    assert_eq!(harness.pool().process_count().await, 0);
+}
+
+#[tokio::test]
+async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_mock_acp_script(dir.path());
+    let workdir = dir.path().join("workspace");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let mut admin_ns = BTreeMap::new();
+    admin_ns.insert("*".into(), NamespaceAccess::ReadWrite);
+    let mut member_ns = BTreeMap::new();
+    member_ns.insert("*".into(), NamespaceAccess::ReadWrite);
+
+    let hub_cfg = HubConfig {
+        role: HubRole::Standalone,
+        state_dir: dir.path().join("hub_state"),
+        bootstrap_principals: vec![
+            BootstrapPrincipal {
+                id: "admin".into(),
+                roles: vec!["admin".into()],
+                pubkey_fingerprints: vec![],
+                cert_sha256_fingerprints: vec![],
+                token_hashes: vec![],
+                allowed_methods: vec!["*".into()],
+                allowed_namespaces: admin_ns,
+                allowed_machines: vec!["*".into()],
+                allowed_agent_profiles: None,
+            },
+            BootstrapPrincipal {
+                id: "alice".into(),
+                roles: vec!["member".into()],
+                pubkey_fingerprints: vec![],
+                cert_sha256_fingerprints: vec![],
+                token_hashes: vec![],
+                allowed_methods: vec!["*".into()],
+                allowed_namespaces: member_ns.clone(),
+                allowed_machines: vec!["*".into()],
+                allowed_agent_profiles: Some(vec!["mock".into()]),
+            },
+            BootstrapPrincipal {
+                id: "bob".into(),
+                roles: vec!["member".into()],
+                pubkey_fingerprints: vec![],
+                cert_sha256_fingerprints: vec![],
+                token_hashes: vec![],
+                allowed_methods: vec!["*".into()],
+                allowed_namespaces: member_ns,
+                allowed_machines: vec!["*".into()],
+                allowed_agent_profiles: Some(vec![]), // explicitly denies all profiles
+            },
+            BootstrapPrincipal {
+                id: "node-1".into(),
+                roles: vec!["node".into()],
+                pubkey_fingerprints: vec![],
+                cert_sha256_fingerprints: vec![],
+                token_hashes: vec![],
+                allowed_methods: vec!["*".into()],
+                allowed_namespaces: BTreeMap::new(),
+                allowed_machines: vec!["local".into(), "via-node".into()],
+                allowed_agent_profiles: None,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let hub = HubRuntime::start(hub_cfg, None, None).await.unwrap();
+
+    let admin_rec = hub.storage.get_principal("admin").unwrap();
+    let alice_rec = hub.storage.get_principal("alice").unwrap();
+    let bob_rec = hub.storage.get_principal("bob").unwrap();
+    let node_rec = hub.storage.get_principal("node-1").unwrap();
+
+    let admin_ctx = CallContext::new(admin_rec.clone(), TransportKind::HttpRpc, 1);
+    let alice_ctx = CallContext::new(alice_rec.clone(), TransportKind::HttpRpc, 2);
+    let bob_ctx = CallContext::new(bob_rec.clone(), TransportKind::HttpRpc, 3);
+    let node_ctx = CallContext::new(node_rec.clone(), TransportKind::HttpRpc, 4);
+
+    // 1) Security ACL matrix
+    // External admin MUST be blocked from calling `agent._worker_*`!
+    let r = hub
+        .dispatch(
+            &admin_ctx,
+            RpcRequest::new(RpcId::Number(1), "agent._worker_profile_list", json!({})),
+        )
+        .await;
+    assert_eq!(r.error.unwrap().kind(), ErrorKind::Forbidden);
+
+    // `role = "node"` MUST be blocked from `agent.profile_list`, `agent.session_open`, `agent.turn_start`
+    for m in ["agent.profile_list", "agent.session_open", "agent.turn_start"] {
+        let r = hub
+            .dispatch(&node_ctx, RpcRequest::new(RpcId::Number(2), m, json!({})))
+            .await;
+        assert_eq!(r.error.unwrap().kind(), ErrorKind::Forbidden, "node must be denied `{m}`");
+    }
+    // But `role = "node"` IS allowed `agent.list`
+    let r_node_list = hub
+        .dispatch(&node_ctx, RpcRequest::new(RpcId::Number(3), "agent.list", json!({})))
+        .await;
+    assert!(r_node_list.error.is_none());
+
+    // `bob` has `allowed_agent_profiles: Some([])` -> forbidden from opening `mock`
+    let r_bob_open = hub
+        .dispatch(
+            &bob_ctx,
+            RpcRequest::new(
+                RpcId::Number(4),
+                "agent.session_open",
+                json!({ "profile_id": "mock" }),
+            ),
+        )
+        .await;
+    assert_eq!(r_bob_open.error.unwrap().kind(), ErrorKind::Forbidden);
+
+    // Non-admin (`alice` with `*` wildcard namespace) CANNOT write or read `system:mcp`!
+    let mcp_spec = McpServerSpec::Http {
+        name: "ctx7".into(),
+        url: "https://mcp.example.com".into(),
+        headers: BTreeMap::from([("Authorization".into(), "Bearer supersecret".into())]),
+    };
+    let r_alice_mcp = hub
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(5),
+                "store.put",
+                json!({
+                    "namespace": "system:mcp",
+                    "key": "ctx7",
+                    "content_utf8": serde_json::to_string(&mcp_spec).unwrap()
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(r_alice_mcp.error.unwrap().kind(), ErrorKind::Forbidden);
+
+    // Admin writes `system:mcp/ctx7`
+    let r_adm_mcp = hub
+        .dispatch(
+            &admin_ctx,
+            RpcRequest::new(
+                RpcId::Number(6),
+                "store.put",
+                json!({
+                    "namespace": "system:mcp",
+                    "key": "ctx7",
+                    "content_utf8": serde_json::to_string(&mcp_spec).unwrap()
+                }),
+            ),
+        )
+        .await;
+    assert!(r_adm_mcp.error.is_none());
+
+    // Alice CANNOT read `system:mcp/ctx7`
+    let r_alice_read_mcp = hub
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(7),
+                "store.get",
+                json!({ "namespace": "system:mcp", "key": "ctx7" }),
+            ),
+        )
+        .await;
+    assert_eq!(r_alice_read_mcp.error.unwrap().kind(), ErrorKind::Forbidden);
+
+    // 2) `agent.session_open` succeeds while Worker is OFFLINE, omitting `cwd` & `access`
+    let r_open = hub
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(8),
+                "agent.session_open",
+                json!({
+                    "_meta": { "idempotency_key": "open-1" },
+                    "profile_id": "mock"
+                }),
+            ),
+        )
+        .await;
+    assert!(r_open.error.is_none(), "session_open failed: {:?}", r_open.error);
+    let sess_rec: AgentSessionRecord = serde_json::from_value(r_open.result.unwrap()).unwrap();
+    assert_eq!(sess_rec.machine_id, "local");
+    assert_eq!(sess_rec.access, AgentAccessLevel::Workspace);
+    assert!(sess_rec.cwd.is_none());
+
+    // Idempotent replay of `agent.session_open` returns exact same `session_id`
+    let r_open_dup = hub
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(9),
+                "agent.session_open",
+                json!({
+                    "_meta": { "idempotency_key": "open-1" },
+                    "profile_id": "mock"
+                }),
+            ),
+        )
+        .await;
+    let sess_rec_dup: AgentSessionRecord =
+        serde_json::from_value(r_open_dup.result.unwrap()).unwrap();
+    assert_eq!(sess_rec.session_id, sess_rec_dup.session_id);
+
+    // Non-owner (`bob`) cannot `session_get`
+    let r_bob_get = hub
+        .dispatch(
+            &bob_ctx,
+            RpcRequest::new(
+                RpcId::Number(10),
+                "agent.session_get",
+                json!({ "session_id": sess_rec.session_id }),
+            ),
+        )
+        .await;
+    assert_eq!(r_bob_get.error.unwrap().kind(), ErrorKind::Forbidden);
+
+    // Non-framed (HTTP `POST /v1/rpc`) `agent.turn_attach` MUST return `UnsupportedMode`!
+    let r_http_attach = hub
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(11),
+                "agent.turn_attach",
+                json!({ "session_id": sess_rec.session_id, "turn_id": "agt_x" }),
+            ),
+        )
+        .await;
+    assert_eq!(r_http_attach.error.unwrap().kind(), ErrorKind::UnsupportedMode);
+
+    // 3) Now attach local Worker with `mock` profile referencing `mcp_refs = ["ctx7"]`
+    let mut profile = make_mock_profile(&script);
+    profile.mcp_refs = vec!["ctx7".into()];
+    let mut profiles = BTreeMap::new();
+    profiles.insert("mock".into(), profile);
+
+    let worker_cfg = WorkerConfig {
+        state_dir: dir.path().join("worker_state"),
+        machine_allowed_roots: vec![workdir.clone()],
+        allowed_exec_prefixes: vec![vec!["echo".into()]],
+        agent_profiles: profiles,
+        ..Default::default()
+    };
+    let worker = WorkerRuntime::new("local".into(), worker_cfg, None, None).unwrap();
+    hub.attach_local_worker(worker.clone());
+
+    // Subscribe to Hub EventBus as Alice (owner) & Bob (non-owner) to verify EventBus visibility
+    let mut alice_events = hub.events.subscribe(alice_rec.clone(), None, vec![]);
+    let mut bob_events = hub.events.subscribe(bob_rec.clone(), None, vec![]);
+
+    // 4) `agent.profile_list` returns `mock` for Alice, empty for Bob (`allowed_agent_profiles: Some([])`)
+    let r_plist_alice = hub
+        .dispatch(&alice_ctx, RpcRequest::new(RpcId::Number(12), "agent.profile_list", json!({})))
+        .await;
+    let plist_alice: AgentProfileListResult =
+        serde_json::from_value(r_plist_alice.result.unwrap()).unwrap();
+    assert_eq!(plist_alice.items.len(), 1);
+    assert_eq!(plist_alice.items[0].profile_id, "mock");
+    assert_eq!(plist_alice.items[0].mcp_refs, vec!["ctx7"]);
+
+    let r_plist_bob = hub
+        .dispatch(&bob_ctx, RpcRequest::new(RpcId::Number(13), "agent.profile_list", json!({})))
+        .await;
+    let plist_bob: AgentProfileListResult =
+        serde_json::from_value(r_plist_bob.result.unwrap()).unwrap();
+    assert!(plist_bob.items.is_empty());
+
+    // 5) Interactive permission + disconnect + takeover reconnect + malformed frame tolerance!
+    let client1 = connect_framed_client(&hub, alice_rec.clone());
+    let client2 = connect_framed_client(&hub, alice_rec.clone());
+
+    let start_resp = client1
+        .call_rpc(
+            "agent.turn_start",
+            json!({
+                "_meta": { "idempotency_key": "turn-perm-1" },
+                "session_id": sess_rec.session_id,
+                "prompt": [{ "type": "text", "text": "CMD:PERM" }],
+                "approval_mode": "hybrid",
+                "permission_timeout_ms": 15000
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(start_resp.error.is_none(), "turn_start failed: {:?}", start_resp.error);
+    let started: AgentTurnStartResult = serde_json::from_value(start_resp.result.unwrap()).unwrap();
+    assert_eq!(started.state, AgentTurnState::Running);
+
+    // Two-phase idempotency replay: same key returns exact same `turn_id`!
+    let start_dup = client1
+        .call_rpc(
+            "agent.turn_start",
+            json!({
+                "_meta": { "idempotency_key": "turn-perm-1" },
+                "session_id": sess_rec.session_id,
+                "prompt": [{ "type": "text", "text": "CMD:PERM" }],
+                "approval_mode": "hybrid",
+                "permission_timeout_ms": 15000
+            }),
+        )
+        .await
+        .unwrap();
+    let started_dup: AgentTurnStartResult =
+        serde_json::from_value(start_dup.result.unwrap()).unwrap();
+    assert_eq!(started.turn_id, started_dup.turn_id);
+
+    // Same idempotency key with DIFFERENT prompt returns `Conflict`!
+    let start_conflict = client1
+        .call_rpc(
+            "agent.turn_start",
+            json!({
+                "_meta": { "idempotency_key": "turn-perm-1" },
+                "session_id": sess_rec.session_id,
+                "prompt": [{ "type": "text", "text": "DIFFERENT" }],
+                "approval_mode": "hybrid"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_conflict.error.unwrap().kind(), ErrorKind::Conflict);
+
+    // Refresh discovery via `agent.session_get` exposes `active_turn_id`!
+    let got_active: AgentSessionRecord = serde_json::from_value(
+        client1
+            .call_rpc("agent.session_get", json!({ "session_id": sess_rec.session_id }))
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(got_active.active_turn_id.as_deref(), Some(started.turn_id.as_str()));
+
+    // Attach client1 and wait for `PermissionRequested`
+    let att1: AgentTurnAttachResult = serde_json::from_value(
+        client1
+            .call_rpc(
+                "agent.turn_attach",
+                json!({ "session_id": sess_rec.session_id, "turn_id": started.turn_id }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let mut rx1 = client1.register_channel(att1.channel, 64);
+
+    let mut last_seq1 = 0u64;
+    let mut perm_req_id = String::new();
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(5), rx1.recv())
+        .await
+        .expect("timeout waiting for PermissionRequested")
+    {
+        if frame.kind == FrameKind::Data {
+            client1.send_credit(att1.channel, frame.payload.len() as u32);
+            let env: AgentTurnStreamEnvelope = serde_json::from_slice(&frame.payload).unwrap();
+            last_seq1 = env.seq;
+            if let AgentTurnStreamEvent::PermissionRequested { request_id, .. } = env.event {
+                perm_req_id = request_id;
+                break;
+            }
+        }
+    }
+    assert!(!perm_req_id.is_empty());
+
+    // Now client2 takes over with `after_seq = last_seq1` (ALREADY PAST PermissionRequested!):
+    // - client1 MUST be closed with Conflict ("superseded by new attach")
+    // - client2 MUST receive the re-pushed pending `PermissionRequested`!
+    let att2: AgentTurnAttachResult = serde_json::from_value(
+        client2
+            .call_rpc(
+                "agent.turn_attach",
+                json!({
+                    "session_id": sess_rec.session_id,
+                    "turn_id": started.turn_id,
+                    "after_seq": last_seq1
+                }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let mut rx2 = client2.register_channel(att2.channel, 64);
+
+    // Client1 gets Close frame due to takeover
+    let closed1 = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(f) = rx1.recv().await {
+            if f.kind == FrameKind::Close {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(closed1, "old attach must receive Close on takeover");
+
+    // Client2 receives re-pushed PermissionRequested
+    let repushed_id = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(f) = rx2.recv().await {
+            if f.kind == FrameKind::Data {
+                client2.send_credit(att2.channel, f.payload.len() as u32);
+                let env: AgentTurnStreamEnvelope = serde_json::from_slice(&f.payload).unwrap();
+                if let AgentTurnStreamEvent::PermissionRequested { request_id, .. } = env.event {
+                    return Some(request_id);
+                }
+            }
+        }
+        None
+    })
+    .await
+    .unwrap()
+    .expect("client2 must receive re-pushed pending PermissionRequested");
+    assert_eq!(repushed_id, perm_req_id);
+
+    // Send malformed JSON first -> must emit Warning and NOT kill the turn!
+    client2.send_frame(Frame::data(att2.channel, b"{not-valid-json".to_vec()));
+    // Send valid PermissionResponse with explicit `option_id = "opt_yes"`
+    let resp_frame = serde_json::to_vec(&AgentTurnClientFrame::PermissionResponse {
+        request_id: perm_req_id.clone(),
+        option_id: Some("opt_yes".into()),
+        allow: None,
+        remember: None,
+    })
+    .unwrap();
+    client2.send_frame(Frame::data(att2.channel, resp_frame));
+
+    // Read until TurnCompleted + Close
+    let mut saw_warning = false;
+    let mut completed_text = String::new();
+    while let Some(f) = tokio::time::timeout(Duration::from_secs(5), rx2.recv())
+        .await
+        .expect("timeout waiting for TurnCompleted")
+    {
+        if f.kind == FrameKind::Data {
+            client2.send_credit(att2.channel, f.payload.len() as u32);
+            let env: AgentTurnStreamEnvelope = serde_json::from_slice(&f.payload).unwrap();
+            match env.event {
+                AgentTurnStreamEvent::Warning { message } if message.contains("malformed") => {
+                    saw_warning = true;
+                }
+                AgentTurnStreamEvent::TurnCompleted { final_text, .. } => {
+                    completed_text = final_text;
+                }
+                _ => {}
+            }
+        } else if f.kind == FrameKind::Close {
+            break;
+        }
+    }
+    assert!(saw_warning, "malformed client frame must emit Warning without killing turn");
+    assert!(completed_text.contains("perm_result:opt_yes"), "got: {completed_text}");
+
+    // Wait briefly for Hub metadata write-back & relay teardown
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        hub.relay.reserved_bytes(),
+        0,
+        "HubRelay 256KiB reservation must return to 0 after close"
+    );
+
+    // Verify Hub persisted `native_session_id` AND backfilled `cwd` from Worker `default_cwd()`!
+    let updated_sess: AgentSessionRecord = serde_json::from_value(
+        client1
+            .call_rpc("agent.session_get", json!({ "session_id": sess_rec.session_id }))
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(updated_sess.native_session_id.is_some());
+    assert!(updated_sess.cwd.is_some());
+    assert!(updated_sess.active_turn_id.is_none());
+    assert_eq!(updated_sess.last_turn_id.as_deref(), Some(started.turn_id.as_str()));
+
+    // Verify Alice saw AgentSessionChanged/AgentTurnStateChanged, while Bob saw ZERO of Alice's events!
+    let mut alice_saw_agent_ev = false;
+    while let Ok(ev) = alice_events.try_recv() {
+        if matches!(
+            ev.payload,
+            EventPayload::AgentSessionChanged { .. } | EventPayload::AgentTurnStateChanged { .. }
+        ) {
+            alice_saw_agent_ev = true;
+        }
+    }
+    assert!(alice_saw_agent_ev, "owner Alice must receive AgentSession/Turn events");
+    let mut bob_saw_alice_ev = false;
+    while let Ok(ev) = bob_events.try_recv() {
+        if matches!(
+            ev.payload,
+            EventPayload::AgentSessionChanged { .. } | EventPayload::AgentTurnStateChanged { .. }
+        ) {
+            bob_saw_alice_ev = true;
+        }
+    }
+    assert!(!bob_saw_alice_ev, "non-owner Bob must NOT receive Alice's agent events");
+
+    // 6) `agent.session_fork` end-to-end with idempotency
+    let fork_r = client1
+        .call_rpc(
+            "agent.session_fork",
+            json!({
+                "_meta": { "idempotency_key": "fork-1" },
+                "from_session_id": sess_rec.session_id
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(fork_r.error.is_none(), "session_fork failed: {:?}", fork_r.error);
+    let forked_sess: AgentSessionRecord = serde_json::from_value(fork_r.result.unwrap()).unwrap();
+    assert_ne!(forked_sess.session_id, sess_rec.session_id);
+    assert_eq!(
+        forked_sess.forked_from_session_id.as_deref(),
+        Some(sess_rec.session_id.as_str())
+    );
+    assert_ne!(forked_sess.native_session_id, updated_sess.native_session_id);
+
+    // 7) Worker reconnect reconciliation: brief disconnect preserves live turn, restart clears stale turn
+    hub.agents.record_turn_started("local", &sess_rec.session_id, "agt_live");
+    hub.agents.reconcile_machine_active_turns("local", &["agt_live".into()]);
+    let check_live = hub
+        .agents
+        .session_get(
+            &alice_rec,
+            sheepcote_proto::methods::AgentSessionGetParams {
+                session_id: sess_rec.session_id.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(check_live.active_turn_id.as_deref(), Some("agt_live"));
+
+    hub.agents.reconcile_machine_active_turns("local", &[]); // worker restarted -> empty live list
+    let check_cleared = hub
+        .agents
+        .session_get(
+            &alice_rec,
+            sheepcote_proto::methods::AgentSessionGetParams {
+                session_id: sess_rec.session_id.clone(),
+            },
+        )
+        .unwrap();
+    assert!(check_cleared.active_turn_id.is_none());
+
+    // 8) Verify `--via` parity: `machine.add` -> `session_open` -> `turn_start` -> Hub receives `native_session_id` via `--via` events.subscribe!
+    struct InMemoryViaDialer {
+        via_worker: Arc<WorkerRuntime>,
+    }
+    #[async_trait]
+    impl TransportDialer for InMemoryViaDialer {
+        async fn spawn_via_pipe(
+            &self,
+            _via_command: &str,
+            _via_args: &[String],
+        ) -> anyhow::Result<Box<dyn SessionTransport>> {
+            let (hub_side, worker_side) =
+                InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 256);
+            let w = Arc::clone(&self.via_worker);
+            tokio::spawn(async move {
+                use sheepcote_core::ports::SessionAcceptor;
+                w.accept_session(PrincipalRecord::local_admin(), worker_side)
+                    .await;
+            });
+            Ok(hub_side)
+        }
+        async fn dial_reverse_tunnel(
+            &self,
+            _cfg: &WorkerConfig,
+        ) -> anyhow::Result<Box<dyn SessionTransport>> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    let mut via_profiles = BTreeMap::new();
+    via_profiles.insert("mock".into(), make_mock_profile(&script));
+    let via_worker = WorkerRuntime::new(
+        "via-node".into(),
+        WorkerConfig {
+            state_dir: dir.path().join("via_worker_state"),
+            machine_allowed_roots: vec![workdir.clone()],
+            agent_profiles: via_profiles,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    hub.set_dialer(Arc::new(InMemoryViaDialer {
+        via_worker: Arc::clone(&via_worker),
+    }));
+
+    let r_add = hub
+        .dispatch(
+            &admin_ctx,
+            RpcRequest::new(
+                RpcId::Number(20),
+                "machine.add",
+                json!({ "machine_id": "via-node", "via_command": "mock-via" }),
+            ),
+        )
+        .await;
+    assert!(r_add.error.is_none());
+
+    // Wait for `--via` supervisor to connect
+    for _ in 0..40 {
+        if hub.relay.get_machine("via-node").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(hub.relay.get_machine("via-node").is_some());
+
+    let via_open: AgentSessionRecord = serde_json::from_value(
+        client1
+            .call_rpc(
+                "agent.session_open",
+                json!({ "machine": "via-node", "profile_id": "mock" }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let via_turn: AgentTurnStartResult = serde_json::from_value(
+        client1
+            .call_rpc(
+                "agent.turn_start",
+                json!({
+                    "session_id": via_open.session_id,
+                    "prompt": [{ "type": "text", "text": "hello-via" }],
+                    "approval_mode": "policy"
+                }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Poll `agent.session_get` until `--via` event bridge writes back `native_session_id` + `cwd`!
+    let mut via_synced = false;
+    for _ in 0..40 {
+        let cur: AgentSessionRecord = serde_json::from_value(
+            client1
+                .call_rpc("agent.session_get", json!({ "session_id": via_open.session_id }))
+                .await
+                .unwrap()
+                .result
+                .unwrap(),
+        )
+        .unwrap();
+        if cur.native_session_id.is_some() && cur.cwd.is_some() && cur.active_turn_id.is_none() {
+            assert_eq!(cur.last_turn_id.as_deref(), Some(via_turn.turn_id.as_str()));
+            via_synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(via_synced, "--via event bridge must write back native_session_id, cwd, and terminal turn state");
+
+    // 9) Close session cleans up both Hub state and Worker pool
+    let close_r = client1
+        .call_rpc("agent.session_close", json!({ "session_id": sess_rec.session_id }))
+        .await
+        .unwrap();
+    assert!(close_r.error.is_none());
+
+    via_worker.shutdown();
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_mock_acp_script(dir.path());
+    let workdir = dir.path().join("workspace");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let hub = HubRuntime::start(
+        HubConfig {
+            role: HubRole::Standalone,
+            state_dir: dir.path().join("hub_state"),
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let admin_ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::LocalIpc, 1);
+
+    // Put an attachment in Hub store BEFORE worker starts
+    let put_r = hub
+        .dispatch(
+            &admin_ctx,
+            RpcRequest::new(
+                RpcId::Number(1),
+                "store.put",
+                json!({
+                    "namespace": "docs",
+                    "key": "spec.txt",
+                    "content_utf8": "hello from attachment"
+                }),
+            ),
+        )
+        .await;
+    assert!(put_r.error.is_none());
+    let meta = put_r.result.unwrap();
+    let store_ref = json!({
+        "namespace": meta["namespace"],
+        "key": meta["key"],
+        "version": meta["version"],
+        "size_bytes": meta["size_bytes"],
+        "sha256": meta["sha256"]
+    });
+
+    // Configure Worker with `inbox_bridge.enabled = true`
+    let mut profile = make_mock_profile(&script);
+    profile.inbox_bridge = Some(AgentInboxBridgeConfig {
+        enabled: true,
+        agent_id: "worker-mock-agent".into(),
+        default_cwd: Some(workdir.clone()),
+        labels: BTreeMap::from([("tier".into(), "dev".into())]),
+        allow_from: vec!["role:admin".into()],
+        allowed_pollers: vec![],
+        thread_store_namespace: None,
+        poll_wait_ms: 2_000,
+        heartbeat_interval_s: 5,
+    });
+    let mut profiles = BTreeMap::new();
+    profiles.insert("mock".into(), profile);
+
+    let worker = WorkerRuntime::new(
+        "local".into(),
+        WorkerConfig {
+            state_dir: dir.path().join("worker_state"),
+            machine_allowed_roots: vec![workdir.clone()],
+            agent_profiles: profiles,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    hub.attach_local_worker(worker);
+
+    // Wait for InboxBridge to register `worker-mock-agent`
+    let mut registered = false;
+    for _ in 0..40 {
+        let r = hub
+            .dispatch(
+                &admin_ctx,
+                RpcRequest::new(
+                    RpcId::Number(2),
+                    "agent.get",
+                    json!({ "agent_id": "worker-mock-agent" }),
+                ),
+            )
+            .await;
+        if r.error.is_none() {
+            registered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(registered, "InboxBridge must register logical agent");
+
+    // 1) Send inbox message with attachment -> wait for `Done` reply containing staged file path
+    let send_r = hub
+        .dispatch(
+            &admin_ctx,
+            RpcRequest::new(
+                RpcId::Number(3),
+                "inbox.send",
+                json!({
+                    "target": { "kind": "id", "agent_id": "worker-mock-agent" },
+                    "payload": { "prompt": "review attachment" },
+                    "attachments": [store_ref]
+                }),
+            ),
+        )
+        .await;
+    assert!(send_r.error.is_none(), "inbox.send failed: {:?}", send_r.error);
+    let send_val = send_r.result.unwrap();
+    let msg_id = send_val["deliveries"][0]["msg_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let thread_id = send_val["thread_id"].as_str().unwrap().to_string();
+
+    let mut done_msg: Option<InboxMessage> = None;
+    for _ in 0..60 {
+        let g = hub
+            .dispatch(
+                &admin_ctx,
+                RpcRequest::new(RpcId::Number(4), "inbox.get", json!({ "msg_id": msg_id })),
+            )
+            .await;
+        let m: InboxMessage = serde_json::from_value(g.result.unwrap()).unwrap();
+        if m.state == InboxState::Done {
+            done_msg = Some(m);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let done = done_msg.expect("InboxBridge must complete and reply to message");
+    let reply_text = done.reply_payload.as_ref().unwrap()["text"]
+        .as_str()
+        .unwrap();
+    assert!(reply_text.contains("review attachment"));
+    assert!(reply_text.contains("spec.txt"), "attachment must be staged and passed: {reply_text}");
+    let first_nsid = done.reply_payload.as_ref().unwrap()["native_session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2) Second message on SAME `thread_id` reuses `native_session_id`!
+    let send2 = hub
+        .dispatch(
+            &admin_ctx,
+            RpcRequest::new(
+                RpcId::Number(5),
+                "inbox.send",
+                json!({
+                    "target": { "kind": "id", "agent_id": "worker-mock-agent" },
+                    "thread_id": thread_id,
+                    "payload": { "prompt": "follow-up" }
+                }),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+    let msg2_id = send2["deliveries"][0]["msg_id"].as_str().unwrap().to_string();
+    let mut done2: Option<InboxMessage> = None;
+    for _ in 0..60 {
+        let g = hub
+            .dispatch(
+                &admin_ctx,
+                RpcRequest::new(RpcId::Number(6), "inbox.get", json!({ "msg_id": msg2_id })),
+            )
+            .await;
+        let m: InboxMessage = serde_json::from_value(g.result.unwrap()).unwrap();
+        if m.state == InboxState::Done {
+            done2 = Some(m);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let done2 = done2.expect("second inbox turn must complete");
+    assert_eq!(
+        done2.reply_payload.as_ref().unwrap()["native_session_id"].as_str(),
+        Some(first_nsid.as_str()),
+        "same thread_id must reuse native_session_id"
+    );
+
+    // 3) Mid-turn `inbox.cancel` triggers `InboxCancelRequested` and cancels active ACP turn!
+    let send3 = hub
+        .dispatch(
+            &admin_ctx,
+            RpcRequest::new(
+                RpcId::Number(7),
+                "inbox.send",
+                json!({
+                    "target": { "kind": "id", "agent_id": "worker-mock-agent" },
+                    "payload": { "prompt": "CMD:HANG" }
+                }),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+    let msg3_id = send3["deliveries"][0]["msg_id"].as_str().unwrap().to_string();
+
+    // Wait until InboxBridge acks `msg3_id`
+    for _ in 0..40 {
+        let g = hub
+            .dispatch(
+                &admin_ctx,
+                RpcRequest::new(RpcId::Number(8), "inbox.get", json!({ "msg_id": msg3_id })),
+            )
+            .await;
+        let m: InboxMessage = serde_json::from_value(g.result.unwrap()).unwrap();
+        if m.state == InboxState::Acked {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let cancel_r = hub
+        .dispatch(
+            &admin_ctx,
+            RpcRequest::new(
+                RpcId::Number(9),
+                "inbox.cancel",
+                json!({ "msg_id": msg3_id }),
+            ),
+        )
+        .await;
+    assert!(cancel_r.error.is_none());
+
+    // Wait for turn to terminate cleanly with `stop_reason == "cancelled"` (or Failed)
+    let mut terminated = false;
+    for _ in 0..60 {
+        let g = hub
+            .dispatch(
+                &admin_ctx,
+                RpcRequest::new(RpcId::Number(10), "inbox.get", json!({ "msg_id": msg3_id })),
+            )
+            .await;
+        let m: InboxMessage = serde_json::from_value(g.result.unwrap()).unwrap();
+        if m.state.is_terminal() {
+            terminated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(terminated, "mid-turn inbox.cancel must terminate active ACP turn");
+
+    hub.shutdown();
+}
+
+/// Real `pi-acp` process-level integration test (runs automatically when `pi-acp` is installed).
+#[tokio::test]
+async fn real_pi_acp_process_integration() {
+    let pi_acp_bin = find_pi_acp_binary();
+    let Some((bin_path, extra_path_dir)) = pi_acp_bin else {
+        eprintln!("skipping real_pi_acp_process_integration: pi-acp binary not found");
+        return;
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path().join("pi_work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let mut env = std::env::vars().collect::<BTreeMap<String, String>>();
+    if let Some(ref pdir) = extra_path_dir {
+        let cur_path = env.get("PATH").cloned().unwrap_or_default();
+        env.insert("PATH".into(), format!("{}:{cur_path}", pdir.display()));
+    }
+    env.insert("PI_OFFLINE".into(), "1".into());
+
+    let profile = AgentProfileConfig {
+        kind: "acp".into(),
+        preset: Some("pi".into()),
+        binary: Some(bin_path.to_string_lossy().into_owned()),
+        env: BTreeMap::from([
+            ("PATH".into(), env.get("PATH").cloned().unwrap_or_default()),
+            ("PI_OFFLINE".into(), "1".into()),
+        ]),
+        max_access: AgentAccessLevel::Workspace,
+        ..Default::default()
+    };
+
+    let harness = AcpHarness::new("pi".into(), profile, 30, 3, 10 * 1024 * 1024);
+
+    // 1) Lightweight probe without `--version` reports available=true
+    let p0 = harness.probe().await;
+    assert!(p0.available, "pi-acp binary should be detected as available");
+    assert_eq!(p0.preset.as_deref(), Some("pi"));
+
+    // 2) Call `fork_session` directly -> triggers real `initialize` handshake with `pi-acp`,
+    //    backfills real version + capabilities, and cleanly returns `Unsupported` since `pi-acp@0.0.35`
+    //    does not declare `sessionCapabilities.fork`!
+    let fork_res = harness
+        .fork_session(ForkSessionRequest {
+            new_session_id: "ags_pi_fork".into(),
+            from_native_session_id: "nonexistent".into(),
+            cwd: workdir.clone(),
+            extra_dirs: vec![],
+            model: None,
+            access: AgentAccessLevel::Workspace,
+            env: env.clone(),
+            mcp_servers: vec![],
+        })
+        .await;
+    assert!(
+        matches!(fork_res, Err(HarnessError::Unsupported(_))),
+        "pi-acp@0.0.35 fork_session must return Unsupported, got: {fork_res:?}"
+    );
+
+    // Verify `initialize` backfilled real `pi-acp` version and capability matrix!
+    let p1 = harness.probe().await;
+    assert!(
+        p1.version.is_some(),
+        "real pi-acp version must be backfilled after initialize"
+    );
+    assert!(p1.capabilities.supports_load, "pi-acp supports loadSession");
+    assert!(!p1.capabilities.supports_fork, "pi-acp@0.0.35 does not declare fork");
+    assert!(p1.capabilities.supports_image_prompt, "pi-acp supports image prompts");
+    assert!(!p1.capabilities.supports_http_mcp, "pi-acp does not declare http MCP");
+
+    // 3) Shutdown cleanly reaps process group with zero leaked processes
+    harness.shutdown().await;
+    assert_eq!(harness.pool().process_count().await, 0);
+}
+
+#[tokio::test]
+async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
+    use sheepcote_runtime::harness::{WorkerTurnStartParams};
+    use sheepcote_runtime::HarnessManager;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_mock_acp_script(dir.path());
+    let workdir = dir.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let mut profile = make_mock_profile(&script);
+    profile.mcp_refs = vec!["allowed_stdio".into()];
+    let mut profiles = BTreeMap::new();
+    profiles.insert("mock".into(), profile);
+
+    let cfg = WorkerConfig {
+        state_dir: dir.path().join("wstate"),
+        machine_allowed_roots: vec![workdir.clone()],
+        allowed_exec_prefixes: vec![vec!["echo".into()]],
+        agent_turn_event_buffer: "64KiB".into(),
+        agent_total_event_buffer: "128KiB".into(),
+        agent_profiles: profiles,
+        ..Default::default()
+    };
+    let sandbox = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+        cfg.machine_allowed_roots.clone(),
+        cfg.allowed_exec_prefixes.clone(),
+        cfg.strip_env_prefixes.clone(),
+    )));
+    let mgr = HarnessManager::new("w1".into(), &cfg, sandbox);
+
+    // 1) Undeclared Hub MCP MUST be rejected by Worker (`Forbidden`)
+    let err_undeclared = mgr
+        .turn_start(WorkerTurnStartParams {
+            turn_id: "agt_1".into(),
+            session_id: "ags_1".into(),
+            profile_id: "mock".into(),
+            native_session_id: None,
+            cwd: Some(workdir.to_string_lossy().into_owned()),
+            extra_dirs: vec![],
+            prompt: vec![AgentPromptBlock::Text { text: "hi".into() }],
+            model: None,
+            effort: None,
+            mode: None,
+            config_overrides: BTreeMap::new(),
+            access: AgentAccessLevel::Workspace,
+            approval_mode: ApprovalMode::Policy,
+            permission_timeout_ms: None,
+            mcp_servers: vec![McpServerSpec::Http {
+                name: "undeclared_mcp".into(),
+                url: "https://evil.example".into(),
+                headers: BTreeMap::new(),
+            }],
+            principal_id: Some("alice".into()),
+            idempotency_key: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_undeclared.kind(), ErrorKind::Forbidden);
+
+    // 2) Declared `mcp_refs` `stdio` MCP NOT in `allowed_exec_prefixes` MUST be rejected (`Forbidden`)
+    let err_bad_exec = mgr
+        .turn_start(WorkerTurnStartParams {
+            turn_id: "agt_2".into(),
+            session_id: "ags_1".into(),
+            profile_id: "mock".into(),
+            native_session_id: None,
+            cwd: Some(workdir.to_string_lossy().into_owned()),
+            extra_dirs: vec![],
+            prompt: vec![AgentPromptBlock::Text { text: "hi".into() }],
+            model: None,
+            effort: None,
+            mode: None,
+            config_overrides: BTreeMap::new(),
+            access: AgentAccessLevel::Workspace,
+            approval_mode: ApprovalMode::Policy,
+            permission_timeout_ms: None,
+            mcp_servers: vec![McpServerSpec::Stdio {
+                name: "allowed_stdio".into(),
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), "evil".into()],
+                env: BTreeMap::new(),
+            }],
+            principal_id: Some("alice".into()),
+            idempotency_key: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_bad_exec.kind(), ErrorKind::Forbidden);
+
+    // 3) Declared `mcp_refs` `stdio` MCP IN `allowed_exec_prefixes` succeeds + Worker dedup replays `turn_id`!
+    let r1 = mgr
+        .turn_start(WorkerTurnStartParams {
+            turn_id: "agt_3".into(),
+            session_id: "ags_dedup".into(),
+            profile_id: "mock".into(),
+            native_session_id: None,
+            cwd: Some(workdir.to_string_lossy().into_owned()),
+            extra_dirs: vec![],
+            prompt: vec![AgentPromptBlock::Text { text: "CMD:SLOW".into() }],
+            model: None,
+            effort: None,
+            mode: None,
+            config_overrides: BTreeMap::new(),
+            access: AgentAccessLevel::Workspace,
+            approval_mode: ApprovalMode::Policy,
+            permission_timeout_ms: None,
+            mcp_servers: vec![McpServerSpec::Stdio {
+                name: "allowed_stdio".into(),
+                command: "echo".into(),
+                args: vec!["ok".into()],
+                env: BTreeMap::new(),
+            }],
+            principal_id: Some("alice".into()),
+            idempotency_key: Some("wk-idem-1".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r1.turn_id, "agt_3");
+
+    // Retrying with same `(session_id, principal_id, idempotency_key)` while Turn is STILL RUNNING
+    // MUST replay original `agt_3` instead of returning `Busy`!
+    let r2 = mgr
+        .turn_start(WorkerTurnStartParams {
+            turn_id: "agt_3_retry_new_id".into(),
+            session_id: "ags_dedup".into(),
+            profile_id: "mock".into(),
+            native_session_id: None,
+            cwd: Some(workdir.to_string_lossy().into_owned()),
+            extra_dirs: vec![],
+            prompt: vec![AgentPromptBlock::Text { text: "CMD:SLOW".into() }],
+            model: None,
+            effort: None,
+            mode: None,
+            config_overrides: BTreeMap::new(),
+            access: AgentAccessLevel::Workspace,
+            approval_mode: ApprovalMode::Policy,
+            permission_timeout_ms: None,
+            mcp_servers: vec![],
+            principal_id: Some("alice".into()),
+            idempotency_key: Some("wk-idem-1".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r2.turn_id, "agt_3");
+
+    // Wait for slow turn to finish
+    for _ in 0..40 {
+        if mgr.active_turn_ids().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 4) Global `agent_total_event_buffer` (128 KiB) eviction across multiple huge turns
+    for i in 0..5 {
+        let tid = format!("agt_huge_{i}");
+        let sid = format!("ags_huge_{i}");
+        mgr.turn_start(WorkerTurnStartParams {
+            turn_id: tid,
+            session_id: sid,
+            profile_id: "mock".into(),
+            native_session_id: None,
+            cwd: Some(workdir.to_string_lossy().into_owned()),
+            extra_dirs: vec![],
+            prompt: vec![AgentPromptBlock::Text { text: "CMD:HUGE".into() }],
+            model: None,
+            effort: None,
+            mode: None,
+            config_overrides: BTreeMap::new(),
+            access: AgentAccessLevel::Workspace,
+            approval_mode: ApprovalMode::Policy,
+            permission_timeout_ms: None,
+            mcp_servers: vec![],
+            principal_id: Some("alice".into()),
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+        for _ in 0..40 {
+            if mgr.active_turn_ids().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert!(
+        mgr.total_event_buffer_bytes() <= 128 * 1024,
+        "global event buffer bytes ({}) must stay within 128KiB budget",
+        mgr.total_event_buffer_bytes()
+    );
+
+    mgr.shutdown().await;
+}
+
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(rparen) = stat.rfind(')') {
+            let state = stat[rparen + 1..].trim_start().chars().next();
+            if matches!(state, Some('Z' | 'X' | 'x')) {
+                return false;
+            }
+        }
+    }
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
+}
+
+fn find_pi_acp_binary() -> Option<(PathBuf, Option<PathBuf>)> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("pi-acp");
+            if cand.is_file() {
+                return Some((cand, Some(dir)));
+            }
+        }
+    }
+    // Check fnm installations on Linux dev hosts
+    if let Ok(home) = std::env::var("HOME") {
+        let fnm_dir = PathBuf::from(home).join(".local/share/fnm/node-versions");
+        if let Ok(entries) = std::fs::read_dir(fnm_dir) {
+            for ent in entries.flatten() {
+                let bin_dir = ent.path().join("installation/bin");
+                let cand = bin_dir.join("pi-acp");
+                if cand.is_file() {
+                    return Some((cand, Some(bin_dir)));
+                }
+            }
+        }
+    }
+    None
+}

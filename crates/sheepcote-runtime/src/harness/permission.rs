@@ -1,0 +1,624 @@
+//! Three-layer `PermissionBroker` decorator stack (`SandboxGuard` -> `Mode Router` ->
+//! `Policy` / `Interactive` / `Hybrid`) and `PendingPermissionRegistry` supporting
+//! reconnect takeover and R5 `option_id`-first resolution.
+
+use crate::harness::{PermissionBroker, PermissionDecision, PermissionPrompt, TurnEventSink};
+use crate::security::WorkerLocalSandbox;
+use async_trait::async_trait;
+use sheepcote_proto::methods::{
+    AgentAccessLevel, AgentPermissionOption, AgentRefusedAction, AgentTurnStreamEvent, ApprovalMode,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+/// Default timeout waiting for an interactive permission decision (120 seconds).
+pub const DEFAULT_PERMISSION_TIMEOUT_MS: u64 = 120_000;
+
+struct PendingEntry {
+    prompt_event: AgentTurnStreamEvent,
+    options: Vec<AgentPermissionOption>,
+    tx: oneshot::Sender<ClientPermissionResolution>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientPermissionResolution {
+    pub option_id: String,
+    pub allowed: bool,
+}
+
+/// Shared per-turn registry of pending interactive permission prompts.
+/// Survives client disconnect/reconnect takeover so a new `agent.turn_attach` client
+/// immediately receives any still-pending prompt and can resolve it.
+#[derive(Default)]
+pub struct PendingPermissionRegistry {
+    pending: Mutex<HashMap<String, PendingEntry>>,
+}
+
+impl PendingPermissionRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn register(
+        &self,
+        request_id: String,
+        prompt_event: AgentTurnStreamEvent,
+        options: Vec<AgentPermissionOption>,
+    ) -> oneshot::Receiver<ClientPermissionResolution> {
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(
+            request_id,
+            PendingEntry {
+                prompt_event,
+                options,
+                tx,
+            },
+        );
+        rx
+    }
+
+    pub fn remove(&self, request_id: &str) {
+        self.pending.lock().unwrap().remove(request_id);
+    }
+
+    /// Returns clones of all currently unresolved `PermissionRequested` events
+    /// (used to re-push pending prompts to a newly attached takeover subscriber).
+    pub fn pending_events(&self) -> Vec<AgentTurnStreamEvent> {
+        self.pending
+            .lock()
+            .unwrap()
+            .values()
+            .map(|e| e.prompt_event.clone())
+            .collect()
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.lock().unwrap().is_empty()
+    }
+
+    /// Resolves a pending request from a client `PermissionResponse` frame following R5:
+    /// 1. If `option_id` is provided, strictly validates it against the prompt's `options` list.
+    /// 2. Otherwise maps `(allow.unwrap_or(false), remember.unwrap_or(false))` to native ACP option kinds.
+    /// 3. Unknown/expired `request_id` or invalid `option_id` returns `Err(warning_msg)` without killing the turn.
+    pub fn resolve_client_response(
+        &self,
+        request_id: &str,
+        option_id: Option<&str>,
+        allow: Option<bool>,
+        remember: Option<bool>,
+    ) -> Result<ClientPermissionResolution, String> {
+        let mut map = self.pending.lock().unwrap();
+        let Some(entry) = map.get(request_id) else {
+            return Err(format!(
+                "ignoring permission_response for unknown or expired request_id `{request_id}`"
+            ));
+        };
+
+        let resolved = if let Some(oid) = option_id {
+            let Some(opt) = entry.options.iter().find(|o| o.option_id == oid) else {
+                return Err(format!(
+                    "ignoring permission_response with invalid option_id `{oid}` for request_id `{request_id}`"
+                ));
+            };
+            ClientPermissionResolution {
+                option_id: opt.option_id.clone(),
+                allowed: is_allow_option_kind(&opt.kind),
+            }
+        } else {
+            let want_allow = allow.unwrap_or(false);
+            let want_remember = remember.unwrap_or(false);
+            let Some(opt) = pick_option_for_bool(&entry.options, want_allow, want_remember) else {
+                return Err(format!(
+                    "no matching ACP permission option for allow={want_allow}, remember={want_remember} on request_id `{request_id}`"
+                ));
+            };
+            ClientPermissionResolution {
+                option_id: opt.option_id.clone(),
+                allowed: want_allow,
+            }
+        };
+
+        if let Some(entry) = map.remove(request_id) {
+            let _ = entry.tx.send(resolved.clone());
+        }
+        Ok(resolved)
+    }
+}
+
+pub fn is_allow_option_kind(kind: &str) -> bool {
+    matches!(kind, "allow_once" | "allow_always" | "allow")
+}
+
+pub fn pick_option_for_bool(
+    options: &[AgentPermissionOption],
+    allow: bool,
+    remember: bool,
+) -> Option<&AgentPermissionOption> {
+    let preferred = match (allow, remember) {
+        (true, true) => ["allow_always", "allow_once"],
+        (true, false) => ["allow_once", "allow_always"],
+        (false, true) => ["reject_always", "reject_once"],
+        (false, false) => ["reject_once", "reject_always"],
+    };
+    for want in preferred {
+        if let Some(found) = options.iter().find(|o| o.kind == want) {
+            return Some(found);
+        }
+    }
+    // Fallback: match by prefix
+    let prefix = if allow { "allow" } else { "reject" };
+    options.iter().find(|o| o.kind.starts_with(prefix))
+}
+
+fn is_readonly_kind(kind: Option<&str>) -> bool {
+    matches!(
+        kind.map(|k| k.to_ascii_lowercase()).as_deref(),
+        Some("read" | "search")
+    )
+}
+
+/// Composite three-layer `PermissionBroker` used by `HarnessManager`.
+pub struct CompositePermissionBroker {
+    sandbox: Arc<RwLock<WorkerLocalSandbox>>,
+    access: AgentAccessLevel,
+    approval_mode: ApprovalMode,
+    permission_timeout: Duration,
+    sink: Arc<dyn TurnEventSink>,
+    pending: Arc<PendingPermissionRegistry>,
+    refused_actions: Arc<Mutex<Vec<AgentRefusedAction>>>,
+    on_state_change: Option<Arc<dyn Fn(bool /* waiting_permission */) + Send + Sync>>,
+}
+
+impl CompositePermissionBroker {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        sandbox: Arc<RwLock<WorkerLocalSandbox>>,
+        access: AgentAccessLevel,
+        approval_mode: ApprovalMode,
+        permission_timeout_ms: u64,
+        sink: Arc<dyn TurnEventSink>,
+        pending: Arc<PendingPermissionRegistry>,
+        refused_actions: Arc<Mutex<Vec<AgentRefusedAction>>>,
+        on_state_change: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            sandbox,
+            access,
+            approval_mode,
+            permission_timeout: Duration::from_millis(permission_timeout_ms.max(100)),
+            sink,
+            pending,
+            refused_actions,
+            on_state_change,
+        })
+    }
+
+    /// Layer 1: Deterministic `SandboxGuardBroker` check.
+    /// Returns `Some(reason)` if hard-denied by sandbox or `ReadOnly` access level.
+    fn check_sandbox_guard(&self, prompt: &PermissionPrompt) -> Option<String> {
+        {
+            let sb = self.sandbox.read().unwrap();
+            for loc in &prompt.locations {
+                if let Err(err) = sb.validate_path(&loc.path, true) {
+                    return Some(format!(
+                        "sandbox_denied: location `{}` violates machine_allowed_roots ({})",
+                        loc.path, err.message
+                    ));
+                }
+            }
+        }
+        if self.access == AgentAccessLevel::ReadOnly && !is_readonly_kind(prompt.kind.as_deref()) {
+            return Some(format!(
+                "sandbox_denied: kind `{}` not permitted under read_only access",
+                prompt.kind.as_deref().unwrap_or("unknown")
+            ));
+        }
+        None
+    }
+
+    /// Layer 2 (`Hybrid` narrow auto-allow): ONLY `kind ∈ {read, search}` AND non-empty locations
+    /// AND all locations pass `validate_path`.
+    fn hybrid_can_auto_allow(&self, prompt: &PermissionPrompt) -> bool {
+        if !is_readonly_kind(prompt.kind.as_deref()) || prompt.locations.is_empty() {
+            return false;
+        }
+        let sb = self.sandbox.read().unwrap();
+        prompt
+            .locations
+            .iter()
+            .all(|loc| sb.validate_path(&loc.path, true).is_ok())
+    }
+
+    /// Layer 2 (`Policy` headless decision after passing Layer 1 SandboxGuard).
+    fn policy_allows(&self, prompt: &PermissionPrompt) -> bool {
+        match self.access {
+            AgentAccessLevel::ReadOnly => is_readonly_kind(prompt.kind.as_deref()),
+            AgentAccessLevel::Workspace | AgentAccessLevel::Full => true,
+        }
+    }
+
+    fn record_refused(&self, prompt: &PermissionPrompt, reason: String) {
+        self.refused_actions.lock().unwrap().push(AgentRefusedAction {
+            tool_call_id: prompt.tool_call_id.clone(),
+            title: prompt.title.clone(),
+            kind: prompt.kind.clone(),
+            reason,
+        });
+    }
+
+    fn reject_decision(
+        &self,
+        prompt: &PermissionPrompt,
+        decided_by: &str,
+        reason: String,
+    ) -> PermissionDecision {
+        self.record_refused(prompt, reason.clone());
+        if let Some(opt) = pick_option_for_bool(&prompt.options, false, false) {
+            PermissionDecision::Selected {
+                option_id: opt.option_id.clone(),
+                allowed: false,
+                decided_by: decided_by.to_string(),
+            }
+        } else {
+            PermissionDecision::Cancelled {
+                decided_by: decided_by.to_string(),
+                reason,
+            }
+        }
+    }
+
+    fn allow_decision(&self, prompt: &PermissionPrompt, decided_by: &str) -> PermissionDecision {
+        if let Some(opt) = pick_option_for_bool(&prompt.options, true, false) {
+            PermissionDecision::Selected {
+                option_id: opt.option_id.clone(),
+                allowed: true,
+                decided_by: decided_by.to_string(),
+            }
+        } else {
+            self.reject_decision(
+                prompt,
+                decided_by,
+                "no allow option offered by agent".to_string(),
+            )
+        }
+    }
+}
+
+#[async_trait]
+impl PermissionBroker for CompositePermissionBroker {
+    async fn decide(
+        &self,
+        prompt: PermissionPrompt,
+        cancel: CancellationToken,
+    ) -> PermissionDecision {
+        let req_event = AgentTurnStreamEvent::PermissionRequested {
+            request_id: prompt.request_id.clone(),
+            tool_call_id: prompt.tool_call_id.clone(),
+            title: prompt.title.clone(),
+            kind: prompt.kind.clone(),
+            locations: prompt.locations.clone(),
+            options: prompt.options.clone(),
+        };
+
+        // Always emit `permission_requested` to TurnEventLog for full auditability/replay.
+        self.sink.emit(req_event.clone()).await;
+
+        // Layer 1: SandboxGuardBroker
+        if let Some(reason) = self.check_sandbox_guard(&prompt) {
+            let decision = self.reject_decision(&prompt, "sandbox_guard", reason);
+            self.emit_resolved(&prompt.request_id, &decision).await;
+            return decision;
+        }
+
+        // Layer 2: Mode Router
+        let decision = match self.approval_mode {
+            ApprovalMode::Policy => {
+                if self.policy_allows(&prompt) {
+                    self.allow_decision(&prompt, "policy")
+                } else {
+                    self.reject_decision(&prompt, "policy", "denied by policy".to_string())
+                }
+            }
+            ApprovalMode::Hybrid if self.hybrid_can_auto_allow(&prompt) => {
+                self.allow_decision(&prompt, "hybrid_auto_read")
+            }
+            ApprovalMode::Interactive | ApprovalMode::Hybrid => {
+                self.decide_interactive(&prompt, req_event, cancel).await
+            }
+        };
+
+        self.emit_resolved(&prompt.request_id, &decision).await;
+        decision
+    }
+}
+
+impl CompositePermissionBroker {
+    async fn decide_interactive(
+        &self,
+        prompt: &PermissionPrompt,
+        req_event: AgentTurnStreamEvent,
+        cancel: CancellationToken,
+    ) -> PermissionDecision {
+        let rx = self.pending.register(
+            prompt.request_id.clone(),
+            req_event,
+            prompt.options.clone(),
+        );
+        if let Some(ref cb) = self.on_state_change {
+            cb(true);
+        }
+
+        let decision = tokio::select! {
+            res = rx => {
+                match res {
+                    Ok(client_res) => {
+                        if !client_res.allowed {
+                            self.record_refused(prompt, "denied by interactive client".to_string());
+                        }
+                        PermissionDecision::Selected {
+                            option_id: client_res.option_id,
+                            allowed: client_res.allowed,
+                            decided_by: "interactive".to_string(),
+                        }
+                    }
+                    Err(_) => {
+                        self.reject_decision(prompt, "interactive", "permission channel closed".to_string())
+                    }
+                }
+            }
+            _ = cancel.cancelled() => {
+                self.record_refused(prompt, "turn cancelled while awaiting permission".to_string());
+                PermissionDecision::Cancelled {
+                    decided_by: "cancelled".to_string(),
+                    reason: "turn cancelled".to_string(),
+                }
+            }
+            _ = tokio::time::sleep(self.permission_timeout) => {
+                self.reject_decision(
+                    prompt,
+                    "timeout",
+                    format!("permission request timed out after {}ms", self.permission_timeout.as_millis()),
+                )
+            }
+        };
+
+        self.pending.remove(&prompt.request_id);
+        if let Some(ref cb) = self.on_state_change {
+            cb(false);
+        }
+        decision
+    }
+
+    async fn emit_resolved(&self, request_id: &str, decision: &PermissionDecision) {
+        let (dec_str, decided_by, option_id) = match decision {
+            PermissionDecision::Selected {
+                option_id,
+                allowed,
+                decided_by,
+            } => (
+                if *allowed { "allowed" } else { "denied" }.to_string(),
+                decided_by.clone(),
+                Some(option_id.clone()),
+            ),
+            PermissionDecision::Cancelled { decided_by, .. } => {
+                ("cancelled".to_string(), decided_by.clone(), None)
+            }
+        };
+        self.sink
+            .emit(AgentTurnStreamEvent::PermissionResolved {
+                request_id: request_id.to_string(),
+                decision: dec_str,
+                decided_by,
+                option_id,
+            })
+            .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::event_log::{TurnEventLog, TurnEventLogSink};
+    use sheepcote_proto::methods::AgentToolCallLocation;
+
+    fn sample_options() -> Vec<AgentPermissionOption> {
+        vec![
+            AgentPermissionOption {
+                option_id: "opt_allow_once".into(),
+                name: "Allow Once".into(),
+                kind: "allow_once".into(),
+            },
+            AgentPermissionOption {
+                option_id: "opt_allow_always".into(),
+                name: "Allow Always".into(),
+                kind: "allow_always".into(),
+            },
+            AgentPermissionOption {
+                option_id: "opt_reject_once".into(),
+                name: "Reject Once".into(),
+                kind: "reject_once".into(),
+            },
+            AgentPermissionOption {
+                option_id: "opt_reject_always".into(),
+                name: "Reject Always".into(),
+                kind: "reject_always".into(),
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn sandbox_guard_denies_out_of_root_and_readonly_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sb = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+            vec![dir.path().to_path_buf()],
+            vec![],
+            vec![],
+        )));
+        let log = TurnEventLog::new(256 * 1024, 256, None);
+        let sink = TurnEventLogSink::new(log.clone(), None);
+        let pending = PendingPermissionRegistry::new();
+        let refused = Arc::new(Mutex::new(Vec::new()));
+
+        let broker = CompositePermissionBroker::new(
+            sb.clone(),
+            AgentAccessLevel::Full,
+            ApprovalMode::Policy,
+            5_000,
+            sink.clone(),
+            pending.clone(),
+            refused.clone(),
+            None,
+        );
+
+        // Outside allowed_roots must be denied even under Full + Policy
+        let dec = broker
+            .decide(
+                PermissionPrompt {
+                    request_id: "r1".into(),
+                    tool_call_id: Some("tc1".into()),
+                    title: "Read /etc/passwd".into(),
+                    kind: Some("read".into()),
+                    locations: vec![AgentToolCallLocation {
+                        path: "/etc/passwd".into(),
+                        line: None,
+                    }],
+                    options: sample_options(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!dec.is_allowed());
+        assert_eq!(refused.lock().unwrap().len(), 1);
+
+        // ReadOnly access must deny edit even inside allowed_roots
+        let ro_broker = CompositePermissionBroker::new(
+            sb,
+            AgentAccessLevel::ReadOnly,
+            ApprovalMode::Policy,
+            5_000,
+            sink,
+            pending,
+            refused.clone(),
+            None,
+        );
+        let inside = dir.path().join("file.txt");
+        let dec2 = ro_broker
+            .decide(
+                PermissionPrompt {
+                    request_id: "r2".into(),
+                    tool_call_id: Some("tc2".into()),
+                    title: "Edit file".into(),
+                    kind: Some("edit".into()),
+                    locations: vec![AgentToolCallLocation {
+                        path: inside.to_string_lossy().into_owned(),
+                        line: None,
+                    }],
+                    options: sample_options(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!dec2.is_allowed());
+        assert_eq!(refused.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn hybrid_auto_allows_only_narrow_read_search_and_interactive_supports_option_id_and_remember() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("hello.rs");
+        std::fs::write(&inside, "fn main() {}").unwrap();
+
+        let sb = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+            vec![dir.path().to_path_buf()],
+            vec![],
+            vec![],
+        )));
+        let log = TurnEventLog::new(256 * 1024, 256, None);
+        let sink = TurnEventLogSink::new(log.clone(), None);
+        let pending = PendingPermissionRegistry::new();
+        let refused = Arc::new(Mutex::new(Vec::new()));
+
+        let broker = CompositePermissionBroker::new(
+            sb,
+            AgentAccessLevel::Workspace,
+            ApprovalMode::Hybrid,
+            5_000,
+            sink,
+            pending.clone(),
+            refused,
+            None,
+        );
+
+        // 1) read with valid location -> auto allowed
+        let dec = broker
+            .decide(
+                PermissionPrompt {
+                    request_id: "r_read".into(),
+                    tool_call_id: None,
+                    title: "Read hello.rs".into(),
+                    kind: Some("read".into()),
+                    locations: vec![AgentToolCallLocation {
+                        path: inside.to_string_lossy().into_owned(),
+                        line: None,
+                    }],
+                    options: sample_options(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(
+            dec,
+            PermissionDecision::Selected {
+                option_id: "opt_allow_once".into(),
+                allowed: true,
+                decided_by: "hybrid_auto_read".into(),
+            }
+        );
+
+        // 2) read with EMPTY locations -> MUST escalate to Interactive!
+        let p_clone = pending.clone();
+        let handle = tokio::spawn(async move {
+            while !p_clone.has_pending() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Invalid option_id returns Err without consuming pending request
+            assert!(p_clone
+                .resolve_client_response("r_empty", Some("nonexistent"), None, None)
+                .is_err());
+            // Unknown request_id returns Err
+            assert!(p_clone
+                .resolve_client_response("unknown", Some("opt_allow_once"), None, None)
+                .is_err());
+            // Valid (allow=true, remember=true) resolves to allow_always
+            p_clone
+                .resolve_client_response("r_empty", None, Some(true), Some(true))
+                .unwrap()
+        });
+
+        let dec2 = broker
+            .decide(
+                PermissionPrompt {
+                    request_id: "r_empty".into(),
+                    tool_call_id: None,
+                    title: "Read unknown path".into(),
+                    kind: Some("read".into()),
+                    locations: vec![],
+                    options: sample_options(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        let _ = handle.await.unwrap();
+        assert_eq!(
+            dec2,
+            PermissionDecision::Selected {
+                option_id: "opt_allow_always".into(),
+                allowed: true,
+                decided_by: "interactive".into(),
+            }
+        );
+    }
+}

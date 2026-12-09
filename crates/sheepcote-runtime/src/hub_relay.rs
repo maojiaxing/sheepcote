@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 /// Static memory reservation charged per active relay channel (256 KiB).
 pub const RELAY_RESERVATION_PER_CHANNEL: u64 = INITIAL_CHANNEL_CREDIT as u64;
 
-/// The exact 4 streaming methods relayed across Hub between client and worker.
+/// The exact 5 streaming methods relayed across Hub between client and worker.
 pub fn is_cross_machine_stream_method(method: &str) -> bool {
     matches!(
         method,
@@ -31,6 +31,7 @@ pub fn is_cross_machine_stream_method(method: &str) -> bool {
             | "filesystem.upload_begin"
             | "filesystem.download_begin"
             | "machine.exec_stream"
+            | "agent._worker_turn_attach"
     )
 }
 

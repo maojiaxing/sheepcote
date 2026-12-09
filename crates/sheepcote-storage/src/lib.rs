@@ -17,7 +17,7 @@ pub use schema::*;
 use anyhow::{Context, Result};
 use redb::{Database, ReadableTable, ReadableTableMetadata, StorageBackend};
 use serde_json::{json, Value};
-use sheepcote_proto::methods::{InboxMessage, PrincipalRecord};
+use sheepcote_proto::methods::{AgentSessionRecord, InboxMessage, PrincipalRecord};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
@@ -172,6 +172,15 @@ pub fn open_readonly_dump(db_path: &Path) -> Result<Value> {
         }
     }
 
+    let mut agent_sessions = Vec::new();
+    if let Ok(tbl) = tx.open_table(AGENT_SESSIONS) {
+        for entry in tbl.iter()? {
+            let (_, v) = entry?;
+            let rec: AgentSessionRecord = serde_json::from_slice(v.value())?;
+            agent_sessions.push(rec);
+        }
+    }
+
     let mut inbox_active = Vec::new();
     if let Ok(tbl) = tx.open_table(INBOX_ACTIVE) {
         for entry in tbl.iter()? {
@@ -230,6 +239,7 @@ pub fn open_readonly_dump(db_path: &Path) -> Result<Value> {
         "machines": machines,
         "terminals_active": terminals_active,
         "agents": agents,
+        "agent_sessions": agent_sessions,
         "inbox_active": inbox_active,
         "inbox_archive": inbox_archive,
         "store_meta": store_meta,

@@ -7,7 +7,7 @@ use sheepcote_proto::methods::{StoreObjectMeta, StoreRef};
 use std::collections::BTreeMap;
 
 /// Current persisted schema version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 /// Key inside `meta_schema` storing the schema version.
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// Payloads `<= 64 KiB` are stored in content-addressed `inline_blobs(sha256 -> bytes)`.
@@ -74,6 +74,9 @@ pub const ACTIVE_UPLOADS: TableDefinition<&str, &[u8]> = TableDefinition::new("a
 
 /// #18 Two-phase disk blob GC candidates (`sha256 -> marked_at_ms`).
 pub const GC_CANDIDATES: TableDefinition<&str, u64> = TableDefinition::new("gc_candidates");
+
+/// #19 Managed agent conversation sessions (`session_id -> AgentSessionRecord JSON`).
+pub const AGENT_SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("agent_sessions");
 
 // ---- Persisted Value Structs ----
 
@@ -206,7 +209,7 @@ pub struct UploadSession {
     pub expires_at_ms: u64,
 }
 
-/// Ensures all 18 physical `redb` tables exist inside a write transaction.
+/// Ensures all 19 physical `redb` tables exist inside a write transaction.
 pub fn ensure_all_tables(tx: &redb::WriteTransaction) -> Result<(), redb::TableError> {
     let _ = tx.open_table(META_SCHEMA)?;
     let _ = tx.open_table(PRINCIPALS)?;
@@ -226,5 +229,6 @@ pub fn ensure_all_tables(tx: &redb::WriteTransaction) -> Result<(), redb::TableE
     let _ = tx.open_table(INLINE_BLOBS)?;
     let _ = tx.open_table(ACTIVE_UPLOADS)?;
     let _ = tx.open_table(GC_CANDIDATES)?;
+    let _ = tx.open_table(AGENT_SESSIONS)?;
     Ok(())
 }

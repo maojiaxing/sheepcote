@@ -1,0 +1,324 @@
+//! `launch_key`-indexed ACP process pool with single-writer draining (`retiring`),
+//! tainted-never-reused enforcement, idle reaping, and warm-session option snapshot tracking.
+
+use crate::harness::acp::codec::AcpConn;
+use crate::harness::acp::mapper::NegotiatedAgentInfo;
+use sha2::{Digest, Sha256};
+use sheepcote_proto::methods::{
+    AgentConfigOption, AgentModeState, AgentModelState, McpServerSpec,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+/// Computes the narrowed R3 `launch_key` (process-launch & connection invariants ONLY).
+///
+/// Runtime-switchable options (`model`, `effort`, `mode`, `config_overrides`, `access`)
+/// are excluded unless a CLI-arg preset or `access_args` bakes them into `resolved_args`.
+pub fn compute_launch_key(
+    profile_id: &str,
+    program: &str,
+    resolved_args: &[String],
+    canonical_cwd: &Path,
+    effective_env: &BTreeMap<String, String>,
+    mcp_servers: &[McpServerSpec],
+    binary_fp: &str,
+) -> String {
+    let mut h = Sha256::new();
+    let feed = |h: &mut Sha256, tag: &str, data: &[u8]| {
+        h.update(tag.as_bytes());
+        h.update([0u8]);
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(data);
+    };
+
+    feed(&mut h, "profile_id", profile_id.as_bytes());
+    feed(&mut h, "program", program.as_bytes());
+    feed(&mut h, "binary_fp", binary_fp.as_bytes());
+    feed(
+        &mut h,
+        "cwd",
+        canonical_cwd.to_string_lossy().as_bytes(),
+    );
+    for arg in resolved_args {
+        feed(&mut h, "arg", arg.as_bytes());
+    }
+    for (k, v) in effective_env {
+        feed(&mut h, "env_k", k.as_bytes());
+        feed(&mut h, "env_v", v.as_bytes());
+    }
+    // Sort MCP specs deterministically by name so order does not cause spurious restarts.
+    let mut sorted_mcp = mcp_servers.to_vec();
+    sorted_mcp.sort_by(|a, b| a.name().cmp(b.name()));
+    if let Ok(mcp_json) = serde_json::to_vec(&sorted_mcp) {
+        feed(&mut h, "mcp", &mcp_json);
+    }
+    hex::encode(h.finalize())
+}
+
+/// Collects secret strings from MCP headers/env for stderr redaction.
+pub fn collect_mcp_secrets(mcp_servers: &[McpServerSpec]) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for spec in mcp_servers {
+        match spec {
+            McpServerSpec::Stdio { env, .. } => {
+                for v in env.values() {
+                    if v.len() >= 6 {
+                        secrets.push(v.clone());
+                    }
+                }
+            }
+            McpServerSpec::Http { headers, .. } | McpServerSpec::Sse { headers, .. } => {
+                for v in headers.values() {
+                    if v.len() >= 6 {
+                        secrets.push(v.clone());
+                    }
+                }
+            }
+        }
+    }
+    secrets
+}
+
+/// Snapshot of runtime options already applied to a warm ACP session (to skip redundant RPCs).
+#[derive(Debug, Clone, Default)]
+pub struct AppliedSessionOptions {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+    pub config_overrides: BTreeMap<String, String>,
+}
+
+/// Warm ACP child process entry bound to a single `(launch_key, session_id)`.
+pub struct PooledAcpEntry {
+    pub launch_key: String,
+    pub session_id: String,
+    pub conn: Arc<AcpConn>,
+    pub agent_info: NegotiatedAgentInfo,
+    pub loaded_native_session_id: Option<String>,
+    pub models: Option<AgentModelState>,
+    pub modes: Option<AgentModeState>,
+    pub config_options: Vec<AgentConfigOption>,
+    pub applied_options: AppliedSessionOptions,
+    pub retiring: bool,
+    pub last_used: Instant,
+    pub(super) idle_reaper: Option<tokio::task::AbortHandle>,
+}
+
+impl PooledAcpEntry {
+    pub fn cancel_idle_reaper(&mut self) {
+        if let Some(h) = self.idle_reaper.take() {
+            h.abort();
+        }
+    }
+}
+
+struct PoolInner {
+    /// Idle pooled connections keyed by `session_id`.
+    idle_by_session: HashMap<String, PooledAcpEntry>,
+    /// Active (checked-out) connections tracked by `session_id` so `shutdown()` / `close_session()`
+    /// can mark them `retiring` or kill them.
+    active_conns: HashMap<String, Arc<AcpConn>>,
+    /// Generation counter for `shutdown()` / hot-reload retiring.
+    retiring_generation: u64,
+}
+
+/// Thread-safe ACP process pool owned by an `AcpHarness` instance.
+#[derive(Clone)]
+pub struct AcpPool {
+    inner: Arc<Mutex<PoolInner>>,
+    idle_timeout: Duration,
+}
+
+impl AcpPool {
+    pub fn new(idle_timeout: Duration) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PoolInner {
+                idle_by_session: HashMap::new(),
+                active_conns: HashMap::new(),
+                retiring_generation: 0,
+            })),
+            idle_timeout,
+        }
+    }
+
+    pub async fn generation(&self) -> u64 {
+        self.inner.lock().await.retiring_generation
+    }
+
+    /// Checks out a matching healthy warm entry for `(session_id, launch_key)`.
+    ///
+    /// Enforces the single-writer draining invariant: if `session_id` has an idle entry with a
+    /// DIFFERENT `launch_key` (or unhealthy/closed), terminates and awaits its exit BEFORE returning `None`.
+    pub async fn checkout(
+        &self,
+        session_id: &str,
+        launch_key: &str,
+    ) -> (Option<PooledAcpEntry>, u64) {
+        let (candidate, to_drain, gen) = {
+            let mut st = self.inner.lock().await;
+            let gen = st.retiring_generation;
+            let Some(mut entry) = st.idle_by_session.remove(session_id) else {
+                return (None, gen);
+            };
+            entry.cancel_idle_reaper();
+            if !entry.retiring && !entry.conn.is_closed() && entry.launch_key == launch_key {
+                st.active_conns
+                    .insert(session_id.to_string(), Arc::clone(&entry.conn));
+                (Some(entry), None, gen)
+            } else {
+                (None, Some(entry), gen)
+            }
+        };
+
+        if let Some(old) = to_drain {
+            // Single-writer drain: wait until old process exits before caller spawns a new one.
+            old.conn.terminate_and_wait().await;
+        }
+        (candidate, gen)
+    }
+
+    /// Registers a newly spawned connection as active for `session_id`.
+    pub async fn register_active(&self, session_id: &str, conn: Arc<AcpConn>) {
+        self.inner
+            .lock()
+            .await
+            .active_conns
+            .insert(session_id.to_string(), conn);
+    }
+
+    /// Returns a healthy entry back to the idle pool or terminates it if tainted/retired.
+    pub async fn release(
+        &self,
+        entry: PooledAcpEntry,
+        checkout_generation: u64,
+        tainted: bool,
+    ) {
+        let to_terminate = {
+            let mut st = self.inner.lock().await;
+            st.active_conns.remove(&entry.session_id);
+
+            if tainted
+                || entry.retiring
+                || entry.conn.is_closed()
+                || st.retiring_generation != checkout_generation
+            {
+                Some(entry)
+            } else {
+                let mut entry = entry;
+                entry.last_used = Instant::now();
+                let sid = entry.session_id.clone();
+                let lk = entry.launch_key.clone();
+                let pool_clone = self.clone();
+                let timeout = self.idle_timeout;
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(timeout).await;
+                    pool_clone.reap_if_idle(&sid, &lk).await;
+                });
+                entry.idle_reaper = Some(handle.abort_handle());
+                st.idle_by_session.insert(entry.session_id.clone(), entry);
+                None
+            }
+        };
+
+        if let Some(mut dead) = to_terminate {
+            dead.cancel_idle_reaper();
+            dead.conn.terminate_and_wait().await;
+        }
+    }
+
+    /// Removes an active tracking record when a newly spawned connection fails before creating a `PooledAcpEntry`.
+    pub async fn discard_active(&self, session_id: &str, conn: &Arc<AcpConn>) {
+        self.inner.lock().await.active_conns.remove(session_id);
+        conn.terminate_and_wait().await;
+    }
+
+    async fn reap_if_idle(&self, session_id: &str, launch_key: &str) {
+        let to_kill = {
+            let mut st = self.inner.lock().await;
+            match st.idle_by_session.get(session_id) {
+                Some(e)
+                    if e.launch_key == launch_key
+                        && e.last_used.elapsed() >= self.idle_timeout =>
+                {
+                    st.idle_by_session.remove(session_id)
+                }
+                _ => None,
+            }
+        };
+        if let Some(mut dead) = to_kill {
+            dead.cancel_idle_reaper();
+            dead.conn.terminate_and_wait().await;
+        }
+    }
+
+    /// Closes and terminates any idle process for `session_id` and marks any active one for destruction.
+    pub async fn close_session(&self, session_id: &str) {
+        let idle = {
+            let mut st = self.inner.lock().await;
+            let idle = st.idle_by_session.remove(session_id);
+            if let Some(active) = st.active_conns.get(session_id) {
+                active.force_kill_process_group_sync();
+            }
+            idle
+        };
+        if let Some(mut dead) = idle {
+            dead.cancel_idle_reaper();
+            dead.conn.terminate_and_wait().await;
+        }
+    }
+
+    /// Retires all idle entries immediately and advances `retiring_generation` so active turns
+    /// destroy their connections when they finish (used on config hot-reload).
+    pub async fn retire_all(&self) {
+        let drained: Vec<PooledAcpEntry> = {
+            let mut st = self.inner.lock().await;
+            st.retiring_generation = st.retiring_generation.saturating_add(1);
+            st.idle_by_session.drain().map(|(_, v)| v).collect()
+        };
+        for mut entry in drained {
+            entry.cancel_idle_reaper();
+            entry.conn.terminate_and_wait().await;
+        }
+    }
+
+    /// Force-terminates all idle and active ACP process trees (used on Worker shutdown).
+    pub async fn shutdown_all(&self) {
+        let (drained, active): (Vec<PooledAcpEntry>, Vec<Arc<AcpConn>>) = {
+            let mut st = self.inner.lock().await;
+            st.retiring_generation = st.retiring_generation.saturating_add(1);
+            let idle = st.idle_by_session.drain().map(|(_, v)| v).collect();
+            let act = st.active_conns.drain().map(|(_, v)| v).collect();
+            (idle, act)
+        };
+        for mut entry in drained {
+            entry.cancel_idle_reaper();
+            entry.conn.terminate_and_wait().await;
+        }
+        for conn in active {
+            conn.terminate_and_wait().await;
+        }
+    }
+
+    /// Synchronous best-effort kill of all known process groups (for `Drop` / `WorkerLifecycleGuard::shutdown_all`).
+    pub fn force_kill_all_sync(&self) {
+        if let Ok(mut st) = self.inner.try_lock() {
+            st.retiring_generation = st.retiring_generation.saturating_add(1);
+            for (_, mut entry) in st.idle_by_session.drain() {
+                entry.cancel_idle_reaper();
+                entry.conn.force_kill_process_group_sync();
+            }
+            for (_, conn) in st.active_conns.drain() {
+                conn.force_kill_process_group_sync();
+            }
+        }
+    }
+
+    /// Returns number of currently tracked idle + active ACP child processes (for tests/metrics).
+    pub async fn process_count(&self) -> usize {
+        let st = self.inner.lock().await;
+        st.idle_by_session.len() + st.active_conns.len()
+    }
+}

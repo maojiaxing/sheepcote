@@ -124,6 +124,7 @@ pub async fn run_principal(config_path: Option<&Path>, args: PrincipalArgs) -> R
                 allowed_methods: methods,
                 allowed_namespaces: ns_map,
                 allowed_machines: machines,
+                allowed_agent_profiles: None,
             };
             call_local_ipc_once(
                 &state_dir,
@@ -195,6 +196,7 @@ async fn run_principal_offline(storage: &StorageHandle, action: PrincipalAction)
                 allowed_methods: methods,
                 allowed_namespaces: parse_namespaces(&namespaces),
                 allowed_machines: machines,
+                allowed_agent_profiles: None,
             };
             let raw_token = if !matches!(mode, TokenMode::Keep) {
                 let mut raw = [0u8; 32];

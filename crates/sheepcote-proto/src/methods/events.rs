@@ -1,6 +1,6 @@
 //! `events` namespace RPC contracts, `(epoch_id, seq)` cursor, and 9-variant `EventPayload`.
 
-use crate::methods::agent::AgentPresence;
+use crate::methods::agent::{AgentPresence, AgentSessionState, AgentTurnState};
 use crate::methods::inbox::InboxState;
 use crate::methods::terminal::{TerminalForeground, TerminalStatus};
 use schemars::JsonSchema;
@@ -86,6 +86,19 @@ pub enum WorkerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signal: Option<String>,
     },
+    AgentSessionUpdated {
+        session_id: String,
+        native_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_cwd: Option<String>,
+    },
+    AgentTurnStateChanged {
+        session_id: String,
+        turn_id: String,
+        state: AgentTurnState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
+    },
 }
 
 /// Complete 9-variant event payload delivered over Framed `Ch >= 1`, `events.poll`, and SSE.
@@ -117,6 +130,24 @@ pub enum EventPayload {
         presence: AgentPresence,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine_id: Option<String>,
+    },
+    AgentSessionChanged {
+        machine_id: String,
+        session_id: String,
+        profile_id: String,
+        state: AgentSessionState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_cwd: Option<String>,
+    },
+    AgentTurnStateChanged {
+        machine_id: String,
+        session_id: String,
+        turn_id: String,
+        state: AgentTurnState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
     },
     InboxStateChanged {
         msg_id: String,
@@ -161,7 +192,9 @@ impl EventPayload {
             EventPayload::TerminalStatusChanged { .. }
             | EventPayload::TerminalForegroundChanged { .. }
             | EventPayload::TerminalExited { .. } => Some(EventScope::Terminal),
-            EventPayload::AgentPresenceChanged { .. } => Some(EventScope::Agent),
+            EventPayload::AgentPresenceChanged { .. }
+            | EventPayload::AgentSessionChanged { .. }
+            | EventPayload::AgentTurnStateChanged { .. } => Some(EventScope::Agent),
             EventPayload::InboxStateChanged { .. } | EventPayload::InboxCancelRequested { .. } => {
                 Some(EventScope::Inbox)
             }

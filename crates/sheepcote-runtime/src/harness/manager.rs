@@ -1,0 +1,1415 @@
+//! Worker-side `HarnessManager`: static Profile registry, `WorkerLocalSandbox` & MCP hard defense,
+//! per-session lock, retention-window idempotency dedup, global concurrency cap, `TurnEventLog`
+//! global budget eviction, and reconnectable takeover `stream_pump` for `agent._worker_turn_attach`.
+
+use crate::harness::acp::AcpHarness;
+use crate::harness::event_log::{
+    BudgetDeltaCallback, TurnEventLog, TurnEventLogSink, DEFAULT_MAX_LOG_ENTRIES,
+};
+use crate::harness::permission::{
+    CompositePermissionBroker, PendingPermissionRegistry, DEFAULT_PERMISSION_TIMEOUT_MS,
+};
+use crate::harness::{
+    now_unix_ms, ForkSessionRequest, ForkSessionResult, Harness, HarnessError, HostBridges,
+    ResolvedPromptBlock, TurnOutcome, TurnRequest, WorkerActiveTurnsResult,
+    WorkerSessionCloseParams, WorkerSessionForkParams, WorkerTurnAttachParams,
+    WorkerTurnCancelParams, WorkerTurnStartParams,
+};
+use crate::security::WorkerLocalSandbox;
+use crate::session::SessionHandle;
+use sheepcote_core::config::{AgentProfileConfig, WorkerConfig};
+use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind};
+use sheepcote_proto::methods::{
+    AgentAccessLevel, AgentProfileListResult, AgentPromptBlock, AgentSessionCloseResult,
+    AgentTurnAttachResult, AgentTurnCancelResult, AgentTurnClientFrame, AgentTurnStartResult, AgentTurnState, AgentTurnStreamEnvelope, AgentTurnStreamEvent,
+    ApprovalMode, McpServerSpec, WorkerEvent,
+};
+use sheepcote_proto::rpc::{ErrorKind, RpcError};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+/// Nested agent session env vars stripped before spawning child agents.
+const NESTED_AGENT_ENV_VARS: &[&str] = &["CLAUDECODE", "CODEX_THREAD_ID"];
+
+/// Callback emitting `WorkerEvent` upward to `WorkerRuntime` (both `events.emit` and `--via`).
+pub type WorkerEventCallback = Arc<dyn Fn(WorkerEvent) + Send + Sync>;
+
+struct ActiveAttachSlot {
+    attach_id: u64,
+    cancel: CancellationToken,
+    session: SessionHandle,
+    channel: u32,
+}
+
+struct ManagedTurn {
+    turn_id: String,
+    session_id: String,
+    state: Mutex<AgentTurnState>,
+    log: Arc<TurnEventLog>,
+    pending_perms: Arc<PendingPermissionRegistry>,
+    cancel: CancellationToken,
+    active_attach: Mutex<Option<ActiveAttachSlot>>,
+    created_at: Instant,
+    completed_at: Mutex<Option<Instant>>,
+    last_detached_at: Mutex<Option<Instant>>,
+}
+
+impl ManagedTurn {
+    fn current_state(&self) -> AgentTurnState {
+        *self.state.lock().unwrap()
+    }
+
+    fn set_state(&self, st: AgentTurnState) {
+        *self.state.lock().unwrap() = st;
+        if st.is_terminal() {
+            *self.completed_at.lock().unwrap() = Some(Instant::now());
+        }
+    }
+}
+
+struct RegisteredProfile {
+    config: AgentProfileConfig,
+    harness: Arc<AcpHarness>,
+}
+
+struct DedupEntry<T> {
+    value: T,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
+struct RuntimeLimits {
+    agent_idle_timeout_s: u64,
+    agent_cancel_grace_s: u64,
+    agent_max_turn_duration_s: u64,
+    agent_turn_retention_s: u64,
+    agent_turn_event_buffer_bytes: usize,
+    agent_total_event_buffer_bytes: usize,
+    agent_max_image_bytes: usize,
+    agent_attach_stall_timeout_s: u64,
+    agent_detach_grace_s: u64,
+}
+
+impl RuntimeLimits {
+    fn from_config(cfg: &WorkerConfig) -> Self {
+        Self {
+            agent_idle_timeout_s: cfg.agent_idle_timeout_s.max(1),
+            agent_cancel_grace_s: cfg.agent_cancel_grace_s.max(1),
+            agent_max_turn_duration_s: cfg.agent_max_turn_duration_s.max(1),
+            agent_turn_retention_s: cfg.agent_turn_retention_s,
+            agent_turn_event_buffer_bytes: cfg
+                .agent_turn_event_buffer_bytes()
+                .unwrap_or(1024 * 1024)
+                .max(64 * 1024),
+            agent_total_event_buffer_bytes: cfg
+                .agent_total_event_buffer_bytes()
+                .unwrap_or(32 * 1024 * 1024)
+                .max(64 * 1024),
+            agent_max_image_bytes: cfg
+                .agent_max_image_bytes_limit()
+                .unwrap_or(10 * 1024 * 1024),
+            agent_attach_stall_timeout_s: cfg.agent_attach_stall_timeout_s.max(1),
+            agent_detach_grace_s: cfg.agent_detach_grace_s,
+        }
+    }
+}
+
+struct ManagerInner {
+    machine_id: String,
+    sandbox: Arc<RwLock<WorkerLocalSandbox>>,
+    limits: RwLock<RuntimeLimits>,
+    profiles: RwLock<BTreeMap<String, RegisteredProfile>>,
+    /// Retired harnesses kept only until shutdown/drop so we can force-kill if needed.
+    retired_harnesses: Mutex<Vec<Arc<AcpHarness>>>,
+    concurrency_sem: RwLock<Arc<Semaphore>>,
+    session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    turns: Mutex<HashMap<String, Arc<ManagedTurn>>>,
+    turn_start_dedup: Mutex<HashMap<(String, String, String), DedupEntry<AgentTurnStartResult>>>,
+    fork_dedup: Mutex<HashMap<(String, String, String), DedupEntry<ForkSessionResult>>>,
+    total_buffer_bytes: Arc<AtomicUsize>,
+    next_attach_id: AtomicU64,
+    event_cb: RwLock<Option<WorkerEventCallback>>,
+}
+
+/// Worker-side Agent Harness governance & lifecycle manager.
+#[derive(Clone)]
+pub struct HarnessManager {
+    inner: Arc<ManagerInner>,
+}
+
+impl HarnessManager {
+    pub fn new(
+        machine_id: String,
+        cfg: &WorkerConfig,
+        sandbox: Arc<RwLock<WorkerLocalSandbox>>,
+    ) -> Self {
+        let limits = RuntimeLimits::from_config(cfg);
+        let profiles = build_profile_map(&cfg.agent_profiles, &limits);
+        let sem = Arc::new(Semaphore::new(cfg.max_concurrent_agent_turns.max(1)));
+
+        let manager = Self {
+            inner: Arc::new(ManagerInner {
+                machine_id,
+                sandbox,
+                limits: RwLock::new(limits),
+                profiles: RwLock::new(profiles),
+                retired_harnesses: Mutex::new(Vec::new()),
+                concurrency_sem: RwLock::new(sem),
+                session_locks: Mutex::new(HashMap::new()),
+                turns: Mutex::new(HashMap::new()),
+                turn_start_dedup: Mutex::new(HashMap::new()),
+                fork_dedup: Mutex::new(HashMap::new()),
+                total_buffer_bytes: Arc::new(AtomicUsize::new(0)),
+                next_attach_id: AtomicU64::new(1),
+                event_cb: RwLock::new(None),
+            }),
+        };
+
+        // Background 15s sweeper for retained finished turns & expired dedup records.
+        let weak = Arc::downgrade(&manager.inner);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(15));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let mgr = HarnessManager { inner };
+                mgr.sweep_retained();
+            }
+        });
+
+        manager
+    }
+
+    pub fn set_event_callback(&self, cb: WorkerEventCallback) {
+        *self.inner.event_cb.write().unwrap() = Some(cb);
+    }
+
+    fn emit_worker_event(&self, ev: WorkerEvent) {
+        if let Some(cb) = self.inner.event_cb.read().unwrap().as_ref() {
+            cb(ev);
+        }
+    }
+
+    pub fn total_event_buffer_bytes(&self) -> usize {
+        self.inner.total_buffer_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn active_turn_ids(&self) -> Vec<String> {
+        self.inner
+            .turns
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|t| !t.current_state().is_terminal())
+            .map(|t| t.turn_id.clone())
+            .collect()
+    }
+
+    pub fn active_turns_result(&self) -> WorkerActiveTurnsResult {
+        WorkerActiveTurnsResult {
+            active_turn_ids: self.active_turn_ids(),
+        }
+    }
+
+    /// Hot-reloads profile registry and limits; marks old pooled processes `retiring` so active turns
+    /// finish safely without reuse while removed/modified profiles stop accepting stale pools.
+    pub fn update_config(&self, new_cfg: &WorkerConfig) {
+        let new_limits = RuntimeLimits::from_config(new_cfg);
+        let new_profiles = build_profile_map(&new_cfg.agent_profiles, &new_limits);
+
+        let old_harnesses: Vec<Arc<AcpHarness>> = {
+            let mut profiles_guard = self.inner.profiles.write().unwrap();
+            let old = std::mem::replace(&mut *profiles_guard, new_profiles);
+            old.into_values().map(|p| p.harness).collect()
+        };
+        *self.inner.limits.write().unwrap() = new_limits;
+        *self.inner.concurrency_sem.write().unwrap() =
+            Arc::new(Semaphore::new(new_cfg.max_concurrent_agent_turns.max(1)));
+
+        if !old_harnesses.is_empty() {
+            let mut retired = self.inner.retired_harnesses.lock().unwrap();
+            for h in &old_harnesses {
+                retired.push(Arc::clone(h));
+            }
+            tokio::spawn(async move {
+                for h in old_harnesses {
+                    h.retire().await;
+                }
+            });
+        }
+    }
+
+    /// Synchronous shutdown invoked by `WorkerLifecycleGuard::shutdown_all`.
+    pub fn shutdown_sync(&self) {
+        // Cancel all active turns
+        let turns: Vec<Arc<ManagedTurn>> = self
+            .inner
+            .turns
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for t in turns {
+            t.cancel.cancel();
+        }
+        // Force-kill all active & retired ACP process groups immediately
+        for p in self.inner.profiles.read().unwrap().values() {
+            p.harness.force_kill_all_sync();
+        }
+        for h in self.inner.retired_harnesses.lock().unwrap().drain(..) {
+            h.force_kill_all_sync();
+        }
+    }
+
+    /// Async graceful shutdown for tests and controlled worker stop.
+    pub async fn shutdown(&self) {
+        let turns: Vec<Arc<ManagedTurn>> = self
+            .inner
+            .turns
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for t in turns {
+            t.cancel.cancel();
+        }
+        let harnesses: Vec<Arc<AcpHarness>> = self
+            .inner
+            .profiles
+            .read()
+            .unwrap()
+            .values()
+            .map(|p| Arc::clone(&p.harness))
+            .collect();
+        for h in harnesses {
+            h.shutdown().await;
+        }
+        let retired: Vec<Arc<AcpHarness>> = self
+            .inner
+            .retired_harnesses
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        for h in retired {
+            h.shutdown().await;
+        }
+    }
+
+    /// Lists configured profiles with lightweight TTL-cached probes (`agent._worker_profile_list`).
+    pub async fn profile_list(&self) -> AgentProfileListResult {
+        let harnesses: Vec<Arc<AcpHarness>> = self
+            .inner
+            .profiles
+            .read()
+            .unwrap()
+            .values()
+            .map(|p| Arc::clone(&p.harness))
+            .collect();
+        let mut items = Vec::with_capacity(harnesses.len());
+        for h in harnesses {
+            items.push(h.probe().await);
+        }
+        AgentProfileListResult {
+            machine_id: self.inner.machine_id.clone(),
+            items,
+        }
+    }
+
+    /// Returns a cloned profile config if present (used by `InboxBridge`).
+    pub fn get_profile_config(&self, profile_id: &str) -> Option<AgentProfileConfig> {
+        self.inner
+            .profiles
+            .read()
+            .unwrap()
+            .get(profile_id)
+            .map(|p| p.config.clone())
+    }
+
+    /// Returns all profiles with `inbox_bridge.enabled == true`.
+    pub fn enabled_inbox_bridge_profiles(&self) -> Vec<(String, AgentProfileConfig)> {
+        self.inner
+            .profiles
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.config.inbox_bridge.as_ref().is_some_and(|b| b.enabled))
+            .map(|(id, p)| (id.clone(), p.config.clone()))
+            .collect()
+    }
+
+    fn get_profile(&self, profile_id: &str) -> Result<(AgentProfileConfig, Arc<AcpHarness>), RpcError> {
+        let profiles = self.inner.profiles.read().unwrap();
+        let Some(p) = profiles.get(profile_id) else {
+            return Err(RpcError::from_kind(
+                ErrorKind::NotFound,
+                format!("agent profile `{profile_id}` is not configured on this worker"),
+            ));
+        };
+        Ok((p.config.clone(), Arc::clone(&p.harness)))
+    }
+
+    fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.inner.session_locks.lock().unwrap();
+        Arc::clone(
+            map.entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Validates cwd, extra_dirs, prompt LocalFile paths, effective env, and Hub + local MCP specs.
+    fn validate_and_resolve_context(
+        &self,
+        profile: &AgentProfileConfig,
+        raw_cwd: Option<&str>,
+        raw_extra_dirs: &[String],
+        raw_prompt: &[AgentPromptBlock],
+        requested_access: AgentAccessLevel,
+        hub_mcp_servers: &[McpServerSpec],
+    ) -> Result<ResolvedTurnContext, RpcError> {
+        let sb = self.inner.sandbox.read().unwrap();
+
+        let resolved_cwd = match raw_cwd {
+            Some(c) if !c.trim().is_empty() => {
+                let p = sb.validate_path(c, false)?;
+                if !p.is_dir() {
+                    return Err(RpcError::from_kind(
+                        ErrorKind::InvalidParams,
+                        format!("cwd `{c}` is not a directory"),
+                    ));
+                }
+                p
+            }
+            _ => sb.default_cwd().ok_or_else(|| {
+                RpcError::from_kind(
+                    ErrorKind::Forbidden,
+                    "no valid default_cwd found within worker machine_allowed_roots",
+                )
+            })?,
+        };
+
+        let mut extra_dirs = Vec::with_capacity(raw_extra_dirs.len());
+        for d in raw_extra_dirs {
+            extra_dirs.push(sb.validate_path(d, false)?);
+        }
+
+        let mut resolved_prompt = Vec::with_capacity(raw_prompt.len());
+        for blk in raw_prompt {
+            match blk {
+                AgentPromptBlock::Text { text } => {
+                    resolved_prompt.push(ResolvedPromptBlock::Text { text: text.clone() });
+                }
+                AgentPromptBlock::LocalFile {
+                    path,
+                    mime_type,
+                    name,
+                } => {
+                    let valid_path = sb.validate_path(path, false)?;
+                    resolved_prompt.push(ResolvedPromptBlock::LocalFile {
+                        path: valid_path,
+                        mime_type: mime_type.clone(),
+                        name: name.clone(),
+                    });
+                }
+            }
+        }
+
+        let effective_access = requested_access.min(profile.max_access);
+
+        let mut env = sb.build_child_env(Some(&profile.env));
+        for nested in NESTED_AGENT_ENV_VARS {
+            env.remove(*nested);
+        }
+
+        // R6 hard defense: Hub-injected MCPs MUST be allowlisted in `profile.mcp_refs`,
+        // and any Hub-injected `Stdio` MCP MUST pass `validate_exec` & `strip_env_prefixes`!
+        let mut mcp_by_name: BTreeMap<String, McpServerSpec> = BTreeMap::new();
+        for spec in hub_mcp_servers {
+            let name = spec.name();
+            if !profile.mcp_refs.iter().any(|r| r == name) {
+                return Err(RpcError::from_kind(
+                    ErrorKind::Forbidden,
+                    format!(
+                        "Hub-injected MCP `{name}` is not declared in worker profile `{}` mcp_refs",
+                        profile.preset.as_deref().unwrap_or("custom")
+                    ),
+                ));
+            }
+            match spec {
+                McpServerSpec::Stdio {
+                    name,
+                    command,
+                    args,
+                    env: mcp_env,
+                } => {
+                    let mut argv = Vec::with_capacity(1 + args.len());
+                    argv.push(command.clone());
+                    argv.extend(args.iter().cloned());
+                    sb.validate_exec(&argv)?;
+                    let filtered_env: BTreeMap<String, String> = mcp_env
+                        .iter()
+                        .filter(|(k, _)| !sb.is_env_stripped(k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    mcp_by_name.insert(
+                        name.clone(),
+                        McpServerSpec::Stdio {
+                            name: name.clone(),
+                            command: command.clone(),
+                            args: args.clone(),
+                            env: filtered_env,
+                        },
+                    );
+                }
+                other => {
+                    mcp_by_name.insert(name.to_string(), other.clone());
+                }
+            }
+        }
+
+        // Local profile static MCP definitions override/augment Hub MCPs (still strip_env_prefixes).
+        for (local_key, spec) in &profile.mcp_servers {
+            let sanitized = match spec {
+                McpServerSpec::Stdio {
+                    name,
+                    command,
+                    args,
+                    env: mcp_env,
+                } => {
+                    let filtered_env: BTreeMap<String, String> = mcp_env
+                        .iter()
+                        .filter(|(k, _)| !sb.is_env_stripped(k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    McpServerSpec::Stdio {
+                        name: if name.is_empty() {
+                            local_key.clone()
+                        } else {
+                            name.clone()
+                        },
+                        command: command.clone(),
+                        args: args.clone(),
+                        env: filtered_env,
+                    }
+                }
+                other => other.clone(),
+            };
+            mcp_by_name.insert(sanitized.name().to_string(), sanitized);
+        }
+
+        Ok((
+            resolved_cwd,
+            extra_dirs,
+            resolved_prompt,
+            effective_access,
+            env,
+            mcp_by_name.into_values().collect(),
+        ))
+    }
+
+    /// Executes immediate `agent._worker_session_fork` with retention-window dedup.
+    pub async fn fork_session(
+        &self,
+        params: WorkerSessionForkParams,
+    ) -> Result<ForkSessionResult, RpcError> {
+        let dedup_key = params
+            .principal_id
+            .as_ref()
+            .zip(params.idempotency_key.as_ref())
+            .filter(|(_, k)| !k.is_empty())
+            .map(|(p, k)| (params.from_session_id.clone(), p.clone(), k.clone()));
+
+        if let Some(ref dk) = dedup_key {
+            let now = Instant::now();
+            if let Some(hit) = self.inner.fork_dedup.lock().unwrap().get(dk) {
+                if hit.expires_at > now {
+                    return Ok(hit.value.clone());
+                }
+            }
+        }
+
+        let (profile, harness) = self.get_profile(&params.profile_id)?;
+        let (cwd, extra_dirs, _, effective_access, env, mcp_servers) = self
+            .validate_and_resolve_context(
+                &profile,
+                params.cwd.as_deref(),
+                &params.extra_dirs,
+                &[],
+                params.access,
+                &params.mcp_servers,
+            )?;
+
+        // Serialize against active turns on the source session
+        let lock = self.session_lock(&params.from_session_id);
+        let _guard = lock.try_lock().map_err(|_| {
+            RpcError::from_kind(
+                ErrorKind::Busy,
+                format!(
+                    "session `{}` currently has an active turn; cannot fork concurrently",
+                    params.from_session_id
+                ),
+            )
+            .with_retry_after(500)
+        })?;
+
+        let result = harness
+            .fork_session(ForkSessionRequest {
+                new_session_id: params.new_session_id,
+                from_native_session_id: params.from_native_session_id,
+                cwd,
+                extra_dirs,
+                model: params.model,
+                access: effective_access,
+                env,
+                mcp_servers,
+            })
+            .await
+            .map_err(|e| e.to_rpc_error())?;
+
+        if let Some(dk) = dedup_key {
+            let retention_s = self.inner.limits.read().unwrap().agent_turn_retention_s;
+            self.inner.fork_dedup.lock().unwrap().insert(
+                dk,
+                DedupEntry {
+                    value: result.clone(),
+                    expires_at: Instant::now() + Duration::from_secs(retention_s.max(30)),
+                },
+            );
+        }
+
+        Ok(result)
+    }
+
+    /// Submits an asynchronous background turn (`agent._worker_turn_start`) with Worker dedup,
+    /// per-session lock, concurrency limit, `TurnEventLog`, and `WorkerEvent` emission.
+    pub async fn turn_start(
+        &self,
+        params: WorkerTurnStartParams,
+    ) -> Result<AgentTurnStartResult, RpcError> {
+        if params.prompt.is_empty() {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                "prompt must contain at least one block",
+            ));
+        }
+
+        // 1) Worker retention-window idempotency dedup BEFORE session lock (R1)
+        let dedup_key = params
+            .principal_id
+            .as_ref()
+            .zip(params.idempotency_key.as_ref())
+            .filter(|(_, k)| !k.is_empty())
+            .map(|(p, k)| (params.session_id.clone(), p.clone(), k.clone()));
+
+        if let Some(ref dk) = dedup_key {
+            let now = Instant::now();
+            if let Some(hit) = self.inner.turn_start_dedup.lock().unwrap().get(dk) {
+                if hit.expires_at > now {
+                    return Ok(hit.value.clone());
+                }
+            }
+        }
+
+        // 2) Validate profile, sandbox paths, env, and MCP allowlist/exec
+        let (profile, harness) = self.get_profile(&params.profile_id)?;
+        let (cwd, extra_dirs, prompt, effective_access, env, mcp_servers) = self
+            .validate_and_resolve_context(
+                &profile,
+                params.cwd.as_deref(),
+                &params.extra_dirs,
+                &params.prompt,
+                params.access,
+                &params.mcp_servers,
+            )?;
+
+        // 3) Acquire per-session exclusive lock & global concurrency permit (non-blocking Busy)
+        let sess_lock = self.session_lock(&params.session_id);
+        let sess_guard = sess_lock.try_lock_owned().map_err(|_| {
+            RpcError::from_kind(
+                ErrorKind::Busy,
+                format!("session `{}` already has an active turn", params.session_id),
+            )
+            .with_retry_after(500)
+        })?;
+
+        let sem = Arc::clone(&self.inner.concurrency_sem.read().unwrap());
+        let sem_permit = sem.try_acquire_owned().map_err(|_| {
+            RpcError::from_kind(
+                ErrorKind::Busy,
+                "worker max_concurrent_agent_turns limit reached",
+            )
+            .with_retry_after(500)
+        })?;
+
+        let limits = self.inner.limits.read().unwrap().clone();
+        let mgr_for_budget = self.clone();
+        let budget_cb: BudgetDeltaCallback = Arc::new(move |delta: isize| {
+            mgr_for_budget.adjust_global_budget(delta);
+        });
+        let log = TurnEventLog::new(
+            limits.agent_turn_event_buffer_bytes,
+            DEFAULT_MAX_LOG_ENTRIES,
+            Some(budget_cb),
+        );
+        let pending_perms = PendingPermissionRegistry::new();
+        let refused_actions = Arc::new(Mutex::new(Vec::new()));
+        let cancel = CancellationToken::new();
+
+        let turn = Arc::new(ManagedTurn {
+            turn_id: params.turn_id.clone(),
+            session_id: params.session_id.clone(),
+            state: Mutex::new(AgentTurnState::Running),
+            log: Arc::clone(&log),
+            pending_perms: Arc::clone(&pending_perms),
+            cancel: cancel.clone(),
+            active_attach: Mutex::new(None),
+            created_at: Instant::now(),
+            completed_at: Mutex::new(None),
+            last_detached_at: Mutex::new(Some(Instant::now())),
+        });
+
+        self.inner
+            .turns
+            .lock()
+            .unwrap()
+            .insert(params.turn_id.clone(), Arc::clone(&turn));
+
+        let start_result = AgentTurnStartResult {
+            turn_id: params.turn_id.clone(),
+            session_id: params.session_id.clone(),
+            state: AgentTurnState::Running,
+        };
+
+        if let Some(dk) = dedup_key {
+            self.inner.turn_start_dedup.lock().unwrap().insert(
+                dk,
+                DedupEntry {
+                    value: start_result.clone(),
+                    expires_at: Instant::now()
+                        + Duration::from_secs(limits.agent_turn_retention_s.max(30)),
+                },
+            );
+        }
+
+        // Emit `Running` state transition upward
+        self.emit_worker_event(WorkerEvent::AgentTurnStateChanged {
+            session_id: params.session_id.clone(),
+            turn_id: params.turn_id.clone(),
+            state: AgentTurnState::Running,
+            stop_reason: None,
+        });
+
+        // 4) Spawn background execution task
+        let mgr = self.clone();
+        let resolved_cwd_str = cwd.to_string_lossy().into_owned();
+        let session_id_for_bound = params.session_id.clone();
+        let mgr_bound = self.clone();
+        let sink = TurnEventLogSink::new(
+            Arc::clone(&log),
+            Some(Arc::new(move |native_sid: &str| {
+                mgr_bound.emit_worker_event(WorkerEvent::AgentSessionUpdated {
+                    session_id: session_id_for_bound.clone(),
+                    native_session_id: native_sid.to_string(),
+                    resolved_cwd: Some(resolved_cwd_str.clone()),
+                });
+            })),
+        );
+
+        let turn_for_perm_state = Arc::clone(&turn);
+        let mgr_for_perm_state = self.clone();
+        let perm_timeout_ms = params
+            .permission_timeout_ms
+            .unwrap_or(DEFAULT_PERMISSION_TIMEOUT_MS);
+        let permissions = CompositePermissionBroker::new(
+            Arc::clone(&self.inner.sandbox),
+            effective_access,
+            params.approval_mode,
+            perm_timeout_ms,
+            sink.clone(),
+            Arc::clone(&pending_perms),
+            Arc::clone(&refused_actions),
+            Some(Arc::new(move |waiting: bool| {
+                let next_state = if waiting {
+                    AgentTurnState::WaitingPermission
+                } else {
+                    AgentTurnState::Running
+                };
+                if !turn_for_perm_state.current_state().is_terminal() {
+                    turn_for_perm_state.set_state(next_state);
+                    mgr_for_perm_state.emit_worker_event(WorkerEvent::AgentTurnStateChanged {
+                        session_id: turn_for_perm_state.session_id.clone(),
+                        turn_id: turn_for_perm_state.turn_id.clone(),
+                        state: next_state,
+                        stop_reason: None,
+                    });
+                }
+            })),
+        );
+
+        let turn_req = TurnRequest {
+            turn_id: params.turn_id.clone(),
+            session_id: params.session_id.clone(),
+            native_session_id: params.native_session_id,
+            prompt,
+            cwd,
+            extra_dirs,
+            model: params.model,
+            effort: params.effort,
+            mode: params.mode,
+            config_overrides: params.config_overrides,
+            access: effective_access,
+            env,
+            mcp_servers,
+        };
+
+        tokio::spawn(async move {
+            let _sess_guard = sess_guard;
+            let _sem_permit = sem_permit;
+
+            let max_dur = Duration::from_secs(limits.agent_max_turn_duration_s);
+            let detach_grace = if limits.agent_detach_grace_s > 0 {
+                Some(Duration::from_secs(limits.agent_detach_grace_s))
+            } else {
+                None
+            };
+
+            // Optional watchdog for `agent_max_turn_duration_s` and `agent_detach_grace_s`
+            let watchdog_cancel = cancel.clone();
+            let watchdog_turn = Arc::clone(&turn);
+            let watchdog_handle = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + max_dur;
+                loop {
+                    tokio::select! {
+                        _ = watchdog_cancel.cancelled() => break,
+                        _ = tokio::time::sleep_until(deadline) => {
+                            watchdog_cancel.cancel();
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                            if let Some(grace) = detach_grace {
+                                let has_attach = watchdog_turn.active_attach.lock().unwrap().is_some();
+                                let detached_since = *watchdog_turn.last_detached_at.lock().unwrap();
+                                if !has_attach {
+                                    if let Some(since) = detached_since {
+                                        if since.elapsed() >= grace {
+                                            watchdog_cancel.cancel();
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            let res = harness
+                .run_turn(
+                    turn_req,
+                    cancel.clone(),
+                    sink,
+                    permissions,
+                    HostBridges::default(),
+                )
+                .await;
+
+            watchdog_handle.abort();
+
+            let refused = refused_actions.lock().unwrap().clone();
+            match res {
+                Ok(mut outcome) => {
+                    outcome.refused_actions = refused;
+                    let final_state = if outcome.stop_reason == "cancelled" {
+                        AgentTurnState::Cancelled
+                    } else {
+                        AgentTurnState::Completed
+                    };
+                    turn.log.push(AgentTurnStreamEvent::TurnCompleted {
+                        native_session_id: outcome.native_session_id.clone(),
+                        stop_reason: outcome.stop_reason.clone(),
+                        final_text: outcome.final_text.clone(),
+                        final_text_truncated: false,
+                        usage: outcome.usage.clone(),
+                        duration_ms: outcome.duration_ms,
+                        refused_actions: outcome.refused_actions.clone(),
+                    });
+                    turn.set_state(final_state);
+                    turn.log.mark_finished();
+                    mgr.emit_worker_event(WorkerEvent::AgentTurnStateChanged {
+                        session_id: turn.session_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        state: final_state,
+                        stop_reason: Some(outcome.stop_reason),
+                    });
+                }
+                Err(HarnessError::Cancelled(reason)) => {
+                    turn.log.push(AgentTurnStreamEvent::TurnCompleted {
+                        native_session_id: None,
+                        stop_reason: "cancelled".to_string(),
+                        final_text: String::new(),
+                        final_text_truncated: false,
+                        usage: None,
+                        duration_ms: turn.created_at.elapsed().as_millis() as u64,
+                        refused_actions: refused,
+                    });
+                    turn.set_state(AgentTurnState::Cancelled);
+                    turn.log.mark_finished();
+                    mgr.emit_worker_event(WorkerEvent::AgentTurnStateChanged {
+                        session_id: turn.session_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        state: AgentTurnState::Cancelled,
+                        stop_reason: Some(reason),
+                    });
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    turn.log.push(AgentTurnStreamEvent::Warning {
+                        message: msg.clone(),
+                    });
+                    turn.log.push(AgentTurnStreamEvent::TurnCompleted {
+                        native_session_id: None,
+                        stop_reason: "error".to_string(),
+                        final_text: String::new(),
+                        final_text_truncated: false,
+                        usage: None,
+                        duration_ms: turn.created_at.elapsed().as_millis() as u64,
+                        refused_actions: refused,
+                    });
+                    turn.set_state(AgentTurnState::Failed);
+                    turn.log.mark_finished();
+                    mgr.emit_worker_event(WorkerEvent::AgentTurnStateChanged {
+                        session_id: turn.session_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        state: AgentTurnState::Failed,
+                        stop_reason: Some(msg),
+                    });
+                }
+            }
+
+            // Enforce global buffer budget across retained turns
+            mgr.enforce_global_buffer_budget();
+        });
+
+        Ok(start_result)
+    }
+
+    /// Attaches a reconnectable bidirectional `Ch >= 1` stream to a running or recently completed turn
+    /// (`agent._worker_turn_attach`), enforcing single-subscriber takeover and slow-consumer isolation.
+    pub async fn turn_attach(
+        &self,
+        session: &SessionHandle,
+        params: WorkerTurnAttachParams,
+    ) -> Result<AgentTurnAttachResult, RpcError> {
+        let turn = {
+            let map = self.inner.turns.lock().unwrap();
+            map.get(&params.turn_id).cloned()
+        }
+        .ok_or_else(|| {
+            RpcError::from_kind(
+                ErrorKind::NotFound,
+                format!("turn `{}` not found on worker (may have expired)", params.turn_id),
+            )
+        })?;
+
+        if turn.session_id != params.session_id {
+            return Err(RpcError::from_kind(
+                ErrorKind::NotFound,
+                format!(
+                    "turn `{}` does not belong to session `{}`",
+                    params.turn_id, params.session_id
+                ),
+            ));
+        }
+
+        let ch = session.alloc_channel();
+        let mut inbound_rx = session.register_channel(ch, 64);
+        let attach_id = self.inner.next_attach_id.fetch_add(1, Ordering::Relaxed);
+        let attach_cancel = CancellationToken::new();
+
+        // Single-active-subscriber takeover: supersede any existing attach channel cleanly!
+        let superseded = {
+            let mut slot = turn.active_attach.lock().unwrap();
+            *turn.last_detached_at.lock().unwrap() = None;
+            slot.replace(ActiveAttachSlot {
+                attach_id,
+                cancel: attach_cancel.clone(),
+                session: session.clone(),
+                channel: ch,
+            })
+        };
+        if let Some(old) = superseded {
+            old.cancel.cancel();
+            old.session.send_close(
+                old.channel,
+                Some(&ClosePayload {
+                    code: Some(ErrorKind::Conflict.rpc_code()),
+                    reason: Some("superseded by new attach".into()),
+                    exit_code: None,
+                    signal: None,
+                    sha256: None,
+                }),
+            );
+            old.session.unregister_channel(old.channel);
+        }
+
+        let stall_timeout = Duration::from_secs(
+            self.inner
+                .limits
+                .read()
+                .unwrap()
+                .agent_attach_stall_timeout_s,
+        );
+        let state_snapshot = turn.current_state();
+        let sess = session.clone();
+        let turn_clone = Arc::clone(&turn);
+        let after_seq = params.after_seq.unwrap_or(0);
+
+        // Spawn independent `stream_pump` + uplink frame listener task
+        tokio::spawn(async move {
+            let mut cursor = after_seq;
+            let mut sent_truncation_notice = false;
+            let mut sent_pending_repush = false;
+            let mut close_payload: Option<ClosePayload> = None;
+
+            loop {
+                // 1) Read any available buffered events after `cursor`
+                let (truncated_before, events, finished) = turn_clone.log.read_after(cursor);
+
+                if !sent_truncation_notice {
+                    sent_truncation_notice = true;
+                    if let Some(dropped_before_seq) = truncated_before {
+                        let env = AgentTurnStreamEnvelope {
+                            seq: 0,
+                            timestamp_ms: now_unix_ms(),
+                            event: AgentTurnStreamEvent::EventsTruncated { dropped_before_seq },
+                        };
+                        if !send_envelope_with_stall_timeout(&sess, ch, &env, stall_timeout).await {
+                            close_payload = Some(slow_consumer_close());
+                            break;
+                        }
+                    }
+                }
+
+                // Track which permission request_ids were sent in this replay batch
+                let mut replayed_perm_ids = Vec::new();
+                let mut stalled = false;
+                for env in events {
+                    if let AgentTurnStreamEvent::PermissionRequested { ref request_id, .. } =
+                        env.event
+                    {
+                        replayed_perm_ids.push(request_id.clone());
+                    }
+                    cursor = env.seq;
+                    if !send_envelope_with_stall_timeout(&sess, ch, &env, stall_timeout).await {
+                        stalled = true;
+                        break;
+                    }
+                }
+                if stalled {
+                    close_payload = Some(slow_consumer_close());
+                    break;
+                }
+
+                // On takeover/reconnect, if a permission request is STILL pending and `after_seq`
+                // already passed its original log entry, re-push it so the new client can answer!
+                if !sent_pending_repush {
+                    sent_pending_repush = true;
+                    for pending_ev in turn_clone.pending_perms.pending_events() {
+                        if let AgentTurnStreamEvent::PermissionRequested { ref request_id, .. } =
+                            pending_ev
+                        {
+                            if !replayed_perm_ids.contains(request_id) {
+                                let env = AgentTurnStreamEnvelope {
+                                    seq: cursor,
+                                    timestamp_ms: now_unix_ms(),
+                                    event: pending_ev,
+                                };
+                                if !send_envelope_with_stall_timeout(
+                                    &sess,
+                                    ch,
+                                    &env,
+                                    stall_timeout,
+                                )
+                                .await
+                                {
+                                    stalled = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if stalled {
+                        close_payload = Some(slow_consumer_close());
+                        break;
+                    }
+                }
+
+                if finished {
+                    // Drain any final events written right before `finished` was set
+                    let (_, tail, _) = turn_clone.log.read_after(cursor);
+                    for env in tail {
+                        let _ =
+                            send_envelope_with_stall_timeout(&sess, ch, &env, stall_timeout).await;
+                    }
+                    close_payload = Some(ClosePayload {
+                        code: Some(0),
+                        reason: Some("completed".into()),
+                        exit_code: None,
+                        signal: None,
+                        sha256: None,
+                    });
+                    break;
+                }
+
+                // 2) Wait for next log event, inbound client control frame, or takeover cancel
+                tokio::select! {
+                    _ = attach_cancel.cancelled() => {
+                        // Already superseded & closed by the new attach caller.
+                        return;
+                    }
+                    _ = turn_clone.log.wait_for_update(cursor) => {}
+                    inbound = inbound_rx.recv() => {
+                        match inbound {
+                            None => {
+                                // Client disconnected -> DETACH ONLY (never cancel Turn!)
+                                break;
+                            }
+                            Some(frame) if frame.kind == FrameKind::Close => {
+                                // Client closed channel -> DETACH ONLY (never cancel Turn!)
+                                break;
+                            }
+                            Some(frame) if frame.kind == FrameKind::Data => {
+                                let n = frame.payload.len() as u32;
+                                handle_client_frame(&turn_clone, &frame.payload);
+                                sess.send_credit(ch, n);
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+
+            // Cleanup attach slot if we are still the active subscriber
+            {
+                let mut slot = turn_clone.active_attach.lock().unwrap();
+                if slot.as_ref().is_some_and(|s| s.attach_id == attach_id) {
+                    *slot = None;
+                    *turn_clone.last_detached_at.lock().unwrap() = Some(Instant::now());
+                }
+            }
+
+            if let Some(cp) = close_payload {
+                sess.send_close(ch, Some(&cp));
+            }
+            sess.unregister_channel(ch);
+        });
+
+        Ok(AgentTurnAttachResult {
+            channel: ch,
+            turn_id: params.turn_id,
+            session_id: params.session_id,
+            state: state_snapshot,
+        })
+    }
+
+    /// Cancels an active turn (`agent._worker_turn_cancel`, idempotent).
+    pub async fn turn_cancel(
+        &self,
+        params: WorkerTurnCancelParams,
+    ) -> Result<AgentTurnCancelResult, RpcError> {
+        let turn = self
+            .inner
+            .turns
+            .lock()
+            .unwrap()
+            .get(&params.turn_id)
+            .cloned();
+        let Some(t) = turn else {
+            return Ok(AgentTurnCancelResult { cancelled: false });
+        };
+        if t.session_id != params.session_id {
+            return Err(RpcError::from_kind(
+                ErrorKind::NotFound,
+                format!(
+                    "turn `{}` does not belong to session `{}`",
+                    params.turn_id, params.session_id
+                ),
+            ));
+        }
+        if t.current_state().is_terminal() {
+            return Ok(AgentTurnCancelResult { cancelled: false });
+        }
+        t.cancel.cancel();
+        Ok(AgentTurnCancelResult { cancelled: true })
+    }
+
+    /// Closes a session on the worker (`agent._worker_session_close`): cancels active turns
+    /// for `session_id` and terminates any pooled ACP process.
+    pub async fn session_close(
+        &self,
+        params: WorkerSessionCloseParams,
+    ) -> Result<AgentSessionCloseResult, RpcError> {
+        let matching_turns: Vec<Arc<ManagedTurn>> = self
+            .inner
+            .turns
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|t| t.session_id == params.session_id)
+            .cloned()
+            .collect();
+        for t in matching_turns {
+            t.cancel.cancel();
+        }
+        if let Ok((_, harness)) = self.get_profile(&params.profile_id) {
+            harness.close_session(&params.session_id).await;
+        }
+        Ok(AgentSessionCloseResult { closed: true })
+    }
+
+    /// Direct headless turn execution used by `InboxBridge` (Phase 3): runs locally with
+    /// `ApprovalMode::Policy` and returns the full untruncated `TurnOutcome`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_direct(
+        &self,
+        profile_id: &str,
+        session_id: String,
+        native_session_id: Option<String>,
+        cwd: Option<&str>,
+        prompt: Vec<AgentPromptBlock>,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, RpcError> {
+        let (profile, harness) = self.get_profile(profile_id)?;
+        let (resolved_cwd, extra_dirs, resolved_prompt, effective_access, env, mcp_servers) = self
+            .validate_and_resolve_context(
+                &profile,
+                cwd,
+                &[],
+                &prompt,
+                profile.max_access,
+                &[],
+            )?;
+
+        let sess_lock = self.session_lock(&session_id);
+        let _sess_guard = sess_lock.lock_owned().await;
+
+        let sem = Arc::clone(&self.inner.concurrency_sem.read().unwrap());
+        let _sem_permit = sem.acquire_owned().await.map_err(|_| {
+            RpcError::from_kind(ErrorKind::Unavailable, "worker shutting down")
+        })?;
+
+        let log = TurnEventLog::new(256 * 1024, 512, None);
+        let sink = TurnEventLogSink::new(log, None);
+        let pending = PendingPermissionRegistry::new();
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let permissions = CompositePermissionBroker::new(
+            Arc::clone(&self.inner.sandbox),
+            effective_access,
+            ApprovalMode::Policy,
+            DEFAULT_PERMISSION_TIMEOUT_MS,
+            sink.clone(),
+            pending,
+            Arc::clone(&refused),
+            None,
+        );
+
+        let req = TurnRequest {
+            turn_id: format!("agt_{}", ulid::Ulid::new()),
+            session_id,
+            native_session_id,
+            prompt: resolved_prompt,
+            cwd: resolved_cwd,
+            extra_dirs,
+            model: profile.default_model.clone(),
+            effort: None,
+            mode: None,
+            config_overrides: BTreeMap::new(),
+            access: effective_access,
+            env,
+            mcp_servers,
+        };
+
+        let mut outcome = harness
+            .run_turn(req, cancel, sink, permissions, HostBridges::default())
+            .await
+            .map_err(|e| e.to_rpc_error())?;
+        outcome.refused_actions = refused.lock().unwrap().clone();
+        Ok(outcome)
+    }
+
+    fn adjust_global_budget(&self, delta: isize) {
+        if delta > 0 {
+            self.inner
+                .total_buffer_bytes
+                .fetch_add(delta as usize, Ordering::Relaxed);
+            self.enforce_global_buffer_budget();
+        } else if delta < 0 {
+            let sub = (-delta) as usize;
+            let _ = self
+                .inner
+                .total_buffer_bytes
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(sub))
+                });
+        }
+    }
+
+    /// Evicts oldest completed (retained) `TurnEventLog`s when total bytes exceed
+    /// `worker.agent_total_event_buffer` (never evicts still-running turns).
+    pub fn enforce_global_buffer_budget(&self) {
+        let cap = self
+            .inner
+            .limits
+            .read()
+            .unwrap()
+            .agent_total_event_buffer_bytes;
+        if self.inner.total_buffer_bytes.load(Ordering::Relaxed) <= cap {
+            return;
+        }
+
+        let mut completed: Vec<(Instant, Arc<ManagedTurn>)> = {
+            let map = self.inner.turns.lock().unwrap();
+            map.values()
+                .filter_map(|t| {
+                    let done_at = *t.completed_at.lock().unwrap();
+                    done_at.filter(|_| t.log.used_bytes() > 0).map(|at| (at, Arc::clone(t)))
+                })
+                .collect()
+        };
+        completed.sort_by_key(|(at, _)| *at);
+
+        for (_, turn) in completed {
+            if self.inner.total_buffer_bytes.load(Ordering::Relaxed) <= cap {
+                break;
+            }
+            let _ = turn.log.clear();
+        }
+    }
+
+    fn sweep_retained(&self) {
+        let retention = Duration::from_secs(self.inner.limits.read().unwrap().agent_turn_retention_s);
+        let now = Instant::now();
+
+        {
+            let mut map = self.inner.turns.lock().unwrap();
+            map.retain(|_, t| {
+                let done_at = *t.completed_at.lock().unwrap();
+                match done_at {
+                    Some(at) => now.saturating_duration_since(at) < retention,
+                    None => true,
+                }
+            });
+        }
+        {
+            let mut d = self.inner.turn_start_dedup.lock().unwrap();
+            d.retain(|_, e| e.expires_at > now);
+        }
+        {
+            let mut d = self.inner.fork_dedup.lock().unwrap();
+            d.retain(|_, e| e.expires_at > now);
+        }
+    }
+}
+
+fn build_profile_map(
+    profiles: &BTreeMap<String, AgentProfileConfig>,
+    limits: &RuntimeLimits,
+) -> BTreeMap<String, RegisteredProfile> {
+    let mut out = BTreeMap::new();
+    for (id, cfg) in profiles {
+        if cfg.kind == "acp" {
+            let harness = Arc::new(AcpHarness::new(
+                id.clone(),
+                cfg.clone(),
+                limits.agent_idle_timeout_s,
+                limits.agent_cancel_grace_s,
+                limits.agent_max_image_bytes,
+            ));
+            out.insert(
+                id.clone(),
+                RegisteredProfile {
+                    config: cfg.clone(),
+                    harness,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn handle_client_frame(turn: &ManagedTurn, payload: &[u8]) {
+    let frame = match serde_json::from_slice::<AgentTurnClientFrame>(payload) {
+        Ok(f) => f,
+        Err(e) => {
+            turn.log.push(AgentTurnStreamEvent::Warning {
+                message: format!("ignoring malformed client frame: {e}"),
+            });
+            return;
+        }
+    };
+
+    match frame {
+        AgentTurnClientFrame::PermissionResponse {
+            request_id,
+            option_id,
+            allow,
+            remember,
+        } => {
+            if let Err(warn) = turn.pending_perms.resolve_client_response(
+                &request_id,
+                option_id.as_deref(),
+                allow,
+                remember,
+            ) {
+                turn.log
+                    .push(AgentTurnStreamEvent::Warning { message: warn });
+            }
+        }
+        AgentTurnClientFrame::Cancel { .. } => {
+            turn.cancel.cancel();
+        }
+    }
+}
+
+type ResolvedTurnContext = (
+    PathBuf,
+    Vec<PathBuf>,
+    Vec<ResolvedPromptBlock>,
+    AgentAccessLevel,
+    BTreeMap<String, String>,
+    Vec<McpServerSpec>,
+);
+
+async fn send_envelope_with_stall_timeout(
+    sess: &SessionHandle,
+    ch: u32,
+    env: &AgentTurnStreamEnvelope,
+    stall_timeout: Duration,
+) -> bool {
+    let Ok(bytes) = serde_json::to_vec(env) else {
+        return true;
+    };
+    tokio::time::timeout(stall_timeout, sess.send_frame_paced(Frame::data(ch, bytes)))
+        .await
+        .unwrap_or_default()
+}
+
+fn slow_consumer_close() -> ClosePayload {
+    ClosePayload {
+        code: Some(ErrorKind::QuotaExceeded.rpc_code()),
+        reason: Some("slow consumer".into()),
+        exit_code: None,
+        signal: None,
+        sha256: None,
+    }
+}

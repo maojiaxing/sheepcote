@@ -114,6 +114,8 @@ pub struct PrincipalRecord {
     pub allowed_namespaces: BTreeMap<String, NamespaceAccess>,
     #[serde(default)]
     pub allowed_machines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_agent_profiles: Option<Vec<String>>,
 }
 
 impl PrincipalRecord {
@@ -151,6 +153,7 @@ impl PrincipalRecord {
             allowed_methods: vec!["*".to_string()],
             allowed_namespaces,
             allowed_machines: vec!["*".to_string()],
+            allowed_agent_profiles: None,
         }
     }
 }

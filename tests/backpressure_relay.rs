@@ -76,6 +76,7 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
                 allowed_methods: vec!["*".into()],
                 allowed_namespaces: admin_ns,
                 allowed_machines: vec!["*".into()],
+                allowed_agent_profiles: None,
             }],
             ..HubConfig::default()
         },

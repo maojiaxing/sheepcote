@@ -72,6 +72,7 @@ inbox_send_rate_per_principal_min = 200
 inbox_archive_retention_days = 30
 store_tombstone_retention_days = 7
 idempotency_ttl_hours = 24
+agent_closed_session_retention_days = 30
 
 # [BOOTSTRAP-ONLY] Loaded ONLY on first start when redb `principals` table is empty.
 # Subsequent edits are NOT reloaded by `system.reload`; manage live principals via
@@ -130,6 +131,29 @@ max_terminals_per_node = 32
 # [RELOADABLE] Per-terminal and per-node staging upload quotas
 terminal_staging_quota = "256MiB"
 node_staging_quota = "1GiB"
+
+# [RELOADABLE] Managed Agent Harness & ACP backend settings
+max_concurrent_agent_turns = 8
+agent_idle_timeout_s = 120
+agent_cancel_grace_s = 10
+agent_max_turn_duration_s = 1800
+agent_turn_retention_s = 300
+agent_turn_event_buffer = "1MiB"
+agent_total_event_buffer = "32MiB"
+agent_max_image_bytes = "10MiB"
+agent_attach_stall_timeout_s = 30
+agent_detach_grace_s = 0
+
+# [RELOADABLE] Named static Agent Profiles (uncomment to enable)
+# [worker.agent_profiles.pi]
+# kind = "acp"
+# preset = "pi"
+# max_access = "workspace"
+# mcp_refs = []
+# # [worker.agent_profiles.pi.inbox_bridge]
+# # enabled = false
+# # agent_id = "worker-dev-pi"
+# # allow_from = ["role:admin", "role:member"]
 
 [herdr]
 # [RESTART] Enable the herdr-core compatible local Socket / Named Pipe endpoint (Hub only).

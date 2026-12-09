@@ -3,6 +3,12 @@
 //! `HealthMetricsSource`) and `SessionHandler`.
 
 use crate::audit::AuditLogger;
+use crate::harness::bridge::spawn_inbox_bridges_for_session;
+use crate::harness::manager::HarnessManager;
+use crate::harness::{
+    ForkSessionResult, WorkerProfileListParams, WorkerSessionCloseParams, WorkerSessionForkParams,
+    WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnStartParams,
+};
 use crate::holder_client::{HolderClient, HolderSpawner};
 use crate::hub_relay::{
     is_cross_machine_stream_method, is_hub_local_stream_method, ConnectedMachine, HubRelay,
@@ -58,6 +64,9 @@ const HUB_IDEMPOTENT_METHODS: &[&str] = &[
     "store.put",
     "store.delete",
     "agent.register",
+    "agent.session_open",
+    "agent.session_fork",
+    "agent.turn_start",
     "machine.add",
 ];
 
@@ -290,6 +299,7 @@ impl HubRuntime {
                         hub.weak_session_handler(),
                         hub.registry.clone(),
                         hub.events.clone(),
+                        hub.agents.clone(),
                     );
                 }
             }
@@ -400,6 +410,9 @@ impl HubRuntime {
             os: std::env::consts::OS.to_string(),
             is_via: false,
         });
+        if let Some(ws) = worker.upstream_session.lock().unwrap().clone() {
+            worker.start_inbox_bridges(ws);
+        }
     }
 
     fn spawn_background_tasks(self: &Arc<Self>) {
@@ -451,14 +464,22 @@ impl HubRuntime {
                         break;
                     };
                     let now = hub.storage.now_ms();
-                    let arch_ms = hub
-                        .config
-                        .read()
-                        .unwrap()
-                        .inbox_archive_retention_days
-                        .saturating_mul(86_400_000);
-                    if let Ok(stale_tmps) =
-                        hub.storage.sweep_periodic_maintenance(now, arch_ms).await
+                    let (arch_ms, closed_sess_ms) = {
+                        let c = hub.config.read().unwrap();
+                        (
+                            c.inbox_archive_retention_days.saturating_mul(86_400_000),
+                            c.agent_closed_session_retention_days
+                                .saturating_mul(86_400_000),
+                        )
+                    };
+                    if let Ok(stale_tmps) = hub
+                        .storage
+                        .sweep_periodic_maintenance_with_agent_retention(
+                            now,
+                            arch_ms,
+                            closed_sess_ms,
+                        )
+                        .await
                     {
                         for p in stale_tmps {
                             let _ = tokio::fs::remove_file(p).await;
@@ -558,7 +579,8 @@ impl HubRuntime {
         // Reject streaming methods on non-framed connections (e.g. POST /v1/rpc)
         if !ctx.is_framed
             && (is_cross_machine_stream_method(&req.method)
-                || is_hub_local_stream_method(&req.method))
+                || is_hub_local_stream_method(&req.method)
+                || req.method == "agent.turn_attach")
         {
             return RpcResponse::err(
                 Some(req.id),
@@ -838,6 +860,87 @@ impl HubRuntime {
                 Ok(p) => ok_json(req.id, self.agents.list(&ctx.principal, p)),
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
+            "agent.profile_list" => match parse_params::<AgentProfileListParams>(&req.params) {
+                Ok(p) => self.handle_agent_profile_list(ctx, req.id, p).await,
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.session_open" => match parse_params::<AgentSessionOpenParams>(&req.params) {
+                Ok(p) => {
+                    let machine_id = match self.resolve_target_machine(p.machine.as_deref()) {
+                        Ok(m) => m,
+                        Err(e) => return RpcResponse::err(Some(req.id), e),
+                    };
+                    match self
+                        .agents
+                        .session_open(
+                            &ctx.principal,
+                            machine_id,
+                            p,
+                            idem_commit,
+                            Some(trace_id.clone()),
+                        )
+                        .await
+                    {
+                        Ok(r) => ok_json(req.id, r),
+                        Err(e) => RpcResponse::err(Some(req.id), e),
+                    }
+                }
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.session_fork" => match parse_params::<AgentSessionForkParams>(&req.params) {
+                Ok(p) => {
+                    self.handle_agent_session_fork(
+                        ctx,
+                        req.id,
+                        p,
+                        idem_commit,
+                        Some(trace_id.clone()),
+                    )
+                    .await
+                }
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.session_get" => match parse_params(&req.params) {
+                Ok(p) => match self.agents.session_get(&ctx.principal, p) {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.session_list" => match parse_params(&req.params) {
+                Ok(p) => match self.agents.session_list(&ctx.principal, p) {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.session_close" => match parse_params::<AgentSessionCloseParams>(&req.params) {
+                Ok(p) => {
+                    self.handle_agent_session_close(ctx, req.id, p, Some(trace_id.clone()))
+                        .await
+                }
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.turn_start" => match parse_params::<AgentTurnStartParams>(&req.params) {
+                Ok(p) => self.handle_agent_turn_start(ctx, req.id, p, idem_commit).await,
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.turn_attach" => match (session, parse_params::<AgentTurnAttachParams>(&req.params))
+            {
+                (Some(s), Ok(p)) => self.handle_agent_turn_attach(s, ctx, req.id, p).await,
+                (None, _) => RpcResponse::err(
+                    Some(req.id),
+                    RpcError::from_kind(
+                        ErrorKind::UnsupportedMode,
+                        "streaming method `agent.turn_attach` requires a framed connection",
+                    ),
+                ),
+                (_, Err(e)) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.turn_cancel" => match parse_params::<AgentTurnCancelParams>(&req.params) {
+                Ok(p) => self.handle_agent_turn_cancel(ctx, req.id, p).await,
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
 
             // ---- inbox (Hub authoritative) ----
             "inbox.send" => match parse_params(&req.params) {
@@ -966,6 +1069,7 @@ impl HubRuntime {
                         self.weak_session_handler(),
                         self.registry.clone(),
                         self.events.clone(),
+                        self.agents.clone(),
                         p,
                         idem_commit,
                     )
@@ -1005,6 +1109,7 @@ impl HubRuntime {
                     &self.relay,
                     &self.policy,
                     &self.events,
+                    &self.agents,
                     p,
                     Some(trace_id.clone()),
                 )
@@ -1234,6 +1339,631 @@ impl HubRuntime {
 
         resp
     }
+
+    fn resolve_target_machine(&self, machine: Option<&str>) -> Result<String, RpcError> {
+        match machine {
+            Some(mid) if !mid.is_empty() => Ok(mid.to_string()),
+            _ => {
+                if self.config.read().unwrap().role == HubRole::Standalone {
+                    Ok("local".to_string())
+                } else {
+                    Err(RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        "pure Hub has no local worker; specify `machine`",
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Two-phase cross-machine idempotency Hub pre-check (`agent.turn_start`, `agent.session_fork`).
+    fn precheck_idempotency(
+        &self,
+        req_id: &sheepcote_proto::rpc::RpcId,
+        idem: Option<&IdempotencyCommit>,
+    ) -> Option<RpcResponse> {
+        let idem = idem?;
+        let now = self.storage.now_ms();
+        match self
+            .storage
+            .get_idempotency(&idem.principal_id, &idem.method, &idem.key, now)
+        {
+            Ok(Some(rec)) => {
+                if rec.params_hash != idem.params_hash {
+                    Some(RpcResponse::err(
+                        Some(req_id.clone()),
+                        RpcError::from_kind(
+                            ErrorKind::Conflict,
+                            "idempotency_key reused with different parameters",
+                        ),
+                    ))
+                } else {
+                    Some(RpcResponse::ok(req_id.clone(), rec.response_json))
+                }
+            }
+            Ok(None) => None,
+            Err(e) => Some(RpcResponse::err(Some(req_id.clone()), e)),
+        }
+    }
+
+    /// Resolves `McpServerSpec` items from Hub `store` (`system:mcp/<name>`) for a target
+    /// `(machine_id, profile_id)` based on Worker-declared `profile.mcp_refs`.
+    async fn resolve_profile_mcp_servers(
+        &self,
+        machine_id: &str,
+        profile_id: &str,
+    ) -> Result<Vec<McpServerSpec>, RpcError> {
+        let profile = match self.agents.get_cached_profile(machine_id, profile_id) {
+            Some(p) => Some(p),
+            None => {
+                // Auto-refresh profile list from Worker on cache miss
+                let worker_req = RpcRequest::new(
+                    sheepcote_proto::rpc::RpcId::Number(0),
+                    "agent._worker_profile_list",
+                    serde_json::to_value(WorkerProfileListParams {}).unwrap_or(Value::Null),
+                );
+                let (resp, _) = self.relay.forward_rpc(None, machine_id, worker_req).await;
+                if let Some(res_val) = resp.result {
+                    if let Ok(list) = serde_json::from_value::<AgentProfileListResult>(res_val) {
+                        self.agents.cache_machine_profiles(machine_id, list.items);
+                    }
+                }
+                self.agents.get_cached_profile(machine_id, profile_id)
+            }
+        };
+
+        let Some(prof) = profile else {
+            return Ok(Vec::new());
+        };
+        if prof.mcp_refs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let admin = PrincipalRecord::local_admin();
+        let mut resolved = Vec::with_capacity(prof.mcp_refs.len());
+        for name in &prof.mcp_refs {
+            let item = self
+                .store
+                .get(
+                    &admin,
+                    StoreGetParams {
+                        namespace: "system:mcp".to_string(),
+                        key: name.clone(),
+                        msg_id: None,
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    if e.kind() == ErrorKind::NotFound {
+                        RpcError::from_kind(
+                            ErrorKind::NotFound,
+                            format!(
+                                "referenced MCP server `system:mcp/{name}` not found in Hub store"
+                            ),
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+
+            let raw_bytes = if let Some(ref utf8) = item.content_utf8 {
+                utf8.as_bytes().to_vec()
+            } else if let Some(ref b64) = item.content_b64 {
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| {
+                        RpcError::from_kind(
+                            ErrorKind::Internal,
+                            format!("invalid base64 for `system:mcp/{name}`: {e}"),
+                        )
+                    })?
+            } else {
+                return Err(RpcError::from_kind(
+                    ErrorKind::InvalidParams,
+                    format!("MCP server `system:mcp/{name}` exceeds inline store limit"),
+                ));
+            };
+            let spec: McpServerSpec = serde_json::from_slice(&raw_bytes).map_err(|e| {
+                RpcError::from_kind(
+                    ErrorKind::InvalidParams,
+                    format!("invalid McpServerSpec JSON in `system:mcp/{name}`: {e}"),
+                )
+            })?;
+            resolved.push(spec);
+        }
+        Ok(resolved)
+    }
+
+    async fn handle_agent_profile_list(
+        &self,
+        ctx: &CallContext,
+        req_id: sheepcote_proto::rpc::RpcId,
+        params: AgentProfileListParams,
+    ) -> RpcResponse {
+        let machine_id = match self.resolve_target_machine(params.machine.as_deref()) {
+            Ok(m) => m,
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+        if let Err(e) = self
+            .policy
+            .check_machine_allowed(&ctx.principal, &machine_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+
+        let worker_req = RpcRequest::new(
+            req_id.clone(),
+            "agent._worker_profile_list",
+            serde_json::to_value(WorkerProfileListParams {}).unwrap_or(Value::Null),
+        );
+        let (resp, _) = self.relay.forward_rpc(None, &machine_id, worker_req).await;
+        if resp.error.is_some() {
+            return resp;
+        }
+        let Some(res_val) = resp.result else {
+            return RpcResponse::err(
+                Some(req_id),
+                RpcError::from_kind(ErrorKind::Internal, "empty worker profile list response"),
+            );
+        };
+        let mut parsed: AgentProfileListResult = match serde_json::from_value(res_val) {
+            Ok(v) => v,
+            Err(e) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::from_kind(ErrorKind::Internal, format!("decode profile list: {e}")),
+                );
+            }
+        };
+        self.agents
+            .cache_machine_profiles(&machine_id, parsed.items.clone());
+        parsed.machine_id = machine_id;
+        parsed.items.retain(|p| {
+            self.policy
+                .check_agent_profile_allowed(&ctx.principal, &p.profile_id)
+                .is_ok()
+        });
+        ok_json(req_id, parsed)
+    }
+
+    async fn handle_agent_session_fork(
+        &self,
+        ctx: &CallContext,
+        req_id: sheepcote_proto::rpc::RpcId,
+        params: AgentSessionForkParams,
+        idem_commit: Option<IdempotencyCommit>,
+        trace_id: Option<String>,
+    ) -> RpcResponse {
+        // Phase 1: Hub idempotency pre-check BEFORE forwarding to Worker (R1)
+        if let Some(replay) = self.precheck_idempotency(&req_id, idem_commit.as_ref()) {
+            return replay;
+        }
+
+        let src = match self.storage.get_agent_session(&params.from_session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        format!("source agent session `{}` not found", params.from_session_id),
+                    ),
+                );
+            }
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+        if let Err(e) = self
+            .policy
+            .check_agent_session_owner(&ctx.principal, &src.owner_principal_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_machine_allowed(&ctx.principal, &src.machine_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_agent_profile_allowed(&ctx.principal, &src.profile_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        let Some(from_native_sid) = src.native_session_id.clone() else {
+            return RpcResponse::err(
+                Some(req_id),
+                RpcError::from_kind(
+                    ErrorKind::Conflict,
+                    format!(
+                        "source session `{}` has no native_session_id yet; run at least one turn before forking",
+                        src.session_id
+                    ),
+                ),
+            );
+        };
+
+        let mcp_servers = match self
+            .resolve_profile_mcp_servers(&src.machine_id, &src.profile_id)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+
+        let new_session_id = format!("ags_{}", ulid::Ulid::new());
+        let access = params.access.unwrap_or(src.access);
+        let model = params.model.clone().or(src.model.clone());
+        let worker_payload = WorkerSessionForkParams {
+            new_session_id: new_session_id.clone(),
+            from_session_id: src.session_id.clone(),
+            from_native_session_id: from_native_sid,
+            profile_id: src.profile_id.clone(),
+            cwd: src.cwd.clone(),
+            extra_dirs: src.extra_dirs.clone(),
+            model: model.clone(),
+            access,
+            mcp_servers,
+            principal_id: Some(ctx.principal.id.clone()),
+            idempotency_key: idem_commit.as_ref().map(|i| i.key.clone()),
+        };
+
+        let worker_req = RpcRequest::new(
+            req_id.clone(),
+            "agent._worker_session_fork",
+            serde_json::to_value(&worker_payload).unwrap_or(Value::Null),
+        );
+        let (resp, _) = self
+            .relay
+            .forward_rpc(None, &src.machine_id, worker_req)
+            .await;
+        if resp.error.is_some() {
+            return resp;
+        }
+        let fork_res: ForkSessionResult = match resp
+            .result
+            .ok_or_else(|| {
+                RpcError::from_kind(ErrorKind::Internal, "missing worker fork response")
+            })
+            .and_then(|v| {
+                serde_json::from_value(v).map_err(|e| {
+                    RpcError::from_kind(ErrorKind::Internal, format!("decode fork result: {e}"))
+                })
+            }) {
+            Ok(r) => r,
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+
+        let now = self.storage.now_ms();
+        let new_rec = AgentSessionRecord {
+            session_id: new_session_id,
+            owner_principal_id: ctx.principal.id.clone(),
+            machine_id: src.machine_id.clone(),
+            profile_id: src.profile_id.clone(),
+            bound_agent_id: src.bound_agent_id.clone(),
+            forked_from_session_id: Some(src.session_id.clone()),
+            native_session_id: Some(fork_res.native_session_id),
+            cwd: src.cwd.clone(),
+            extra_dirs: src.extra_dirs.clone(),
+            model,
+            access,
+            state: AgentSessionState::Active,
+            labels: params.labels.unwrap_or(src.labels),
+            created_at_ms: now,
+            updated_at_ms: now,
+            active_turn_id: None,
+            active_turn_state: None,
+            last_turn_id: None,
+        };
+        let idem_val = serde_json::to_value(&new_rec).ok();
+
+        match self
+            .storage
+            .execute_with_idempotency(
+                StorageCommand::UpsertAgentSession {
+                    record: new_rec,
+                    caller_principal_id: ctx.principal.id.clone(),
+                    caller_is_admin: ctx.principal.is_admin(),
+                },
+                idem_commit,
+                idem_val,
+            )
+            .await
+        {
+            Ok(CommandResult::IdempotentReplay(val)) => RpcResponse::ok(req_id, val),
+            Ok(CommandResult::AgentSession(saved)) => {
+                self.events.publish(
+                    EventPayload::AgentSessionChanged {
+                        machine_id: saved.machine_id.clone(),
+                        session_id: saved.session_id.clone(),
+                        profile_id: saved.profile_id.clone(),
+                        state: saved.state,
+                        native_session_id: saved.native_session_id.clone(),
+                        resolved_cwd: saved.cwd.clone(),
+                    },
+                    trace_id,
+                );
+                ok_json(req_id, self.agents.overlay_session(saved))
+            }
+            Ok(_) => RpcResponse::err(
+                Some(req_id),
+                RpcError::from_kind(ErrorKind::Internal, "unexpected storage result"),
+            ),
+            Err(e) => RpcResponse::err(Some(req_id), e),
+        }
+    }
+
+    async fn handle_agent_session_close(
+        &self,
+        ctx: &CallContext,
+        req_id: sheepcote_proto::rpc::RpcId,
+        params: AgentSessionCloseParams,
+        trace_id: Option<String>,
+    ) -> RpcResponse {
+        let closed = match self
+            .agents
+            .session_close_hub(&ctx.principal, params, trace_id)
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+
+        // Best-effort worker cleanup if the machine is currently online
+        let worker_req = RpcRequest::new(
+            sheepcote_proto::rpc::RpcId::Number(0),
+            "agent._worker_session_close",
+            serde_json::to_value(WorkerSessionCloseParams {
+                session_id: closed.session_id,
+                profile_id: closed.profile_id,
+            })
+            .unwrap_or(Value::Null),
+        );
+        let _ = self
+            .relay
+            .forward_rpc(None, &closed.machine_id, worker_req)
+            .await;
+
+        ok_json(req_id, AgentSessionCloseResult { closed: true })
+    }
+
+    async fn handle_agent_turn_start(
+        &self,
+        ctx: &CallContext,
+        req_id: sheepcote_proto::rpc::RpcId,
+        params: AgentTurnStartParams,
+        idem_commit: Option<IdempotencyCommit>,
+    ) -> RpcResponse {
+        // Phase 1: Hub idempotency pre-check BEFORE forwarding to Worker (R1)
+        if let Some(replay) = self.precheck_idempotency(&req_id, idem_commit.as_ref()) {
+            return replay;
+        }
+
+        let sess_rec = match self.storage.get_agent_session(&params.session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        format!("agent session `{}` not found", params.session_id),
+                    ),
+                );
+            }
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+        if let Err(e) = self
+            .policy
+            .check_agent_session_owner(&ctx.principal, &sess_rec.owner_principal_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_machine_allowed(&ctx.principal, &sess_rec.machine_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_agent_profile_allowed(&ctx.principal, &sess_rec.profile_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if sess_rec.state != AgentSessionState::Active {
+            return RpcResponse::err(
+                Some(req_id),
+                RpcError::from_kind(
+                    ErrorKind::Conflict,
+                    format!("agent session `{}` is closed", sess_rec.session_id),
+                ),
+            );
+        }
+
+        let mcp_servers = match self
+            .resolve_profile_mcp_servers(&sess_rec.machine_id, &sess_rec.profile_id)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+
+        let turn_id = format!("agt_{}", ulid::Ulid::new());
+        let worker_payload = WorkerTurnStartParams {
+            turn_id: turn_id.clone(),
+            session_id: sess_rec.session_id.clone(),
+            profile_id: sess_rec.profile_id.clone(),
+            native_session_id: sess_rec.native_session_id.clone(),
+            cwd: sess_rec.cwd.clone(),
+            extra_dirs: sess_rec.extra_dirs.clone(),
+            prompt: params.prompt,
+            model: params.model.or(sess_rec.model),
+            effort: params.effort,
+            mode: params.mode,
+            config_overrides: params.config_overrides,
+            access: params.access.unwrap_or(sess_rec.access),
+            approval_mode: params.approval_mode,
+            permission_timeout_ms: params.permission_timeout_ms,
+            mcp_servers,
+            principal_id: Some(ctx.principal.id.clone()),
+            idempotency_key: idem_commit.as_ref().map(|i| i.key.clone()),
+        };
+
+        let worker_req = RpcRequest::new(
+            req_id.clone(),
+            "agent._worker_turn_start",
+            serde_json::to_value(&worker_payload).unwrap_or(Value::Null),
+        );
+        let (resp, dur) = self
+            .relay
+            .forward_rpc(None, &sess_rec.machine_id, worker_req)
+            .await;
+        self.forward_latencies_us
+            .lock()
+            .unwrap()
+            .push(dur.as_micros() as u64);
+
+        if resp.error.is_some() {
+            return resp;
+        }
+        let Some(res_val) = resp.result.clone() else {
+            return RpcResponse::err(
+                Some(req_id),
+                RpcError::from_kind(ErrorKind::Internal, "missing worker turn_start result"),
+            );
+        };
+
+        if let Ok(parsed) = serde_json::from_value::<AgentTurnStartResult>(res_val.clone()) {
+            self.agents.record_turn_started(
+                &sess_rec.machine_id,
+                &sess_rec.session_id,
+                &parsed.turn_id,
+            );
+        }
+
+        // Phase 3: Commit Hub idempotency key via `RecordIdempotencyOnly` (R1)
+        if let Some(idem) = idem_commit {
+            let _ = self
+                .storage
+                .execute_with_idempotency(
+                    StorageCommand::RecordIdempotencyOnly,
+                    Some(idem),
+                    Some(res_val.clone()),
+                )
+                .await;
+        }
+
+        RpcResponse::ok(req_id, res_val)
+    }
+
+    async fn handle_agent_turn_attach(
+        &self,
+        session: &SessionHandle,
+        ctx: &CallContext,
+        req_id: sheepcote_proto::rpc::RpcId,
+        params: AgentTurnAttachParams,
+    ) -> RpcResponse {
+        let sess_rec = match self.storage.get_agent_session(&params.session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        format!("agent session `{}` not found", params.session_id),
+                    ),
+                );
+            }
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+        if let Err(e) = self
+            .policy
+            .check_agent_session_owner(&ctx.principal, &sess_rec.owner_principal_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_machine_allowed(&ctx.principal, &sess_rec.machine_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_agent_profile_allowed(&ctx.principal, &sess_rec.profile_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+
+        let worker_payload = WorkerTurnAttachParams {
+            session_id: params.session_id,
+            turn_id: params.turn_id,
+            after_seq: params.after_seq,
+        };
+        let worker_req = RpcRequest::new(
+            req_id,
+            "agent._worker_turn_attach",
+            serde_json::to_value(&worker_payload).unwrap_or(Value::Null),
+        );
+        let (resp, dur) = self
+            .relay
+            .forward_rpc(Some(session), &sess_rec.machine_id, worker_req)
+            .await;
+        self.forward_latencies_us
+            .lock()
+            .unwrap()
+            .push(dur.as_micros() as u64);
+        resp
+    }
+
+    async fn handle_agent_turn_cancel(
+        &self,
+        ctx: &CallContext,
+        req_id: sheepcote_proto::rpc::RpcId,
+        params: AgentTurnCancelParams,
+    ) -> RpcResponse {
+        let sess_rec = match self.storage.get_agent_session(&params.session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        format!("agent session `{}` not found", params.session_id),
+                    ),
+                );
+            }
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+        if let Err(e) = self
+            .policy
+            .check_agent_session_owner(&ctx.principal, &sess_rec.owner_principal_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_machine_allowed(&ctx.principal, &sess_rec.machine_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+
+        let worker_payload = WorkerTurnCancelParams {
+            session_id: params.session_id,
+            turn_id: params.turn_id,
+            reason: params.reason,
+        };
+        let worker_req = RpcRequest::new(
+            req_id,
+            "agent._worker_turn_cancel",
+            serde_json::to_value(&worker_payload).unwrap_or(Value::Null),
+        );
+        let (resp, _) = self
+            .relay
+            .forward_rpc(None, &sess_rec.machine_id, worker_req)
+            .await;
+        resp
+    }
 }
 
 #[async_trait]
@@ -1288,7 +2018,7 @@ impl SessionHandler for HubRuntime {
             if let Ok(params) = parse_params::<EventsEmitParams>(&notif.params) {
                 if let Err(e) = self
                     .events
-                    .handle_emit(&session, &self.relay, params, trace_id.clone())
+                    .handle_emit(&session, &self.relay, &self.agents, params, trace_id.clone())
                     .await
                 {
                     self.audit.record(
@@ -1482,16 +2212,22 @@ impl HealthMetricsSource for HubRuntime {
 
 struct WorkerLifecycleGuard {
     terminals: TerminalService,
+    harness: HarnessManager,
     registry: SessionRegistry,
     upstream_session: Arc<Mutex<Option<SessionHandle>>>,
+    inbox_bridge_cancel: Arc<Mutex<Option<tokio_util::sync::CancellationToken>>>,
 }
 
 impl WorkerLifecycleGuard {
     fn shutdown_all(&self) {
+        if let Some(tok) = self.inbox_bridge_cancel.lock().unwrap().take() {
+            tok.cancel();
+        }
         if let Some(sess) = self.upstream_session.lock().unwrap().take() {
             sess.close();
         }
         self.registry.close_all();
+        self.harness.shutdown_sync();
         self.terminals.shutdown();
     }
 }
@@ -1525,11 +2261,13 @@ pub struct WorkerRuntime {
     pub sandbox: Arc<RwLock<WorkerLocalSandbox>>,
     pub filesystem: FilesystemService,
     pub terminals: TerminalService,
+    pub harness: HarnessManager,
     pub audit: AuditLogger,
     pub registry: SessionRegistry,
     epoch_id: String,
     reloader: Arc<RwLock<Option<Arc<dyn ConfigReloader>>>>,
     upstream_session: Arc<Mutex<Option<SessionHandle>>>,
+    inbox_bridge_cancel: Arc<Mutex<Option<tokio_util::sync::CancellationToken>>>,
     local_event_tx: tokio::sync::broadcast::Sender<EventEnvelope>,
     local_event_seq: Arc<std::sync::atomic::AtomicU64>,
     started_at: Instant,
@@ -1571,15 +2309,19 @@ impl WorkerRuntime {
             cfg.attach_backlog_limit_bytes()?,
             cfg.max_terminals_per_node,
         );
+        let harness = HarnessManager::new(machine_id.clone(), &cfg, Arc::clone(&sandbox));
         let audit = AuditLogger::spawn(&cfg.state_dir, "worker");
         let (local_event_tx, _) = tokio::sync::broadcast::channel(512);
         let epoch_id = format!("wep_{}", ulid::Ulid::new());
         let registry = SessionRegistry::new();
         let upstream_session = Arc::new(Mutex::new(None));
+        let inbox_bridge_cancel = Arc::new(Mutex::new(None));
         let lifecycle = Arc::new(WorkerLifecycleGuard {
             terminals: terminals.clone(),
+            harness: harness.clone(),
             registry: registry.clone(),
             upstream_session: Arc::clone(&upstream_session),
+            inbox_bridge_cancel: Arc::clone(&inbox_bridge_cancel),
         });
 
         let worker = Arc::new(Self {
@@ -1588,11 +2330,13 @@ impl WorkerRuntime {
             sandbox,
             filesystem,
             terminals,
+            harness,
             audit,
             registry,
             epoch_id: epoch_id.clone(),
             reloader: Arc::new(RwLock::new(None)),
             upstream_session,
+            inbox_bridge_cancel,
             local_event_tx,
             local_event_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             started_at: Instant::now(),
@@ -1601,11 +2345,11 @@ impl WorkerRuntime {
         });
         *worker.self_weak.write().unwrap() = Arc::downgrade(&worker);
 
-        // Wire WorkerEvent emission to BOTH upstream Hub tunnel (`events.emit`) AND local `--via` subscribers
+        // Wire unified WorkerEvent emission for BOTH TerminalService and HarnessManager
+        // to BOTH upstream Hub tunnel (`events.emit`) AND local `--via` subscribers!
         let w_weak = Arc::downgrade(&worker);
-        worker
-            .terminals
-            .set_event_callback(Arc::new(move |ev: WorkerEvent| {
+        let unified_event_cb: Arc<dyn Fn(WorkerEvent) + Send + Sync> =
+            Arc::new(move |ev: WorkerEvent| {
                 let Some(w) = w_weak.upgrade() else {
                     return;
                 };
@@ -1653,6 +2397,30 @@ impl WorkerRuntime {
                         exit_code,
                         signal,
                     },
+                    WorkerEvent::AgentSessionUpdated {
+                        session_id,
+                        native_session_id,
+                        resolved_cwd,
+                    } => EventPayload::AgentSessionChanged {
+                        machine_id: w.machine_id.clone(),
+                        session_id,
+                        profile_id: String::new(),
+                        state: AgentSessionState::Active,
+                        native_session_id: Some(native_session_id),
+                        resolved_cwd,
+                    },
+                    WorkerEvent::AgentTurnStateChanged {
+                        session_id,
+                        turn_id,
+                        state,
+                        stop_reason,
+                    } => EventPayload::AgentTurnStateChanged {
+                        machine_id: w.machine_id.clone(),
+                        session_id,
+                        turn_id,
+                        state,
+                        stop_reason,
+                    },
                 };
                 let _ = w.local_event_tx.send(EventEnvelope {
                     epoch_id: w.epoch_id.clone(),
@@ -1664,7 +2432,9 @@ impl WorkerRuntime {
                     trace_id: None,
                     payload,
                 });
-            }));
+            });
+        worker.terminals.set_event_callback(Arc::clone(&unified_event_cb));
+        worker.harness.set_event_callback(unified_event_cb);
 
         Ok(worker)
     }
@@ -1682,6 +2452,32 @@ impl WorkerRuntime {
 
     pub fn bind_upstream_session(&self, session: SessionHandle) {
         *self.upstream_session.lock().unwrap() = Some(session);
+    }
+
+    /// Starts (or restarts) Phase 3 `InboxBridge` loops for all enabled profiles on `session`.
+    pub fn start_inbox_bridges(&self, session: SessionHandle) {
+        let tok = tokio_util::sync::CancellationToken::new();
+        if let Some(prev) = self
+            .inbox_bridge_cancel
+            .lock()
+            .unwrap()
+            .replace(tok.clone())
+        {
+            prev.cancel();
+        }
+        let _ = spawn_inbox_bridges_for_session(
+            self.machine_id.clone(),
+            session,
+            self.harness.clone(),
+            Arc::clone(&self.sandbox),
+            tok,
+        );
+    }
+
+    pub fn stop_inbox_bridges(&self) {
+        if let Some(prev) = self.inbox_bridge_cancel.lock().unwrap().take() {
+            prev.cancel();
+        }
     }
 
     pub fn set_reloader(&self, reloader: Arc<dyn ConfigReloader>) {
@@ -1707,6 +2503,7 @@ impl WorkerRuntime {
             new_cfg.attach_backlog_limit_bytes()?,
             new_cfg.max_terminals_per_node,
         );
+        self.harness.update_config(&new_cfg);
         *self.config.write().unwrap() = new_cfg;
         Ok(vec![
             "worker.machine_allowed_roots".into(),
@@ -1716,6 +2513,7 @@ impl WorkerRuntime {
             "worker.vt_scrollback_bytes".into(),
             "worker.vt_kitty_image_storage_bytes".into(),
             "worker.max_terminals_per_node".into(),
+            "worker.agent_profiles".into(),
         ])
     }
 
@@ -1766,8 +2564,9 @@ impl WorkerRuntime {
                         )
                         .await;
 
-                    // 2) machine.register_tunnel with surviving active_terminal_ids
+                    // 2) machine.register_tunnel with surviving active_terminal_ids & active_turn_ids
                     let active_tids = self.terminals.active_terminal_ids();
+                    let active_turns = self.harness.active_turn_ids();
                     let _ = sess
                         .call_rpc(
                             "machine.register_tunnel",
@@ -1780,20 +2579,26 @@ impl WorkerRuntime {
                                     FeatureFlag::ExecStderrFrame
                                 ],
                                 "os": std::env::consts::OS,
-                                "active_terminal_ids": active_tids
+                                "active_terminal_ids": active_tids,
+                                "active_turn_ids": active_turns
                             }),
                         )
                         .await;
 
+                    // 3) Start enabled Phase 3 InboxBridge loops over this authenticated tunnel
+                    self.start_inbox_bridges(sess.clone());
+
                     // Wait for session close or shutdown
                     loop {
                         if sess.is_closed() || *shutdown.borrow() {
+                            self.stop_inbox_bridges();
                             sess.close();
                             break;
                         }
                         tokio::select! {
                             _ = shutdown.changed() => {
                                 if *shutdown.borrow() {
+                                    self.stop_inbox_bridges();
                                     sess.close();
                                     break;
                                 }
@@ -2044,9 +2849,55 @@ impl WorkerRuntime {
                 (_, Err(e)) => RpcResponse::err(Some(req.id), e),
             },
 
+            // ---- Internal Managed Agent Harness RPCs (`agent._worker_*`) ----
+            "agent._worker_profile_list" => ok_json(req.id, self.harness.profile_list().await),
+            "agent._worker_active_turns" => ok_json(req.id, self.harness.active_turns_result()),
+            "agent._worker_session_fork" => match parse_params(&req.params) {
+                Ok(p) => match self.harness.fork_session(p).await {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent._worker_session_close" => match parse_params(&req.params) {
+                Ok(p) => match self.harness.session_close(p).await {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent._worker_turn_start" => match parse_params(&req.params) {
+                Ok(p) => match self.harness.turn_start(p).await {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent._worker_turn_attach" => match (session, parse_params(&req.params)) {
+                (Some(s), Ok(p)) => match self.harness.turn_attach(s, p).await {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                (None, _) => RpcResponse::err(
+                    Some(req.id),
+                    RpcError::from_kind(ErrorKind::UnsupportedMode, "requires framed session"),
+                ),
+                (_, Err(e)) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent._worker_turn_cancel" => match parse_params(&req.params) {
+                Ok(p) => match self.harness.turn_cancel(p).await {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+
             // ---- Local events.subscribe (for `--via` Hub event bridge) ----
             "events.subscribe" => match session {
                 Some(s) => {
+                    let scopes = parse_params::<EventsSubscribeParams>(&req.params)
+                        .ok()
+                        .and_then(|p| p.scopes);
                     let ch = s.alloc_channel();
                     let mut brx = self.local_event_tx.subscribe();
                     let sess = s.clone();
@@ -2054,6 +2905,15 @@ impl WorkerRuntime {
                         while let Ok(env) = brx.recv().await {
                             if sess.is_closed() {
                                 break;
+                            }
+                            if let Some(ref wanted) = scopes {
+                                if !wanted.is_empty() {
+                                    if let Some(sc) = env.payload.scope() {
+                                        if !wanted.contains(&sc) {
+                                            continue;
+                                        }
+                                    }
+                                }
                             }
                             if let Ok(bytes) = serde_json::to_vec(&env) {
                                 if !sess.send_frame_paced(Frame::data(ch, bytes)).await {
@@ -2094,6 +2954,7 @@ impl WorkerRuntime {
         );
         resp
     }
+
 }
 
 #[async_trait]

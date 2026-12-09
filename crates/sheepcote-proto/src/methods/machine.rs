@@ -62,6 +62,8 @@ pub struct MachineRegisterTunnelParams {
     pub os: String,
     #[serde(default)]
     pub active_terminal_ids: Vec<String>,
+    #[serde(default)]
+    pub active_turn_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

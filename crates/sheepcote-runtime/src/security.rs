@@ -42,6 +42,14 @@ impl HubPolicyEngine {
         principal: &PrincipalRecord,
         method: &str,
     ) -> Result<(), RpcError> {
+        // Security red line (§8.1.2): internal Hub->Worker `agent._worker_*` methods MUST NEVER
+        // be callable from any external RPC channel, including `admin`.
+        if method.starts_with("agent._worker_") {
+            return Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                format!("internal method `{method}` cannot be invoked directly"),
+            ));
+        }
         if principal.is_admin() {
             return Ok(());
         }
@@ -152,6 +160,47 @@ impl HubPolicyEngine {
         }
     }
 
+    /// Checks whether `principal` is allowed to use `profile_id` (OQ-4).
+    /// - `admin` always allowed
+    /// - `None` (including legacy redb records) imposes no extra profile allowlist
+    /// - `Some(list)` requires `pattern_list_matches(list, profile_id)` (`Some([])` denies all)
+    pub fn check_agent_profile_allowed(
+        &self,
+        principal: &PrincipalRecord,
+        profile_id: &str,
+    ) -> Result<(), RpcError> {
+        if principal.is_admin() {
+            return Ok(());
+        }
+        match principal.allowed_agent_profiles.as_deref() {
+            None => Ok(()),
+            Some(list) if pattern_list_matches(list, profile_id) => Ok(()),
+            Some(_) => Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                format!(
+                    "principal `{}` is not authorized for agent profile `{profile_id}`",
+                    principal.id
+                ),
+            )),
+        }
+    }
+
+    /// Checks whether `principal` owns (or is admin for) a managed agent session.
+    pub fn check_agent_session_owner(
+        &self,
+        principal: &PrincipalRecord,
+        owner_principal_id: &str,
+    ) -> Result<(), RpcError> {
+        if principal.is_admin() || principal.id == owner_principal_id {
+            Ok(())
+        } else {
+            Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                "agent session belongs to another principal",
+            ))
+        }
+    }
+
     /// Checks message-level implicit read authorization for `store.get` / `store.stream_get_begin`
     /// when `msg_id` is provided: sender, target agent owner, or `allowed_pollers`.
     pub fn can_read_message_attachment(
@@ -171,19 +220,21 @@ impl HubPolicyEngine {
         false
     }
 
-    /// Multi-user `EventBus` visibility matrix (§C).
-    pub fn is_event_visible<FTerm, FAgent, FMsg>(
+    /// Multi-user `EventBus` visibility matrix (§C + §3.6 `lookup_session_owner`).
+    pub fn is_event_visible<FTerm, FAgent, FMsg, FSess>(
         &self,
         principal: &PrincipalRecord,
         payload: &EventPayload,
         lookup_terminal_owner: FTerm,
         lookup_agent: FAgent,
         lookup_msg: FMsg,
+        lookup_session_owner: FSess,
     ) -> bool
     where
         FTerm: Fn(&str, &str) -> Option<String>,
         FAgent: Fn(&str) -> Option<StoredAgentRecord>,
         FMsg: Fn(&str) -> Option<InboxMessage>,
+        FSess: Fn(&str) -> Option<String>,
     {
         if principal.is_admin() {
             return true;
@@ -225,6 +276,10 @@ impl HubPolicyEngine {
                 .is_some_and(|a| {
                     a.owner_principal_id == principal.id || self.can_send_to_agent(principal, &a)
                 }),
+            EventPayload::AgentSessionChanged { session_id, .. }
+            | EventPayload::AgentTurnStateChanged { session_id, .. } => {
+                lookup_session_owner(session_id).is_some_and(|owner| owner == principal.id)
+            }
             EventPayload::MachineConnectionChanged { machine_id, .. } => {
                 self.check_machine_allowed(principal, machine_id).is_ok()
             }
@@ -252,11 +307,20 @@ fn role_default_allows_method(roles: &[String], method: &str) -> bool {
                 }
             }
             "node" => {
+                // §8.1.1: `node` default agent.* is strictly limited to logical registry methods;
+                // managed session/turn/profile RPCs are denied by default.
                 let allowed = matches!(
                     method,
-                    "machine.register_tunnel" | "events.emit" | "events.subscribe" | "events.poll"
-                ) || method.starts_with("agent.")
-                    || method.starts_with("inbox.")
+                    "machine.register_tunnel"
+                        | "events.emit"
+                        | "events.subscribe"
+                        | "events.poll"
+                        | "agent.register"
+                        | "agent.unregister"
+                        | "agent.heartbeat"
+                        | "agent.get"
+                        | "agent.list"
+                ) || method.starts_with("inbox.")
                     || method.starts_with("store.");
                 if allowed {
                     return true;
@@ -289,15 +353,21 @@ fn match_namespace_access(
     if let Some(exact) = map.get(namespace) {
         return Some(*exact);
     }
+    // Protected `system:mcp` namespace (§8.1.3 / R6): never matched by bare wildcard `"*"`;
+    // non-admin principals require an explicit `system:mcp` entry.
+    let protected_system_mcp = namespace == "system:mcp" || namespace.starts_with("system:mcp/");
     // Longest matching trailing-* prefix wins
     let mut best: Option<(usize, NamespaceAccess)> = None;
     for (pat, access) in map {
         if pat == "*" {
-            if best.is_none() {
+            if !protected_system_mcp && best.is_none() {
                 best = Some((0, *access));
             }
         } else if let Some(prefix) = pat.strip_suffix('*') {
             if namespace.starts_with(prefix) {
+                if protected_system_mcp && !prefix.starts_with("system:mcp") {
+                    continue;
+                }
                 let len = prefix.len();
                 if best.is_none_or(|(b_len, _)| len >= b_len) {
                     best = Some((len, *access));

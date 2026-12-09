@@ -1,6 +1,919 @@
 {
   "components": {
     "schemas": {
+      "AgentTurnClientFrame": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Uplink client control frame sent on `agent.turn_attach` `Ch >= 1`.",
+        "oneOf": [
+          {
+            "properties": {
+              "allow": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "option_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "remember": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "request_id": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "permission_response"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "request_id",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "cancel"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "AgentTurnClientFrame"
+      },
+      "AgentTurnStreamEnvelope": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "AgentConfigOption": {
+            "description": "ACP-negotiated config option (e.g. `model`, `thought_level`, `mode`).",
+            "properties": {
+              "category": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "current_value": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "options": {
+                "default": [],
+                "items": {
+                  "$ref": "#/definitions/AgentConfigOptionValue"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_value",
+              "id",
+              "name"
+            ],
+            "type": "object"
+          },
+          "AgentConfigOptionValue": {
+            "description": "ACP-negotiated config option value.",
+            "properties": {
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "value"
+            ],
+            "type": "object"
+          },
+          "AgentHarnessCapabilities": {
+            "description": "Capabilities reported by a Harness backend / ACP agent.",
+            "properties": {
+              "supports_fork": {
+                "default": false,
+                "type": "boolean"
+              },
+              "supports_http_mcp": {
+                "default": false,
+                "type": "boolean"
+              },
+              "supports_image_prompt": {
+                "default": false,
+                "type": "boolean"
+              },
+              "supports_interactive_permission": {
+                "default": false,
+                "type": "boolean"
+              },
+              "supports_load": {
+                "default": false,
+                "type": "boolean"
+              },
+              "supports_resource_link": {
+                "default": false,
+                "type": "boolean"
+              },
+              "supports_resume": {
+                "default": false,
+                "type": "boolean"
+              },
+              "supports_sessions": {
+                "default": false,
+                "type": "boolean"
+              },
+              "supports_streaming_delta": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "AgentModeOption": {
+            "description": "ACP-negotiated mode option metadata.",
+            "properties": {
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "type": "object"
+          },
+          "AgentModeState": {
+            "description": "ACP-negotiated mode state.",
+            "properties": {
+              "available_modes": {
+                "default": [],
+                "items": {
+                  "$ref": "#/definitions/AgentModeOption"
+                },
+                "type": "array"
+              },
+              "current_mode_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "current_mode_id"
+            ],
+            "type": "object"
+          },
+          "AgentModelOption": {
+            "description": "ACP-negotiated model option metadata.",
+            "properties": {
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "model_id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "model_id",
+              "name"
+            ],
+            "type": "object"
+          },
+          "AgentModelState": {
+            "description": "ACP-negotiated model state.",
+            "properties": {
+              "available_models": {
+                "default": [],
+                "items": {
+                  "$ref": "#/definitions/AgentModelOption"
+                },
+                "type": "array"
+              },
+              "current_model_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "current_model_id"
+            ],
+            "type": "object"
+          },
+          "AgentPermissionOption": {
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "option_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name",
+              "option_id"
+            ],
+            "type": "object"
+          },
+          "AgentPlanEntry": {
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "priority": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "content",
+              "status"
+            ],
+            "type": "object"
+          },
+          "AgentRefusedAction": {
+            "properties": {
+              "kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "tool_call_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "reason",
+              "title"
+            ],
+            "type": "object"
+          },
+          "AgentToolCallLocation": {
+            "properties": {
+              "line": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "AgentTurnPhase": {
+            "enum": [
+              "spawning",
+              "initializing",
+              "resuming",
+              "connecting_tools",
+              "waiting"
+            ],
+            "type": "string"
+          },
+          "AgentTurnStreamEvent": {
+            "description": "Downlink structured turn event carried 1-per-frame on `agent.turn_attach` `Ch >= 1`.",
+            "oneOf": [
+              {
+                "properties": {
+                  "dropped_before_seq": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "type": {
+                    "enum": [
+                      "events_truncated"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "dropped_before_seq",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "detail": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "phase": {
+                    "$ref": "#/definitions/AgentTurnPhase"
+                  },
+                  "type": {
+                    "enum": [
+                      "phase_changed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "phase",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "capabilities": {
+                    "$ref": "#/definitions/AgentHarnessCapabilities"
+                  },
+                  "config_options": {
+                    "default": [],
+                    "items": {
+                      "$ref": "#/definitions/AgentConfigOption"
+                    },
+                    "type": "array"
+                  },
+                  "models": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/definitions/AgentModelState"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "modes": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/definitions/AgentModeState"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "native_session_id": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "session_bound"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "capabilities",
+                  "native_session_id",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "text": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "text_delta"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "text",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "text": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "thought_delta"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "text",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "diff": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "input_summary": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "locations": {
+                    "default": [],
+                    "items": {
+                      "$ref": "#/definitions/AgentToolCallLocation"
+                    },
+                    "type": "array"
+                  },
+                  "original_bytes": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "output_summary": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "status": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "tool_call_id": {
+                    "type": "string"
+                  },
+                  "truncated": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "type": {
+                    "enum": [
+                      "tool_call"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "title",
+                  "tool_call_id",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "entries": {
+                    "items": {
+                      "$ref": "#/definitions/AgentPlanEntry"
+                    },
+                    "type": "array"
+                  },
+                  "type": {
+                    "enum": [
+                      "plan_updated"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "entries",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "locations": {
+                    "default": [],
+                    "items": {
+                      "$ref": "#/definitions/AgentToolCallLocation"
+                    },
+                    "type": "array"
+                  },
+                  "options": {
+                    "default": [],
+                    "items": {
+                      "$ref": "#/definitions/AgentPermissionOption"
+                    },
+                    "type": "array"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "tool_call_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "type": {
+                    "enum": [
+                      "permission_requested"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "request_id",
+                  "title",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "decided_by": {
+                    "type": "string"
+                  },
+                  "decision": {
+                    "type": "string"
+                  },
+                  "option_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "permission_resolved"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "decided_by",
+                  "decision",
+                  "request_id",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cache_read_tokens": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "cache_write_tokens": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "context_size": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "context_used": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "cost_usd": {
+                    "format": "double",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "input_tokens": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "output_tokens": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "type": {
+                    "enum": [
+                      "usage_reported"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "config_options": {
+                    "default": [],
+                    "items": {
+                      "$ref": "#/definitions/AgentConfigOption"
+                    },
+                    "type": "array"
+                  },
+                  "models": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/definitions/AgentModelState"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "modes": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/definitions/AgentModeState"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "type": {
+                    "enum": [
+                      "config_updated"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "message": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "warning"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "message",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "duration_ms": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "final_text": {
+                    "type": "string"
+                  },
+                  "final_text_truncated": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "native_session_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "refused_actions": {
+                    "default": [],
+                    "items": {
+                      "$ref": "#/definitions/AgentRefusedAction"
+                    },
+                    "type": "array"
+                  },
+                  "stop_reason": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "turn_completed"
+                    ],
+                    "type": "string"
+                  },
+                  "usage": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/definitions/AgentUsageInfo"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "duration_ms",
+                  "final_text",
+                  "stop_reason",
+                  "type"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "AgentUsageInfo": {
+            "properties": {
+              "cache_read_tokens": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cache_write_tokens": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "context_size": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "context_used": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cost_usd": {
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "input_tokens": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "output_tokens": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "description": "Sequenced downlink envelope sent on `agent.turn_attach` `Ch >= 1`.",
+        "properties": {
+          "event": {
+            "$ref": "#/definitions/AgentTurnStreamEvent"
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "timestamp_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "event",
+          "seq",
+          "timestamp_ms"
+        ],
+        "title": "AgentTurnStreamEnvelope",
+        "type": "object"
+      },
       "ErrorKind": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "description": "Open semantic error kind (known values: invalid_params, internal, not_found, unauthorized, forbidden, conflict, blocked, busy, unavailable, unsupported_mode, quota_exceeded, rate_limited; forward-compatible with unknown strings).",
@@ -15,6 +928,25 @@
             "enum": [
               "online",
               "offline"
+            ],
+            "type": "string"
+          },
+          "AgentSessionState": {
+            "description": "Managed agent session lifecycle state.",
+            "enum": [
+              "active",
+              "closed"
+            ],
+            "type": "string"
+          },
+          "AgentTurnState": {
+            "description": "Managed agent turn lifecycle state.",
+            "enum": [
+              "running",
+              "waiting_permission",
+              "completed",
+              "cancelled",
+              "failed"
             ],
             "type": "string"
           },
@@ -145,6 +1077,84 @@
                   "agent_id",
                   "kind",
                   "presence"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "agent_session_changed"
+                    ],
+                    "type": "string"
+                  },
+                  "machine_id": {
+                    "type": "string"
+                  },
+                  "native_session_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "profile_id": {
+                    "type": "string"
+                  },
+                  "resolved_cwd": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "session_id": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "$ref": "#/definitions/AgentSessionState"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine_id",
+                  "profile_id",
+                  "session_id",
+                  "state"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "agent_turn_state_changed"
+                    ],
+                    "type": "string"
+                  },
+                  "machine_id": {
+                    "type": "string"
+                  },
+                  "session_id": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "$ref": "#/definitions/AgentTurnState"
+                  },
+                  "stop_reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "turn_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine_id",
+                  "session_id",
+                  "state",
+                  "turn_id"
                 ],
                 "type": "object"
               },
@@ -442,6 +1452,25 @@
             ],
             "type": "string"
           },
+          "AgentSessionState": {
+            "description": "Managed agent session lifecycle state.",
+            "enum": [
+              "active",
+              "closed"
+            ],
+            "type": "string"
+          },
+          "AgentTurnState": {
+            "description": "Managed agent turn lifecycle state.",
+            "enum": [
+              "running",
+              "waiting_permission",
+              "completed",
+              "cancelled",
+              "failed"
+            ],
+            "type": "string"
+          },
           "EventScope": {
             "description": "Top-level event subscription scopes (at most 5).",
             "enum": [
@@ -636,6 +1665,84 @@
               "agent_id",
               "kind",
               "presence"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "agent_session_changed"
+                ],
+                "type": "string"
+              },
+              "machine_id": {
+                "type": "string"
+              },
+              "native_session_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "profile_id": {
+                "type": "string"
+              },
+              "resolved_cwd": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/definitions/AgentSessionState"
+              }
+            },
+            "required": [
+              "kind",
+              "machine_id",
+              "profile_id",
+              "session_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "agent_turn_state_changed"
+                ],
+                "type": "string"
+              },
+              "machine_id": {
+                "type": "string"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/definitions/AgentTurnState"
+              },
+              "stop_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "turn_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "machine_id",
+              "session_id",
+              "state",
+              "turn_id"
             ],
             "type": "object"
           },
@@ -1300,6 +2407,15 @@
               "PrincipalRecord": {
                 "description": "Authoritative application-level principal record (roles: `admin`, `member`, `node`).",
                 "properties": {
+                  "allowed_agent_profiles": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
                   "allowed_machines": {
                     "default": [],
                     "items": {
@@ -1564,6 +2680,15 @@
             "PrincipalRecord": {
               "description": "Authoritative application-level principal record (roles: `admin`, `member`, `node`).",
               "properties": {
+                "allowed_agent_profiles": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
                 "allowed_machines": {
                   "default": [],
                   "items": {
@@ -6126,6 +7251,1796 @@
           "message": "not_found"
         },
         {
+          "code": -32007,
+          "data": {
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "agent.profile_list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "machine": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "title": "AgentProfileListParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "AgentAccessLevel": {
+              "description": "Access level for a managed agent session or turn (clamped by worker `profile.max_access`).",
+              "enum": [
+                "read_only",
+                "workspace",
+                "full"
+              ],
+              "type": "string"
+            },
+            "AgentHarnessCapabilities": {
+              "description": "Capabilities reported by a Harness backend / ACP agent.",
+              "properties": {
+                "supports_fork": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "supports_http_mcp": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "supports_image_prompt": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "supports_interactive_permission": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "supports_load": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "supports_resource_link": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "supports_resume": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "supports_sessions": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "supports_streaming_delta": {
+                  "default": false,
+                  "type": "boolean"
+                }
+              },
+              "type": "object"
+            },
+            "AgentProfileInfo": {
+              "description": "Worker-reported Agent Profile metadata (never contains credentials or sensitive env).",
+              "properties": {
+                "available": {
+                  "type": "boolean"
+                },
+                "capabilities": {
+                  "$ref": "#/definitions/AgentHarnessCapabilities"
+                },
+                "default_model": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "max_access": {
+                  "$ref": "#/definitions/AgentAccessLevel"
+                },
+                "mcp_refs": {
+                  "default": [],
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "preset": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "profile_id": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "available",
+                "capabilities",
+                "kind",
+                "max_access",
+                "profile_id"
+              ],
+              "type": "object"
+            }
+          },
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/definitions/AgentProfileInfo"
+              },
+              "type": "array"
+            },
+            "machine_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "items",
+            "machine_id"
+          ],
+          "title": "AgentProfileListResult",
+          "type": "object"
+        }
+      },
+      "summary": "List configured managed agent profiles and probed capabilities on a target machine",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32004,
+          "data": {
+            "retryable": false
+          },
+          "message": "conflict"
+        },
+        {
+          "code": -32006,
+          "data": {
+            "retryable": true
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "retryable": true
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "agent.session_open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "AgentAccessLevel": {
+                "description": "Access level for a managed agent session or turn (clamped by worker `profile.max_access`).",
+                "enum": [
+                  "read_only",
+                  "workspace",
+                  "full"
+                ],
+                "type": "string"
+              }
+            },
+            "properties": {
+              "access": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/AgentAccessLevel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "bound_agent_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "cwd": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "extra_dirs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "labels": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "machine": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "native_session_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "profile_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "profile_id"
+            ],
+            "title": "AgentSessionOpenParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "AgentAccessLevel": {
+              "description": "Access level for a managed agent session or turn (clamped by worker `profile.max_access`).",
+              "enum": [
+                "read_only",
+                "workspace",
+                "full"
+              ],
+              "type": "string"
+            },
+            "AgentSessionState": {
+              "description": "Managed agent session lifecycle state.",
+              "enum": [
+                "active",
+                "closed"
+              ],
+              "type": "string"
+            },
+            "AgentTurnState": {
+              "description": "Managed agent turn lifecycle state.",
+              "enum": [
+                "running",
+                "waiting_permission",
+                "completed",
+                "cancelled",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          "description": "Hub-persisted managed agent session record with transient in-memory turn overlay fields.",
+          "properties": {
+            "access": {
+              "$ref": "#/definitions/AgentAccessLevel"
+            },
+            "active_turn_id": {
+              "description": "In-memory Hub overlay fields (never persisted to redb).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "active_turn_state": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AgentTurnState"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_agent_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "created_at_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "extra_dirs": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "forked_from_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "last_turn_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "machine_id": {
+              "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "native_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "owner_principal_id": {
+              "type": "string"
+            },
+            "profile_id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/definitions/AgentSessionState"
+            },
+            "updated_at_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "access",
+            "created_at_ms",
+            "machine_id",
+            "owner_principal_id",
+            "profile_id",
+            "session_id",
+            "state",
+            "updated_at_ms"
+          ],
+          "title": "AgentSessionRecord",
+          "type": "object"
+        }
+      },
+      "summary": "Create a managed agent session record on Hub (deferred process launch)",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32004,
+          "data": {
+            "retryable": false
+          },
+          "message": "conflict"
+        },
+        {
+          "code": -32006,
+          "data": {
+            "retryable": true
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32008,
+          "data": {
+            "retryable": false
+          },
+          "message": "unsupported_mode"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "retryable": true
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "retryable": true
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "agent.session_fork",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "AgentAccessLevel": {
+                "description": "Access level for a managed agent session or turn (clamped by worker `profile.max_access`).",
+                "enum": [
+                  "read_only",
+                  "workspace",
+                  "full"
+                ],
+                "type": "string"
+              }
+            },
+            "properties": {
+              "access": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/AgentAccessLevel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "from_session_id": {
+                "type": "string"
+              },
+              "labels": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "from_session_id"
+            ],
+            "title": "AgentSessionForkParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "AgentAccessLevel": {
+              "description": "Access level for a managed agent session or turn (clamped by worker `profile.max_access`).",
+              "enum": [
+                "read_only",
+                "workspace",
+                "full"
+              ],
+              "type": "string"
+            },
+            "AgentSessionState": {
+              "description": "Managed agent session lifecycle state.",
+              "enum": [
+                "active",
+                "closed"
+              ],
+              "type": "string"
+            },
+            "AgentTurnState": {
+              "description": "Managed agent turn lifecycle state.",
+              "enum": [
+                "running",
+                "waiting_permission",
+                "completed",
+                "cancelled",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          "description": "Hub-persisted managed agent session record with transient in-memory turn overlay fields.",
+          "properties": {
+            "access": {
+              "$ref": "#/definitions/AgentAccessLevel"
+            },
+            "active_turn_id": {
+              "description": "In-memory Hub overlay fields (never persisted to redb).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "active_turn_state": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AgentTurnState"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_agent_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "created_at_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "extra_dirs": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "forked_from_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "last_turn_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "machine_id": {
+              "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "native_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "owner_principal_id": {
+              "type": "string"
+            },
+            "profile_id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/definitions/AgentSessionState"
+            },
+            "updated_at_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "access",
+            "created_at_ms",
+            "machine_id",
+            "owner_principal_id",
+            "profile_id",
+            "session_id",
+            "state",
+            "updated_at_ms"
+          ],
+          "title": "AgentSessionRecord",
+          "type": "object"
+        }
+      },
+      "summary": "Fork an existing managed agent session immediately on Worker via ACP session/fork",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "retryable": true
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "agent.session_get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_id"
+            ],
+            "title": "AgentSessionGetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "AgentAccessLevel": {
+              "description": "Access level for a managed agent session or turn (clamped by worker `profile.max_access`).",
+              "enum": [
+                "read_only",
+                "workspace",
+                "full"
+              ],
+              "type": "string"
+            },
+            "AgentSessionState": {
+              "description": "Managed agent session lifecycle state.",
+              "enum": [
+                "active",
+                "closed"
+              ],
+              "type": "string"
+            },
+            "AgentTurnState": {
+              "description": "Managed agent turn lifecycle state.",
+              "enum": [
+                "running",
+                "waiting_permission",
+                "completed",
+                "cancelled",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          "description": "Hub-persisted managed agent session record with transient in-memory turn overlay fields.",
+          "properties": {
+            "access": {
+              "$ref": "#/definitions/AgentAccessLevel"
+            },
+            "active_turn_id": {
+              "description": "In-memory Hub overlay fields (never persisted to redb).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "active_turn_state": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AgentTurnState"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_agent_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "created_at_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "extra_dirs": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "forked_from_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "last_turn_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "machine_id": {
+              "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "native_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "owner_principal_id": {
+              "type": "string"
+            },
+            "profile_id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/definitions/AgentSessionState"
+            },
+            "updated_at_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "access",
+            "created_at_ms",
+            "machine_id",
+            "owner_principal_id",
+            "profile_id",
+            "session_id",
+            "state",
+            "updated_at_ms"
+          ],
+          "title": "AgentSessionRecord",
+          "type": "object"
+        }
+      },
+      "summary": "Retrieve a managed agent session record with live active turn summary",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "retryable": true
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "agent.session_list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "AgentSessionState": {
+                "description": "Managed agent session lifecycle state.",
+                "enum": [
+                  "active",
+                  "closed"
+                ],
+                "type": "string"
+              }
+            },
+            "properties": {
+              "bound_agent_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "cursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "machine_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "profile_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/AgentSessionState"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "title": "AgentSessionListParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "AgentAccessLevel": {
+              "description": "Access level for a managed agent session or turn (clamped by worker `profile.max_access`).",
+              "enum": [
+                "read_only",
+                "workspace",
+                "full"
+              ],
+              "type": "string"
+            },
+            "AgentSessionRecord": {
+              "description": "Hub-persisted managed agent session record with transient in-memory turn overlay fields.",
+              "properties": {
+                "access": {
+                  "$ref": "#/definitions/AgentAccessLevel"
+                },
+                "active_turn_id": {
+                  "description": "In-memory Hub overlay fields (never persisted to redb).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "active_turn_state": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/AgentTurnState"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "bound_agent_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "created_at_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "extra_dirs": {
+                  "default": [],
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "forked_from_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "labels": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "default": {},
+                  "type": "object"
+                },
+                "last_turn_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "machine_id": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "native_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "owner_principal_id": {
+                  "type": "string"
+                },
+                "profile_id": {
+                  "type": "string"
+                },
+                "session_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "$ref": "#/definitions/AgentSessionState"
+                },
+                "updated_at_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "access",
+                "created_at_ms",
+                "machine_id",
+                "owner_principal_id",
+                "profile_id",
+                "session_id",
+                "state",
+                "updated_at_ms"
+              ],
+              "type": "object"
+            },
+            "AgentSessionState": {
+              "description": "Managed agent session lifecycle state.",
+              "enum": [
+                "active",
+                "closed"
+              ],
+              "type": "string"
+            },
+            "AgentTurnState": {
+              "description": "Managed agent turn lifecycle state.",
+              "enum": [
+                "running",
+                "waiting_permission",
+                "completed",
+                "cancelled",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/definitions/AgentSessionRecord"
+              },
+              "type": "array"
+            },
+            "next_cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "items"
+          ],
+          "title": "AgentSessionListResult",
+          "type": "object"
+        }
+      },
+      "summary": "List managed agent sessions visible to the caller with cursor pagination",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "retryable": true
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "agent.session_close",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_id"
+            ],
+            "title": "AgentSessionCloseParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "closed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "closed"
+          ],
+          "title": "AgentSessionCloseResult",
+          "type": "object"
+        }
+      },
+      "summary": "Close a managed agent session and release Worker process pool & turn buffers",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32004,
+          "data": {
+            "retryable": false
+          },
+          "message": "conflict"
+        },
+        {
+          "code": -32006,
+          "data": {
+            "retryable": true
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "retryable": true
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "retryable": true
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "agent.turn_start",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "AgentAccessLevel": {
+                "description": "Access level for a managed agent session or turn (clamped by worker `profile.max_access`).",
+                "enum": [
+                  "read_only",
+                  "workspace",
+                  "full"
+                ],
+                "type": "string"
+              },
+              "AgentPromptBlock": {
+                "description": "Prompt content block for `agent.turn_start`.",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "text": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "enum": [
+                          "text"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "text",
+                      "type"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "mime_type": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "name": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "enum": [
+                          "local_file"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "path",
+                      "type"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "ApprovalMode": {
+                "description": "Permission approval mode for agent tool/action requests.",
+                "oneOf": [
+                  {
+                    "description": "Headless automatic policy decision based on `access` level.",
+                    "enum": [
+                      "policy"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "description": "Forward all permission prompts to the active `turn_attach` client (timeout denies).",
+                    "enum": [
+                      "interactive"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "description": "Default: SandboxGuard + auto-allow narrow read/search inside allowed roots, interactive otherwise.",
+                    "enum": [
+                      "hybrid"
+                    ],
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "properties": {
+              "access": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/AgentAccessLevel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "approval_mode": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/ApprovalMode"
+                  }
+                ],
+                "default": "hybrid"
+              },
+              "config_overrides": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mode": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "permission_timeout_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "prompt": {
+                "items": {
+                  "$ref": "#/definitions/AgentPromptBlock"
+                },
+                "type": "array"
+              },
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "prompt",
+              "session_id"
+            ],
+            "title": "AgentTurnStartParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "AgentTurnState": {
+              "description": "Managed agent turn lifecycle state.",
+              "enum": [
+                "running",
+                "waiting_permission",
+                "completed",
+                "cancelled",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          "properties": {
+            "session_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/definitions/AgentTurnState"
+            },
+            "turn_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "session_id",
+            "state",
+            "turn_id"
+          ],
+          "title": "AgentTurnStartResult",
+          "type": "object"
+        }
+      },
+      "summary": "Submit an asynchronous agent turn prompt on Worker (idempotent, non-blocking)",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32008,
+          "data": {
+            "retryable": false
+          },
+          "message": "unsupported_mode"
+        },
+        {
+          "code": -32006,
+          "data": {
+            "retryable": true
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "agent.turn_attach",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "after_seq": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "turn_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_id",
+              "turn_id"
+            ],
+            "title": "AgentTurnAttachParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "AgentTurnState": {
+              "description": "Managed agent turn lifecycle state.",
+              "enum": [
+                "running",
+                "waiting_permission",
+                "completed",
+                "cancelled",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          "properties": {
+            "channel": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/definitions/AgentTurnState"
+            },
+            "turn_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "channel",
+            "session_id",
+            "state",
+            "turn_id"
+          ],
+          "title": "AgentTurnAttachResult",
+          "type": "object"
+        }
+      },
+      "summary": "Attach a reconnectable bidirectional framed Ch >= 1 stream to an agent turn",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "agent.turn_cancel",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "turn_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_id",
+              "turn_id"
+            ],
+            "title": "AgentTurnCancelParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "properties": {
+            "cancelled": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cancelled"
+          ],
+          "title": "AgentTurnCancelResult",
+          "type": "object"
+        }
+      },
+      "summary": "Request graceful cancellation of an active agent turn",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
           "code": -32004,
           "data": {
             "retryable": false
@@ -8068,6 +10983,25 @@
               ],
               "type": "string"
             },
+            "AgentSessionState": {
+              "description": "Managed agent session lifecycle state.",
+              "enum": [
+                "active",
+                "closed"
+              ],
+              "type": "string"
+            },
+            "AgentTurnState": {
+              "description": "Managed agent turn lifecycle state.",
+              "enum": [
+                "running",
+                "waiting_permission",
+                "completed",
+                "cancelled",
+                "failed"
+              ],
+              "type": "string"
+            },
             "EventCursor": {
               "description": "Event stream cursor bound to an in-memory Hub boot `epoch_id`.",
               "properties": {
@@ -8247,6 +11181,84 @@
                     "agent_id",
                     "kind",
                     "presence"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "agent_session_changed"
+                      ],
+                      "type": "string"
+                    },
+                    "machine_id": {
+                      "type": "string"
+                    },
+                    "native_session_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "profile_id": {
+                      "type": "string"
+                    },
+                    "resolved_cwd": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "session_id": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "$ref": "#/definitions/AgentSessionState"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "machine_id",
+                    "profile_id",
+                    "session_id",
+                    "state"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "agent_turn_state_changed"
+                      ],
+                      "type": "string"
+                    },
+                    "machine_id": {
+                      "type": "string"
+                    },
+                    "session_id": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "$ref": "#/definitions/AgentTurnState"
+                    },
+                    "stop_reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "turn_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "machine_id",
+                    "session_id",
+                    "state",
+                    "turn_id"
                   ],
                   "type": "object"
                 },
@@ -8554,6 +11566,17 @@
           "schema": {
             "$schema": "http://json-schema.org/draft-07/schema#",
             "definitions": {
+              "AgentTurnState": {
+                "description": "Managed agent turn lifecycle state.",
+                "enum": [
+                  "running",
+                  "waiting_permission",
+                  "completed",
+                  "cancelled",
+                  "failed"
+                ],
+                "type": "string"
+              },
               "TerminalForeground": {
                 "description": "Live foreground process snapshot of a managed PTY terminal.",
                 "properties": {
@@ -8685,6 +11708,66 @@
                     "required": [
                       "kind",
                       "terminal_id"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "agent_session_updated"
+                        ],
+                        "type": "string"
+                      },
+                      "native_session_id": {
+                        "type": "string"
+                      },
+                      "resolved_cwd": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "session_id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "native_session_id",
+                      "session_id"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "agent_turn_state_changed"
+                        ],
+                        "type": "string"
+                      },
+                      "session_id": {
+                        "type": "string"
+                      },
+                      "state": {
+                        "$ref": "#/definitions/AgentTurnState"
+                      },
+                      "stop_reason": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "turn_id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "session_id",
+                      "state",
+                      "turn_id"
                     ],
                     "type": "object"
                   }
@@ -9091,6 +12174,13 @@
             },
             "properties": {
               "active_terminal_ids": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "active_turn_ids": {
                 "default": [],
                 "items": {
                   "type": "string"

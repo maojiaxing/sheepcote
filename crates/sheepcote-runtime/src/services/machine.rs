@@ -5,6 +5,7 @@
 
 use crate::hub_relay::{ConnectedMachine, HubRelay};
 use crate::security::{HubPolicyEngine, WorkerLocalSandbox};
+use crate::services::agent::AgentService;
 use crate::services::events::EventBus;
 use crate::session::{SessionHandle, SessionHandler, SessionRegistry};
 use base64::Engine;
@@ -14,7 +15,7 @@ use sheepcote_proto::methods::{
     EventPayload, FeatureFlag, MachineAddParams, MachineExecParams, MachineExecResult,
     MachineExecStreamParams, MachineExecStreamResult, MachineListResult, MachineRecord,
     MachineRegisterTunnelParams, MachineRegisterTunnelResult, MachineRemoveParams,
-    MachineRemoveResult, MAX_EXEC_CAPTURE_BYTES,
+    MachineRemoveResult, WorkerEvent, MAX_EXEC_CAPTURE_BYTES,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use sheepcote_storage::{
@@ -37,6 +38,7 @@ pub async fn hub_machine_add(
     handler: Arc<dyn SessionHandler>,
     registry: SessionRegistry,
     events: EventBus,
+    agents: AgentService,
     params: MachineAddParams,
     idempotency: Option<IdempotencyCommit>,
 ) -> Result<MachineRecord, RpcError> {
@@ -87,12 +89,14 @@ pub async fn hub_machine_add(
             handler,
             registry,
             events,
+            agents,
         );
     }
 
     Ok(public)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_via_machine_supervisor(
     stored: StoredMachineRecord,
     storage: StorageHandle,
@@ -101,11 +105,13 @@ pub fn spawn_via_machine_supervisor(
     handler: Arc<dyn SessionHandler>,
     registry: SessionRegistry,
     events: EventBus,
+    agents: AgentService,
 ) {
     let on_connected: Arc<dyn Fn(String, SessionHandle) + Send + Sync> =
         Arc::new(move |mid: String, sess: SessionHandle| {
             let st = storage.clone();
             let ev = events.clone();
+            let ag = agents.clone();
             tokio::spawn(async move {
                 // Reconcile active terminals on the remote --via node
                 if let Ok(resp) = sess.call_rpc("terminal.list", serde_json::json!({})).await {
@@ -130,6 +136,19 @@ pub fn spawn_via_machine_supervisor(
                             .await;
                     }
                 }
+                // Reconcile active agent turns on the remote --via node (R4)
+                if let Ok(resp) = sess
+                    .call_rpc("agent._worker_active_turns", serde_json::json!({}))
+                    .await
+                {
+                    if let Some(live_ids) = resp
+                        .result
+                        .and_then(|v| v.get("active_turn_ids").cloned())
+                        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+                    {
+                        ag.reconcile_machine_active_turns(&mid, &live_ids);
+                    }
+                }
                 ev.publish(
                     EventPayload::MachineConnectionChanged {
                         machine_id: mid.clone(),
@@ -137,11 +156,11 @@ pub fn spawn_via_machine_supervisor(
                     },
                     None,
                 );
-                // Subscribe to remote terminal events and bridge them into Hub EventBus
+                // Subscribe to remote terminal + agent events and route through unified `apply_worker_event` (R4)
                 if let Ok(sub) = sess
                     .call_rpc(
                         "events.subscribe",
-                        serde_json::json!({ "scopes": ["terminal"] }),
+                        serde_json::json!({ "scopes": ["terminal", "agent"] }),
                     )
                     .await
                 {
@@ -156,7 +175,10 @@ pub fn spawn_via_machine_supervisor(
                                     sheepcote_proto::methods::EventEnvelope,
                                 >(&frame.payload)
                                 {
-                                    ev.publish(env.payload, env.trace_id);
+                                    if let Some(worker_ev) = payload_to_worker_event(env.payload) {
+                                        ev.apply_worker_event(&ag, mid.clone(), worker_ev, env.trace_id)
+                                            .await;
+                                    }
                                 }
                                 sess.send_credit(ch as u32, frame.payload.len() as u32);
                             } else if frame.kind == FrameKind::Close {
@@ -269,12 +291,14 @@ pub fn hub_machine_list(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn hub_register_tunnel(
     session: &SessionHandle,
     storage: &StorageHandle,
     relay: &HubRelay,
     policy: &HubPolicyEngine,
     events: &EventBus,
+    agents: &AgentService,
     params: MachineRegisterTunnelParams,
     trace_id: Option<String>,
 ) -> Result<MachineRegisterTunnelResult, RpcError> {
@@ -306,6 +330,9 @@ pub async fn hub_register_tunnel(
         _ => Vec::new(),
     };
 
+    // Reconcile active agent turns on tunnel reconnect / worker restart (R4)
+    agents.reconcile_machine_active_turns(&params.machine_id, &params.active_turn_ids);
+
     events.publish(
         EventPayload::MachineConnectionChanged {
             machine_id: params.machine_id,
@@ -318,6 +345,62 @@ pub async fn hub_register_tunnel(
         registered: true,
         pruned_terminal_ids: pruned,
     })
+}
+
+fn payload_to_worker_event(payload: EventPayload) -> Option<WorkerEvent> {
+    match payload {
+        EventPayload::TerminalStatusChanged {
+            terminal_id,
+            status,
+            turn,
+            ..
+        } => Some(WorkerEvent::TerminalStatusChanged {
+            terminal_id,
+            status,
+            turn,
+        }),
+        EventPayload::TerminalForegroundChanged {
+            terminal_id,
+            foreground,
+            ..
+        } => Some(WorkerEvent::TerminalForegroundChanged {
+            terminal_id,
+            foreground,
+        }),
+        EventPayload::TerminalExited {
+            terminal_id,
+            exit_code,
+            signal,
+            ..
+        } => Some(WorkerEvent::TerminalExited {
+            terminal_id,
+            exit_code,
+            signal,
+        }),
+        EventPayload::AgentSessionChanged {
+            session_id,
+            native_session_id,
+            resolved_cwd,
+            ..
+        } => native_session_id.map(|nsid| WorkerEvent::AgentSessionUpdated {
+            session_id,
+            native_session_id: nsid,
+            resolved_cwd,
+        }),
+        EventPayload::AgentTurnStateChanged {
+            session_id,
+            turn_id,
+            state,
+            stop_reason,
+            ..
+        } => Some(WorkerEvent::AgentTurnStateChanged {
+            session_id,
+            turn_id,
+            state,
+            stop_reason,
+        }),
+        _ => None,
+    }
 }
 
 // ---- Worker-side Execution (`machine.exec` / `machine.exec_stream`) ----

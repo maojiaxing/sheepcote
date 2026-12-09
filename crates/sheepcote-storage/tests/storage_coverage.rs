@@ -32,6 +32,7 @@ async fn full_storage_commands_indexes_gc_and_dump_coverage() {
         allowed_methods: vec!["*".into()],
         allowed_namespaces: ns.clone(),
         allowed_machines: vec!["*".into()],
+        allowed_agent_profiles: None,
     };
     storage
         .execute(StorageCommand::BootstrapPrincipals {

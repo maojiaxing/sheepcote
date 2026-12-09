@@ -141,7 +141,10 @@ fn read_schema_version(db: &Database) -> Result<Option<u32>, MigrationError> {
     }
 }
 
-fn apply_step(_tx: &redb::WriteTransaction, _from: u32, _to: u32) -> Result<(), MigrationError> {
-    // Future v1 -> v2+ table transformations are plugged in here.
+fn apply_step(tx: &redb::WriteTransaction, from: u32, to: u32) -> Result<(), MigrationError> {
+    if from == 1 && to == 2 {
+        // v1 -> v2 introduces table #19 `agent_sessions` (idempotently created by `ensure_all_tables`).
+        let _ = tx.open_table(crate::schema::AGENT_SESSIONS)?;
+    }
     Ok(())
 }

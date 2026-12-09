@@ -274,6 +274,78 @@ pub fn all_method_descriptors() -> Vec<MethodDescriptor> {
             "List logical agents filtered by labels, machine, or online presence",
             vec![Unauthorized, Forbidden],
         ),
+        desc::<AgentProfileListParams, AgentProfileListResult>(
+            "agent.profile_list",
+            "List configured managed agent profiles and probed capabilities on a target machine",
+            vec![InvalidParams, Unauthorized, Forbidden, NotFound, Unavailable],
+        ),
+        desc::<AgentSessionOpenParams, AgentSessionRecord>(
+            "agent.session_open",
+            "Create a managed agent session record on Hub (deferred process launch)",
+            vec![InvalidParams, Unauthorized, Forbidden, NotFound, Conflict, Busy, Internal],
+        ),
+        desc::<AgentSessionForkParams, AgentSessionRecord>(
+            "agent.session_fork",
+            "Fork an existing managed agent session immediately on Worker via ACP session/fork",
+            vec![
+                InvalidParams,
+                Unauthorized,
+                Forbidden,
+                NotFound,
+                Conflict,
+                Busy,
+                UnsupportedMode,
+                Unavailable,
+                Internal,
+            ],
+        ),
+        desc::<AgentSessionGetParams, AgentSessionRecord>(
+            "agent.session_get",
+            "Retrieve a managed agent session record with live active turn summary",
+            vec![InvalidParams, Unauthorized, Forbidden, NotFound, Internal],
+        ),
+        desc::<AgentSessionListParams, AgentSessionListResult>(
+            "agent.session_list",
+            "List managed agent sessions visible to the caller with cursor pagination",
+            vec![InvalidParams, Unauthorized, Forbidden, Internal],
+        ),
+        desc::<AgentSessionCloseParams, AgentSessionCloseResult>(
+            "agent.session_close",
+            "Close a managed agent session and release Worker process pool & turn buffers",
+            vec![InvalidParams, Unauthorized, Forbidden, NotFound, Internal],
+        ),
+        desc::<AgentTurnStartParams, AgentTurnStartResult>(
+            "agent.turn_start",
+            "Submit an asynchronous agent turn prompt on Worker (idempotent, non-blocking)",
+            vec![
+                InvalidParams,
+                Unauthorized,
+                Forbidden,
+                NotFound,
+                Conflict,
+                Busy,
+                Unavailable,
+                Internal,
+            ],
+        ),
+        desc::<AgentTurnAttachParams, AgentTurnAttachResult>(
+            "agent.turn_attach",
+            "Attach a reconnectable bidirectional framed Ch >= 1 stream to an agent turn",
+            vec![
+                InvalidParams,
+                Unauthorized,
+                Forbidden,
+                NotFound,
+                UnsupportedMode,
+                Busy,
+                Unavailable,
+            ],
+        ),
+        desc::<AgentTurnCancelParams, AgentTurnCancelResult>(
+            "agent.turn_cancel",
+            "Request graceful cancellation of an active agent turn",
+            vec![InvalidParams, Unauthorized, Forbidden, NotFound, Unavailable],
+        ),
         // ---- inbox ----
         desc::<InboxSendParams, InboxSendResult>(
             "inbox.send",
@@ -431,7 +503,9 @@ pub fn generate_openrpc_document() -> Value {
                 "RequestMeta": schema_for::<RequestMeta>(),
                 "ErrorKind": schema_for::<ErrorKind>(),
                 "EventEnvelope": schema_for::<EventEnvelope>(),
-                "EventPayload": schema_for::<EventPayload>()
+                "EventPayload": schema_for::<EventPayload>(),
+                "AgentTurnStreamEnvelope": schema_for::<AgentTurnStreamEnvelope>(),
+                "AgentTurnClientFrame": schema_for::<AgentTurnClientFrame>()
             }
         }
     })

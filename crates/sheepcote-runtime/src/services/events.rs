@@ -3,6 +3,7 @@
 
 use crate::hub_relay::HubRelay;
 use crate::security::HubPolicyEngine;
+use crate::services::agent::AgentService;
 use crate::session::SessionHandle;
 use sheepcote_core::ports::{CallContext, EventReceiver, PrincipalRecord};
 use sheepcote_proto::frame::Frame;
@@ -138,6 +139,13 @@ impl EventBus {
             },
             |aid| self.storage.get_agent(aid),
             |mid| self.storage.get_inbox_message(mid).ok().flatten(),
+            |sid| {
+                self.storage
+                    .get_agent_session(sid)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.owner_principal_id)
+            },
         )
     }
 
@@ -378,11 +386,113 @@ impl EventBus {
         })
     }
 
+    /// Unified Hub-side processor for Worker-originated events from BOTH `events.emit`
+    /// (reverse tunnel / Standalone) AND `--via` `events.subscribe` bridge (R4).
+    pub async fn apply_worker_event(
+        &self,
+        agents: &AgentService,
+        machine_id: String,
+        event: WorkerEvent,
+        trace_id: Option<String>,
+    ) {
+        match event {
+            WorkerEvent::TerminalStatusChanged {
+                terminal_id,
+                status,
+                turn,
+            } => {
+                self.publish(
+                    EventPayload::TerminalStatusChanged {
+                        machine_id,
+                        terminal_id,
+                        status,
+                        turn,
+                    },
+                    trace_id,
+                );
+            }
+            WorkerEvent::TerminalForegroundChanged {
+                terminal_id,
+                foreground,
+            } => {
+                self.publish(
+                    EventPayload::TerminalForegroundChanged {
+                        machine_id,
+                        terminal_id,
+                        foreground,
+                    },
+                    trace_id,
+                );
+            }
+            WorkerEvent::TerminalExited {
+                terminal_id,
+                exit_code,
+                signal,
+            } => {
+                // Capture owner before removing from terminals_active so visibility matrix sees it.
+                if let Ok(Some(own)) = self.storage.get_terminal_owner(&machine_id, &terminal_id) {
+                    self.record_exited_terminal_owner(
+                        &machine_id,
+                        &terminal_id,
+                        own.owner_principal_id,
+                    );
+                }
+                let _ = self
+                    .storage
+                    .execute(StorageCommand::RemoveTerminalActive {
+                        machine_id: machine_id.clone(),
+                        terminal_id: terminal_id.clone(),
+                    })
+                    .await;
+                self.publish(
+                    EventPayload::TerminalExited {
+                        machine_id,
+                        terminal_id,
+                        exit_code,
+                        signal,
+                    },
+                    trace_id,
+                );
+            }
+            WorkerEvent::AgentSessionUpdated {
+                session_id,
+                native_session_id,
+                resolved_cwd,
+            } => {
+                agents
+                    .apply_session_updated(
+                        &machine_id,
+                        &session_id,
+                        native_session_id,
+                        resolved_cwd,
+                        trace_id,
+                    )
+                    .await;
+            }
+            WorkerEvent::AgentTurnStateChanged {
+                session_id,
+                turn_id,
+                state,
+                stop_reason,
+            } => {
+                agents.apply_turn_state_changed(
+                    &machine_id,
+                    &session_id,
+                    turn_id,
+                    state,
+                    stop_reason,
+                    trace_id,
+                );
+            }
+        }
+    }
+
     /// Handles internal Ch 0 notification `events.emit` from authenticated `role = "node"` tunnels.
     pub async fn handle_emit(
         &self,
         session: &SessionHandle,
         relay: &HubRelay,
+        agents: &AgentService,
         params: EventsEmitParams,
         trace_id: Option<String>,
     ) -> Result<(), RpcError> {
@@ -403,69 +513,8 @@ impl EventBus {
             ));
         }
 
-        match params.event {
-            WorkerEvent::TerminalStatusChanged {
-                terminal_id,
-                status,
-                turn,
-            } => {
-                self.publish(
-                    EventPayload::TerminalStatusChanged {
-                        machine_id: params.machine_id,
-                        terminal_id,
-                        status,
-                        turn,
-                    },
-                    trace_id,
-                );
-            }
-            WorkerEvent::TerminalForegroundChanged {
-                terminal_id,
-                foreground,
-            } => {
-                self.publish(
-                    EventPayload::TerminalForegroundChanged {
-                        machine_id: params.machine_id,
-                        terminal_id,
-                        foreground,
-                    },
-                    trace_id,
-                );
-            }
-            WorkerEvent::TerminalExited {
-                terminal_id,
-                exit_code,
-                signal,
-            } => {
-                // Capture owner before removing from terminals_active so visibility matrix sees it.
-                if let Ok(Some(own)) = self
-                    .storage
-                    .get_terminal_owner(&params.machine_id, &terminal_id)
-                {
-                    self.record_exited_terminal_owner(
-                        &params.machine_id,
-                        &terminal_id,
-                        own.owner_principal_id,
-                    );
-                }
-                let _ = self
-                    .storage
-                    .execute(StorageCommand::RemoveTerminalActive {
-                        machine_id: params.machine_id.clone(),
-                        terminal_id: terminal_id.clone(),
-                    })
-                    .await;
-                self.publish(
-                    EventPayload::TerminalExited {
-                        machine_id: params.machine_id,
-                        terminal_id,
-                        exit_code,
-                        signal,
-                    },
-                    trace_id,
-                );
-            }
-        }
+        self.apply_worker_event(agents, params.machine_id, params.event, trace_id)
+            .await;
         Ok(())
     }
 }

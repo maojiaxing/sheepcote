@@ -174,6 +174,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
                 allowed_methods: vec!["*".into()],
                 allowed_namespaces: admin_ns,
                 allowed_machines: vec!["*".into()],
+                allowed_agent_profiles: None,
             },
             BootstrapPrincipal {
                 id: "user-a".into(),
@@ -184,6 +185,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
                 allowed_methods: vec!["*".into()],
                 allowed_namespaces: user_a_ns,
                 allowed_machines: vec!["*".into()],
+                allowed_agent_profiles: None,
             },
             BootstrapPrincipal {
                 id: "user-b".into(),
@@ -194,6 +196,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
                 allowed_methods: vec!["*".into()],
                 allowed_namespaces: user_b_ns,
                 allowed_machines: vec!["*".into()],
+                allowed_agent_profiles: None,
             },
         ],
         inbox_delivery_lease_s: 2, // Short lease for fast cancel/expiry verification

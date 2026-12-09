@@ -7,6 +7,7 @@
 
 pub mod audit;
 pub mod foreground;
+pub mod harness;
 pub mod holder_client;
 pub mod hub_relay;
 pub mod scheduler;
@@ -16,6 +17,7 @@ pub mod session;
 pub mod vt;
 
 pub use audit::AuditLogger;
+pub use harness::manager::HarnessManager;
 pub use holder_client::{HolderClient, HolderClientEvent, HolderSpawner};
 pub use hub_relay::{
     is_cross_machine_stream_method, is_hub_local_stream_method, ConnectedMachine, HubRelay,

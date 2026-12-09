@@ -5,9 +5,11 @@ use crate::services::events::EventBus;
 use crate::services::paginate_sorted;
 use sheepcote_core::ports::PrincipalRecord;
 use sheepcote_proto::methods::{
-    AgentGetParams, AgentHeartbeatParams, AgentHeartbeatResult, AgentListParams, AgentListResult,
-    AgentPresence, AgentRecord, AgentRegisterParams, AgentUnregisterParams, AgentUnregisterResult,
-    EventPayload,
+    AgentAccessLevel, AgentGetParams, AgentHeartbeatParams, AgentHeartbeatResult, AgentListParams,
+    AgentListResult, AgentPresence, AgentProfileInfo, AgentRecord, AgentRegisterParams,
+    AgentSessionCloseParams, AgentSessionGetParams, AgentSessionListParams,
+    AgentSessionListResult, AgentSessionOpenParams, AgentSessionRecord, AgentSessionState,
+    AgentTurnState, AgentUnregisterParams, AgentUnregisterResult, EventPayload,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use sheepcote_storage::{
@@ -24,7 +26,16 @@ struct PresenceEntry {
     conn_id: u64,
 }
 
-/// Hub-authoritative logical agent registry with memory-only presence & heartbeat state.
+#[derive(Debug, Clone)]
+struct SessionTurnOverlay {
+    machine_id: String,
+    active_turn_id: Option<String>,
+    active_turn_state: Option<AgentTurnState>,
+    last_turn_id: Option<String>,
+}
+
+/// Hub-authoritative logical agent registry, managed agent session metadata service,
+/// and zero-disk in-memory presence/active-turn state.
 #[derive(Clone)]
 pub struct AgentService {
     storage: StorageHandle,
@@ -32,6 +43,8 @@ pub struct AgentService {
     policy: HubPolicyEngine,
     presence: Arc<Mutex<HashMap<String, PresenceEntry>>>,
     heartbeat_timeout_ms: Arc<AtomicU64>,
+    session_turns: Arc<Mutex<HashMap<String, SessionTurnOverlay>>>,
+    profile_cache: Arc<Mutex<HashMap<String, Vec<AgentProfileInfo>>>>,
 }
 
 impl AgentService {
@@ -42,6 +55,8 @@ impl AgentService {
             policy: HubPolicyEngine::new(),
             presence: Arc::new(Mutex::new(HashMap::new())),
             heartbeat_timeout_ms: Arc::new(AtomicU64::new(heartbeat_timeout_s * 1000)),
+            session_turns: Arc::new(Mutex::new(HashMap::new())),
+            profile_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -372,6 +387,385 @@ impl AgentService {
                     agent_id: aid,
                     presence: AgentPresence::Offline,
                     machine_id,
+                },
+                None,
+            );
+        }
+    }
+
+    // ========================================================================
+    // Managed Agent Sessions & In-Memory Active Turn Overlay
+    // ========================================================================
+
+    pub fn cache_machine_profiles(&self, machine_id: &str, items: Vec<AgentProfileInfo>) {
+        self.profile_cache
+            .lock()
+            .unwrap()
+            .insert(machine_id.to_string(), items);
+    }
+
+    pub fn get_cached_profile(
+        &self,
+        machine_id: &str,
+        profile_id: &str,
+    ) -> Option<AgentProfileInfo> {
+        self.profile_cache
+            .lock()
+            .unwrap()
+            .get(machine_id)?
+            .iter()
+            .find(|p| p.profile_id == profile_id)
+            .cloned()
+    }
+
+    pub fn overlay_session(&self, mut rec: AgentSessionRecord) -> AgentSessionRecord {
+        if let Some(ov) = self.session_turns.lock().unwrap().get(&rec.session_id) {
+            rec.active_turn_id = ov.active_turn_id.clone();
+            rec.active_turn_state = ov.active_turn_state;
+            rec.last_turn_id = ov.last_turn_id.clone();
+        }
+        rec
+    }
+
+    /// `agent.session_open`: pure Hub validation + persistence (does not require Worker online).
+    pub async fn session_open(
+        &self,
+        principal: &PrincipalRecord,
+        machine_id: String,
+        params: AgentSessionOpenParams,
+        idempotency: Option<IdempotencyCommit>,
+        trace_id: Option<String>,
+    ) -> Result<AgentSessionRecord, RpcError> {
+        if params.profile_id.trim().is_empty() {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                "profile_id must not be empty",
+            ));
+        }
+        self.policy.check_machine_allowed(principal, &machine_id)?;
+        self.policy
+            .check_agent_profile_allowed(principal, &params.profile_id)?;
+
+        if let Some(ref aid) = params.bound_agent_id {
+            let agent = self.storage.get_agent(aid).ok_or_else(|| {
+                RpcError::from_kind(
+                    ErrorKind::NotFound,
+                    format!("bound_agent_id `{aid}` not found"),
+                )
+            })?;
+            if !self.policy.can_poll_agent(principal, &agent) {
+                return Err(RpcError::from_kind(
+                    ErrorKind::Forbidden,
+                    format!("caller is not authorized to bind session to agent `{aid}`"),
+                ));
+            }
+        }
+
+        let now = self.storage.now_ms();
+        let record = AgentSessionRecord {
+            session_id: format!("ags_{}", ulid::Ulid::new()),
+            owner_principal_id: principal.id.clone(),
+            machine_id: machine_id.clone(),
+            profile_id: params.profile_id,
+            bound_agent_id: params.bound_agent_id,
+            forked_from_session_id: None,
+            native_session_id: params.native_session_id,
+            cwd: params.cwd.filter(|s| !s.trim().is_empty()),
+            extra_dirs: params.extra_dirs,
+            model: params.model,
+            access: params.access.unwrap_or(AgentAccessLevel::Workspace),
+            state: AgentSessionState::Active,
+            labels: params.labels,
+            created_at_ms: now,
+            updated_at_ms: now,
+            active_turn_id: None,
+            active_turn_state: None,
+            last_turn_id: None,
+        };
+        let idem_val = serde_json::to_value(&record).ok();
+
+        let res = self
+            .storage
+            .execute_with_idempotency(
+                StorageCommand::UpsertAgentSession {
+                    record,
+                    caller_principal_id: principal.id.clone(),
+                    caller_is_admin: principal.is_admin(),
+                },
+                idempotency,
+                idem_val,
+            )
+            .await?;
+
+        match res {
+            CommandResult::IdempotentReplay(val) => serde_json::from_value(val).map_err(|e| {
+                RpcError::from_kind(
+                    ErrorKind::Internal,
+                    format!("idempotent replay decode: {e}"),
+                )
+            }),
+            CommandResult::AgentSession(saved) => {
+                self.events.publish(
+                    EventPayload::AgentSessionChanged {
+                        machine_id: saved.machine_id.clone(),
+                        session_id: saved.session_id.clone(),
+                        profile_id: saved.profile_id.clone(),
+                        state: saved.state,
+                        native_session_id: saved.native_session_id.clone(),
+                        resolved_cwd: saved.cwd.clone(),
+                    },
+                    trace_id,
+                );
+                Ok(self.overlay_session(saved))
+            }
+            _ => Err(RpcError::from_kind(
+                ErrorKind::Internal,
+                "unexpected storage result",
+            )),
+        }
+    }
+
+    pub fn session_get(
+        &self,
+        principal: &PrincipalRecord,
+        params: AgentSessionGetParams,
+    ) -> Result<AgentSessionRecord, RpcError> {
+        let rec = self
+            .storage
+            .get_agent_session(&params.session_id)?
+            .ok_or_else(|| {
+                RpcError::from_kind(
+                    ErrorKind::NotFound,
+                    format!("agent session `{}` not found", params.session_id),
+                )
+            })?;
+        self.policy
+            .check_agent_session_owner(principal, &rec.owner_principal_id)?;
+        Ok(self.overlay_session(rec))
+    }
+
+    pub fn session_list(
+        &self,
+        principal: &PrincipalRecord,
+        params: AgentSessionListParams,
+    ) -> Result<AgentSessionListResult, RpcError> {
+        let filtered: Vec<AgentSessionRecord> = self
+            .storage
+            .list_agent_sessions()?
+            .into_iter()
+            .filter(|s| {
+                if !principal.is_admin() && s.owner_principal_id != principal.id {
+                    return false;
+                }
+                if let Some(ref mid) = params.machine_id {
+                    if &s.machine_id != mid {
+                        return false;
+                    }
+                }
+                if let Some(ref pid) = params.profile_id {
+                    if &s.profile_id != pid {
+                        return false;
+                    }
+                }
+                if let Some(ref aid) = params.bound_agent_id {
+                    if s.bound_agent_id.as_deref() != Some(aid.as_str()) {
+                        return false;
+                    }
+                }
+                if let Some(st) = params.state {
+                    if s.state != st {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|s| self.overlay_session(s))
+            .collect();
+
+        let (items, next_cursor) =
+            paginate_sorted(filtered, params.cursor.as_deref(), params.limit, |s| {
+                s.session_id.as_str()
+            });
+        Ok(AgentSessionListResult { items, next_cursor })
+    }
+
+    /// Marks session `Closed` in Hub storage, clears in-memory turn overlay, and returns the record
+    /// so the router can notify Worker `agent._worker_session_close`.
+    pub async fn session_close_hub(
+        &self,
+        principal: &PrincipalRecord,
+        params: AgentSessionCloseParams,
+        trace_id: Option<String>,
+    ) -> Result<AgentSessionRecord, RpcError> {
+        let now = self.storage.now_ms();
+        let res = self
+            .storage
+            .execute(StorageCommand::CloseAgentSession {
+                session_id: params.session_id.clone(),
+                caller_principal_id: principal.id.clone(),
+                caller_is_admin: principal.is_admin(),
+                updated_at_ms: now,
+            })
+            .await?;
+
+        let CommandResult::AgentSession(closed) = res else {
+            return Err(RpcError::from_kind(
+                ErrorKind::Internal,
+                "unexpected storage result",
+            ));
+        };
+
+        if let Some(ov) = self.session_turns.lock().unwrap().get_mut(&closed.session_id) {
+            ov.active_turn_id = None;
+            ov.active_turn_state = None;
+        }
+
+        self.events.publish(
+            EventPayload::AgentSessionChanged {
+                machine_id: closed.machine_id.clone(),
+                session_id: closed.session_id.clone(),
+                profile_id: closed.profile_id.clone(),
+                state: closed.state,
+                native_session_id: closed.native_session_id.clone(),
+                resolved_cwd: closed.cwd.clone(),
+            },
+            trace_id,
+        );
+        Ok(closed)
+    }
+
+    /// Records a newly started turn in Hub's zero-disk in-memory overlay.
+    pub fn record_turn_started(&self, machine_id: &str, session_id: &str, turn_id: &str) {
+        let mut map = self.session_turns.lock().unwrap();
+        let entry = map
+            .entry(session_id.to_string())
+            .or_insert_with(|| SessionTurnOverlay {
+                machine_id: machine_id.to_string(),
+                active_turn_id: None,
+                active_turn_state: None,
+                last_turn_id: None,
+            });
+        entry.machine_id = machine_id.to_string();
+        entry.active_turn_id = Some(turn_id.to_string());
+        entry.active_turn_state = Some(AgentTurnState::Running);
+        entry.last_turn_id = Some(turn_id.to_string());
+    }
+
+    /// Applies `WorkerEvent::AgentSessionUpdated` with `machine_id` and `Active` guard.
+    pub async fn apply_session_updated(
+        &self,
+        machine_id: &str,
+        session_id: &str,
+        native_session_id: String,
+        resolved_cwd: Option<String>,
+        trace_id: Option<String>,
+    ) {
+        let now = self.storage.now_ms();
+        let res = self
+            .storage
+            .execute(StorageCommand::UpdateAgentSessionMeta {
+                session_id: session_id.to_string(),
+                machine_id: machine_id.to_string(),
+                native_session_id: Some(native_session_id),
+                resolved_cwd,
+                updated_at_ms: now,
+            })
+            .await;
+
+        if let Ok(CommandResult::AgentSession(updated)) = res {
+            self.events.publish(
+                EventPayload::AgentSessionChanged {
+                    machine_id: updated.machine_id,
+                    session_id: updated.session_id,
+                    profile_id: updated.profile_id,
+                    state: updated.state,
+                    native_session_id: updated.native_session_id,
+                    resolved_cwd: updated.cwd,
+                },
+                trace_id,
+            );
+        }
+    }
+
+    /// Applies `WorkerEvent::AgentTurnStateChanged` after validating `record.machine_id == machine_id`.
+    pub fn apply_turn_state_changed(
+        &self,
+        machine_id: &str,
+        session_id: &str,
+        turn_id: String,
+        state: AgentTurnState,
+        stop_reason: Option<String>,
+        trace_id: Option<String>,
+    ) {
+        let Ok(Some(rec)) = self.storage.get_agent_session(session_id) else {
+            return;
+        };
+        if rec.machine_id != machine_id {
+            return;
+        }
+
+        {
+            let mut map = self.session_turns.lock().unwrap();
+            let entry = map
+                .entry(session_id.to_string())
+                .or_insert_with(|| SessionTurnOverlay {
+                    machine_id: machine_id.to_string(),
+                    active_turn_id: None,
+                    active_turn_state: None,
+                    last_turn_id: None,
+                });
+            entry.last_turn_id = Some(turn_id.clone());
+            if state.is_terminal() {
+                if entry.active_turn_id.as_deref() == Some(turn_id.as_str()) {
+                    entry.active_turn_id = None;
+                    entry.active_turn_state = None;
+                }
+            } else {
+                entry.active_turn_id = Some(turn_id.clone());
+                entry.active_turn_state = Some(state);
+            }
+        }
+
+        self.events.publish(
+            EventPayload::AgentTurnStateChanged {
+                machine_id: machine_id.to_string(),
+                session_id: session_id.to_string(),
+                turn_id,
+                state,
+                stop_reason,
+            },
+            trace_id,
+        );
+    }
+
+    /// Reconciles Hub's in-memory active turns for `machine_id` against Worker's live `active_turn_ids`
+    /// upon tunnel reconnect or `--via` connect (R4: preserves turns across brief disconnects, clears
+    /// stale entries after Worker restart).
+    pub fn reconcile_machine_active_turns(&self, machine_id: &str, live_turn_ids: &[String]) {
+        let mut stale_events = Vec::new();
+        {
+            let mut map = self.session_turns.lock().unwrap();
+            for (sid, ov) in map.iter_mut() {
+                if ov.machine_id != machine_id {
+                    continue;
+                }
+                if let Some(ref tid) = ov.active_turn_id {
+                    if !live_turn_ids.iter().any(|live| live == tid) {
+                        stale_events.push((sid.clone(), tid.clone()));
+                        ov.active_turn_id = None;
+                        ov.active_turn_state = None;
+                    }
+                }
+            }
+        }
+        for (sid, tid) in stale_events {
+            self.events.publish(
+                EventPayload::AgentTurnStateChanged {
+                    machine_id: machine_id.to_string(),
+                    session_id: sid,
+                    turn_id: tid,
+                    state: AgentTurnState::Failed,
+                    stop_reason: Some("worker_restarted".to_string()),
                 },
                 None,
             );

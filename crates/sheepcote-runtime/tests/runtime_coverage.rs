@@ -462,6 +462,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
                 allowed_methods: vec!["*".into()],
                 allowed_namespaces: admin_ns,
                 allowed_machines: vec!["*".into()],
+                allowed_agent_profiles: None,
             },
             BootstrapPrincipal {
                 id: "m1".into(),
@@ -472,6 +473,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
                 allowed_methods: vec!["*".into()],
                 allowed_namespaces: m1_ns,
                 allowed_machines: vec!["local".into(), "via-1".into()],
+                allowed_agent_profiles: None,
             },
             BootstrapPrincipal {
                 id: "node-1".into(),
@@ -482,6 +484,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
                 allowed_methods: vec!["*".into()],
                 allowed_namespaces: BTreeMap::new(),
                 allowed_machines: vec!["remote-1".into()],
+                allowed_agent_profiles: None,
             },
         ],
         ..HubConfig::default()
@@ -1380,7 +1383,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
             machine_id: None,
         },
     ] {
-        let _ = pol.is_event_visible(&m1_rec, &ev, |_, _| None, |_| None, |_| None);
+        let _ = pol.is_event_visible(&m1_rec, &ev, |_, _| None, |_| None, |_| None, |_| None);
     }
 
     let sb = WorkerLocalSandbox::new(
@@ -1477,6 +1480,7 @@ async fn deep_branch_coverage_pass2() {
                     allowed_methods: vec!["*".into()],
                     allowed_namespaces: admin_ns,
                     allowed_machines: vec!["*".into()],
+                allowed_agent_profiles: None,
                     pubkey_fingerprints: vec![],
                     cert_sha256_fingerprints: vec![],
                 },
@@ -1487,6 +1491,7 @@ async fn deep_branch_coverage_pass2() {
                     allowed_methods: vec!["*".into()],
                     allowed_namespaces: mem_ns,
                     allowed_machines: vec!["local".into()],
+                allowed_agent_profiles: None,
                     pubkey_fingerprints: vec![],
                     cert_sha256_fingerprints: vec![],
                 },
@@ -1497,6 +1502,7 @@ async fn deep_branch_coverage_pass2() {
                     allowed_methods: vec!["*".into()],
                     allowed_namespaces: BTreeMap::new(),
                     allowed_machines: vec!["local".into()],
+                allowed_agent_profiles: None,
                     pubkey_fingerprints: vec![],
                     cert_sha256_fingerprints: vec![],
                 },
@@ -2220,6 +2226,7 @@ async fn deep_branch_coverage_pass3() {
                     allowed_methods: vec!["*".into()],
                     allowed_namespaces: admin_ns,
                     allowed_machines: vec!["*".into()],
+                allowed_agent_profiles: None,
                     pubkey_fingerprints: vec![],
                     cert_sha256_fingerprints: vec![],
                 },
@@ -2230,6 +2237,7 @@ async fn deep_branch_coverage_pass3() {
                     allowed_methods: vec!["*".into()],
                     allowed_namespaces: mem_ns,
                     allowed_machines: vec!["*".into()],
+                allowed_agent_profiles: None,
                     pubkey_fingerprints: vec![],
                     cert_sha256_fingerprints: vec![],
                 },
@@ -2240,6 +2248,7 @@ async fn deep_branch_coverage_pass3() {
                     allowed_methods: vec!["*".into()],
                     allowed_namespaces: BTreeMap::new(),
                     allowed_machines: vec!["local".into()],
+                allowed_agent_profiles: None,
                     pubkey_fingerprints: vec![],
                     cert_sha256_fingerprints: vec![],
                 },

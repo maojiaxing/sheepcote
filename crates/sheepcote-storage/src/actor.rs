@@ -5,7 +5,9 @@ use crate::schema::*;
 use anyhow::{Context, Result};
 use redb::{Database, ReadableTable, ReadableTableMetadata, Table};
 use serde::{Deserialize, Serialize};
-use sheepcote_proto::methods::{InboxMessage, InboxState, PrincipalRecord, StoreRef};
+use sheepcote_proto::methods::{
+    AgentSessionRecord, AgentSessionState, InboxMessage, InboxState, PrincipalRecord, StoreRef,
+};
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::ManuallyDrop;
@@ -156,6 +158,24 @@ pub enum StorageCommand {
         force: bool,
         now_ms: u64,
     },
+    UpsertAgentSession {
+        record: AgentSessionRecord,
+        caller_principal_id: String,
+        caller_is_admin: bool,
+    },
+    UpdateAgentSessionMeta {
+        session_id: String,
+        machine_id: String,
+        native_session_id: Option<String>,
+        resolved_cwd: Option<String>,
+        updated_at_ms: u64,
+    },
+    CloseAgentSession {
+        session_id: String,
+        caller_principal_id: String,
+        caller_is_admin: bool,
+        updated_at_ms: u64,
+    },
     InboxSend {
         messages: Vec<InboxMessage>,
         /// `(StoreRef, caller_has_read_permission)` verified atomically in Tx.
@@ -275,6 +295,7 @@ pub enum StorageCommand {
         store_keys: Vec<(String, String)>,
         inline_blobs: Vec<String>,
         upload_ids: Vec<String>,
+        closed_agent_session_ids: Vec<String>,
     },
     RecordIdempotencyOnly,
 }
@@ -287,6 +308,7 @@ pub enum CommandResult {
     Strings(Vec<String>),
     Principal(PrincipalRecord),
     Agent(StoredAgentRecord),
+    AgentSession(AgentSessionRecord),
     Machine(StoredMachineRecord),
     InboxMessage(InboxMessage),
     OptionalInboxMessage(Option<InboxMessage>),
@@ -568,6 +590,26 @@ impl StorageHandle {
             .unwrap_or_default()
     }
 
+    pub fn get_agent_session(&self, session_id: &str) -> Result<Option<AgentSessionRecord>, RpcError> {
+        let tx = self.begin_read()?;
+        let table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
+        let Some(v) = table.get(session_id).map_err(map_redb)? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(v.value()).map_err(map_json)?))
+    }
+
+    pub fn list_agent_sessions(&self) -> Result<Vec<AgentSessionRecord>, RpcError> {
+        let tx = self.begin_read()?;
+        let table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(map_redb)? {
+            let (_, v) = entry.map_err(map_redb)?;
+            out.push(serde_json::from_slice(v.value()).map_err(map_json)?);
+        }
+        Ok(out)
+    }
+
     /// Reads an inbox message from `inbox_active`, automatically falling back to `inbox_archive`.
     pub fn get_inbox_message(&self, msg_id: &str) -> Result<Option<InboxMessage>, RpcError> {
         let tx = self.begin_read()?;
@@ -779,6 +821,21 @@ impl StorageHandle {
         now_ms: u64,
         archive_retention_ms: u64,
     ) -> Result<Vec<String>, RpcError> {
+        self.sweep_periodic_maintenance_with_agent_retention(
+            now_ms,
+            archive_retention_ms,
+            archive_retention_ms,
+        )
+        .await
+    }
+
+    /// 60s cadence with explicit retention window for `Closed` managed agent sessions.
+    pub async fn sweep_periodic_maintenance_with_agent_retention(
+        &self,
+        now_ms: u64,
+        archive_retention_ms: u64,
+        closed_agent_session_retention_ms: u64,
+    ) -> Result<Vec<String>, RpcError> {
         let (
             enrollment_tokens,
             archive_msg_ids,
@@ -786,6 +843,7 @@ impl StorageHandle {
             store_keys,
             inline_blobs,
             upload_ids,
+            closed_agent_session_ids,
             stale_tmp_paths,
         ) = {
             let tx = self.begin_read()?;
@@ -907,6 +965,27 @@ impl StorageHandle {
                 }
             }
 
+            let mut expired_closed_sessions = Vec::new();
+            for entry in tx
+                .open_table(AGENT_SESSIONS)
+                .map_err(map_redb)?
+                .iter()
+                .map_err(map_redb)?
+            {
+                let (k, v) = entry.map_err(map_redb)?;
+                if let Ok(sess) = serde_json::from_slice::<AgentSessionRecord>(v.value()) {
+                    if sess.state == AgentSessionState::Closed
+                        && now_ms.saturating_sub(sess.updated_at_ms)
+                            >= closed_agent_session_retention_ms
+                    {
+                        expired_closed_sessions.push(k.value().to_string());
+                        if expired_closed_sessions.len() >= 128 {
+                            break;
+                        }
+                    }
+                }
+            }
+
             (
                 tokens,
                 archives,
@@ -914,6 +993,7 @@ impl StorageHandle {
                 expired_store,
                 dead_inline,
                 expired_uploads,
+                expired_closed_sessions,
                 tmp_paths,
             )
         };
@@ -924,6 +1004,7 @@ impl StorageHandle {
             || !store_keys.is_empty()
             || !inline_blobs.is_empty()
             || !upload_ids.is_empty()
+            || !closed_agent_session_ids.is_empty()
         {
             self.execute(StorageCommand::PurgeExpiredBatch {
                 enrollment_tokens,
@@ -932,6 +1013,7 @@ impl StorageHandle {
                 store_keys,
                 inline_blobs,
                 upload_ids,
+                closed_agent_session_ids,
             })
             .await?;
         }
@@ -1190,6 +1272,7 @@ fn execute_single_in_tx(
                 allowed_methods: vec!["*".to_string()],
                 allowed_namespaces: BTreeMap::new(),
                 allowed_machines: vec![machine_id],
+                allowed_agent_profiles: None,
             };
             let p_bytes = serde_json::to_vec(&principal).map_err(map_json)?;
 
@@ -1385,6 +1468,137 @@ fn execute_single_in_tx(
             }
             hot_deltas.push(HotDelta::RemoveAgent(agent_id));
             CommandResult::Bool(true)
+        }
+
+        StorageCommand::UpsertAgentSession {
+            mut record,
+            caller_principal_id,
+            caller_is_admin,
+        } => {
+            // Never persist transient in-memory turn overlay fields into redb.
+            record.active_turn_id = None;
+            record.active_turn_state = None;
+            record.last_turn_id = None;
+            // Phase 1: ownership check if session already exists
+            {
+                let table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
+                let existing_bytes = table
+                    .get(record.session_id.as_str())
+                    .map_err(map_redb)?
+                    .map(|v| v.value().to_vec());
+                if let Some(v) = existing_bytes {
+                    let existing: AgentSessionRecord =
+                        serde_json::from_slice(&v).map_err(map_json)?;
+                    if !caller_is_admin && existing.owner_principal_id != caller_principal_id {
+                        return Err(RpcError::from_kind(
+                            ErrorKind::Forbidden,
+                            format!(
+                                "agent session `{}` is owned by another principal",
+                                record.session_id
+                            ),
+                        ));
+                    }
+                }
+            }
+            // Phase 2: persist
+            let bytes = serde_json::to_vec(&record).map_err(map_json)?;
+            let mut table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
+            table
+                .insert(record.session_id.as_str(), bytes.as_slice())
+                .map_err(map_redb)?;
+            CommandResult::AgentSession(record)
+        }
+
+        StorageCommand::UpdateAgentSessionMeta {
+            session_id,
+            machine_id,
+            native_session_id,
+            resolved_cwd,
+            updated_at_ms,
+        } => {
+            let mut rec: AgentSessionRecord = {
+                let table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
+                let Some(v) = table.get(session_id.as_str()).map_err(map_redb)? else {
+                    return Err(RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        format!("agent session `{session_id}` not found"),
+                    ));
+                };
+                serde_json::from_slice(v.value()).map_err(map_json)?
+            };
+            if rec.machine_id != machine_id {
+                return Err(RpcError::from_kind(
+                    ErrorKind::Forbidden,
+                    format!(
+                        "machine `{machine_id}` cannot update session `{session_id}` belonging to `{}`",
+                        rec.machine_id
+                    ),
+                ));
+            }
+            if rec.state != AgentSessionState::Active {
+                return Err(RpcError::from_kind(
+                    ErrorKind::Conflict,
+                    format!("agent session `{session_id}` is closed"),
+                ));
+            }
+            if let Some(nsid) = native_session_id {
+                if !nsid.is_empty() {
+                    rec.native_session_id = Some(nsid);
+                }
+            }
+            if let Some(cwd) = resolved_cwd {
+                if !cwd.is_empty() && rec.cwd.is_none() {
+                    rec.cwd = Some(cwd);
+                }
+            }
+            rec.updated_at_ms = updated_at_ms;
+            rec.active_turn_id = None;
+            rec.active_turn_state = None;
+            rec.last_turn_id = None;
+
+            let bytes = serde_json::to_vec(&rec).map_err(map_json)?;
+            let mut table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
+            table
+                .insert(session_id.as_str(), bytes.as_slice())
+                .map_err(map_redb)?;
+            CommandResult::AgentSession(rec)
+        }
+
+        StorageCommand::CloseAgentSession {
+            session_id,
+            caller_principal_id,
+            caller_is_admin,
+            updated_at_ms,
+        } => {
+            let mut rec: AgentSessionRecord = {
+                let table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
+                let Some(v) = table.get(session_id.as_str()).map_err(map_redb)? else {
+                    return Err(RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        format!("agent session `{session_id}` not found"),
+                    ));
+                };
+                serde_json::from_slice(v.value()).map_err(map_json)?
+            };
+            if !caller_is_admin && rec.owner_principal_id != caller_principal_id {
+                return Err(RpcError::from_kind(
+                    ErrorKind::Forbidden,
+                    "only owner or admin may close agent session",
+                ));
+            }
+            if rec.state != AgentSessionState::Closed {
+                rec.state = AgentSessionState::Closed;
+                rec.updated_at_ms = updated_at_ms;
+                rec.active_turn_id = None;
+                rec.active_turn_state = None;
+                rec.last_turn_id = None;
+                let bytes = serde_json::to_vec(&rec).map_err(map_json)?;
+                let mut table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
+                table
+                    .insert(session_id.as_str(), bytes.as_slice())
+                    .map_err(map_redb)?;
+            }
+            CommandResult::AgentSession(rec)
         }
 
         StorageCommand::InboxSend {
@@ -2085,6 +2299,7 @@ fn execute_single_in_tx(
             store_keys,
             inline_blobs,
             upload_ids,
+            closed_agent_session_ids,
         } => {
             if !enrollment_tokens.is_empty() {
                 let mut t = tx.open_table(ENROLLMENT_TOKENS).map_err(map_redb)?;
@@ -2155,6 +2370,12 @@ fn execute_single_in_tx(
                 let mut u = tx.open_table(ACTIVE_UPLOADS).map_err(map_redb)?;
                 for uid in upload_ids {
                     let _ = u.remove(uid.as_str()).map_err(map_redb)?;
+                }
+            }
+            if !closed_agent_session_ids.is_empty() {
+                let mut s = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
+                for sid in closed_agent_session_ids {
+                    let _ = s.remove(sid.as_str()).map_err(map_redb)?;
                 }
             }
             CommandResult::Unit

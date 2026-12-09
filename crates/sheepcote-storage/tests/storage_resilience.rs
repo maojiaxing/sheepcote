@@ -431,6 +431,7 @@ async fn migration_backup_downgrade_refusal_compact_and_redacted_readonly_dump()
                     allowed_methods: vec!["*".into()],
                     allowed_namespaces: ns,
                     allowed_machines: vec!["*".into()],
+                    allowed_agent_profiles: None,
                 },
             })
             .await
@@ -447,20 +448,22 @@ async fn migration_backup_downgrade_refusal_compact_and_redacted_readonly_dump()
     // Offline compaction loop runs cleanly
     let _rounds = compact_database(&db_path).unwrap();
 
-    // Forward migration v1 -> v2 creates `state.redb.pre-v2.bak`
+    // Forward migration creates `state.redb.pre-v{N+1}.bak`
     {
         let mut db = redb::Database::open(&db_path).unwrap();
         let new_v = validate_and_migrate(&mut db, &db_path, CURRENT_SCHEMA_VERSION + 1).unwrap();
         assert_eq!(new_v, CURRENT_SCHEMA_VERSION + 1);
     }
-    let bak = dir.path().join("state.redb.pre-v2.bak");
+    let bak = dir
+        .path()
+        .join(format!("state.redb.pre-v{}.bak", CURRENT_SCHEMA_VERSION + 1));
     assert!(bak.exists(), "pre-migration backup must be created");
 
     // Offline dump works directly on the `.bak` cold snapshot too
     let bak_dump = open_readonly_dump(&bak).unwrap();
     assert_eq!(bak_dump["schema_version"], CURRENT_SCHEMA_VERSION);
 
-    // Downgrade attempt (opening v2 DB with binary max v1) MUST refuse startup
+    // Downgrade attempt (opening v{N+1} DB with binary max v{N}) MUST refuse startup
     let err = StorageHandle::open(dir.path(), 64)
         .err()
         .expect("downgrade must fail");
@@ -477,4 +480,174 @@ async fn migration_backup_downgrade_refusal_compact_and_redacted_readonly_dump()
                 .contains("incompatible database schema version"),
         "unexpected error: {err:#}"
     );
+}
+
+#[tokio::test]
+async fn agent_sessions_v1_to_v2_migration_crud_guards_and_retention_purge() {
+    use sheepcote_proto::methods::{
+        AgentAccessLevel, AgentSessionRecord, AgentSessionState, AgentTurnState,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("state.redb");
+
+    // Simulate an existing v1 database before upgrading to v2.
+    {
+        let mut db = redb::Database::create(&db_path).unwrap();
+        let v = validate_and_migrate(&mut db, &db_path, 1).unwrap();
+        assert_eq!(v, 1);
+    }
+
+    // Opening with StorageHandle runs v1 -> v2 migration and creates `.pre-v2.bak`.
+    let storage = StorageHandle::open(dir.path(), 64).unwrap();
+    assert!(dir.path().join("state.redb.pre-v2.bak").exists());
+
+    let now = storage.now_ms();
+    let sess = AgentSessionRecord {
+        session_id: "ags_01".into(),
+        owner_principal_id: "alice".into(),
+        machine_id: "node-a".into(),
+        profile_id: "pi".into(),
+        bound_agent_id: None,
+        forked_from_session_id: None,
+        native_session_id: None,
+        cwd: None,
+        extra_dirs: vec![],
+        model: None,
+        access: AgentAccessLevel::Workspace,
+        state: AgentSessionState::Active,
+        labels: Default::default(),
+        created_at_ms: now,
+        updated_at_ms: now,
+        active_turn_id: Some("agt_transient".into()),
+        active_turn_state: Some(AgentTurnState::Running),
+        last_turn_id: Some("agt_prev".into()),
+    };
+
+    // Upsert strips transient turn overlay fields before persisting
+    let res = storage
+        .execute_with_idempotency(
+            StorageCommand::UpsertAgentSession {
+                record: sess.clone(),
+                caller_principal_id: "alice".into(),
+                caller_is_admin: false,
+            },
+            Some(IdempotencyCommit {
+                principal_id: "alice".into(),
+                method: "agent.session_open".into(),
+                key: "open-k1".into(),
+                params_hash: "h1".into(),
+                expires_at_ms: now + 60_000,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let CommandResult::AgentSession(saved) = res else {
+        panic!("expected AgentSession");
+    };
+    assert!(saved.active_turn_id.is_none());
+    assert!(saved.active_turn_state.is_none());
+    assert!(saved.last_turn_id.is_none());
+
+    // Pre-check idempotency lookup works
+    let idem = storage
+        .get_idempotency("alice", "agent.session_open", "open-k1", now)
+        .unwrap()
+        .expect("idempotency record must exist");
+    assert_eq!(idem.params_hash, "h1");
+    assert!(storage
+        .get_idempotency("alice", "agent.session_open", "open-k1", now + 60_001)
+        .unwrap()
+        .is_none());
+
+    // Cross-machine UpdateAgentSessionMeta MUST fail with Forbidden
+    let err = storage
+        .execute(StorageCommand::UpdateAgentSessionMeta {
+            session_id: "ags_01".into(),
+            machine_id: "evil-node".into(),
+            native_session_id: Some("native-1".into()),
+            resolved_cwd: Some("/tmp".into()),
+            updated_at_ms: now + 10,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Forbidden);
+
+    // Legitimate UpdateAgentSessionMeta writes native_session_id and fills missing cwd
+    let CommandResult::AgentSession(updated) = storage
+        .execute(StorageCommand::UpdateAgentSessionMeta {
+            session_id: "ags_01".into(),
+            machine_id: "node-a".into(),
+            native_session_id: Some("native-1".into()),
+            resolved_cwd: Some("/work".into()),
+            updated_at_ms: now + 20,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected AgentSession");
+    };
+    assert_eq!(updated.native_session_id.as_deref(), Some("native-1"));
+    assert_eq!(updated.cwd.as_deref(), Some("/work"));
+
+    // Non-owner cannot close
+    let err = storage
+        .execute(StorageCommand::CloseAgentSession {
+            session_id: "ags_01".into(),
+            caller_principal_id: "bob".into(),
+            caller_is_admin: false,
+            updated_at_ms: now + 30,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Forbidden);
+
+    // Owner closes session
+    let CommandResult::AgentSession(closed) = storage
+        .execute(StorageCommand::CloseAgentSession {
+            session_id: "ags_01".into(),
+            caller_principal_id: "alice".into(),
+            caller_is_admin: false,
+            updated_at_ms: now + 40,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected AgentSession");
+    };
+    assert_eq!(closed.state, AgentSessionState::Closed);
+
+    // Updating a Closed session MUST fail with Conflict (never resurrect)
+    let err = storage
+        .execute(StorageCommand::UpdateAgentSessionMeta {
+            session_id: "ags_01".into(),
+            machine_id: "node-a".into(),
+            native_session_id: Some("native-2".into()),
+            resolved_cwd: None,
+            updated_at_ms: now + 50,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Conflict);
+
+    // Retention purge removes closed session past cutoff while keeping active sessions
+    let mut active_sess = sess;
+    active_sess.session_id = "ags_02".into();
+    storage
+        .execute(StorageCommand::UpsertAgentSession {
+            record: active_sess,
+            caller_principal_id: "alice".into(),
+            caller_is_admin: false,
+        })
+        .await
+        .unwrap();
+
+    storage
+        .sweep_periodic_maintenance_with_agent_retention(now + 10_000, 30 * 86_400_000, 1_000)
+        .await
+        .unwrap();
+
+    assert!(storage.get_agent_session("ags_01").unwrap().is_none());
+    assert!(storage.get_agent_session("ags_02").unwrap().is_some());
 }
