@@ -155,7 +155,7 @@ impl PrincipalRecord {
     }
 }
 
-/// `system.hello` parameters (`framed` kept as `herdr-core` compatibility alias for `FramedBinary`).
+/// `system.hello` parameters.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HelloParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,18 +164,14 @@ pub struct HelloParams {
     pub protocol_generation: Option<u32>,
     #[serde(default)]
     pub features: Vec<FeatureFlag>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub framed: Option<bool>,
 }
 
 impl HelloParams {
-    /// Returns true if the client requested binary framing via `framed: true` or `FeatureFlag::FramedBinary`.
+    /// Returns true if the client requested binary framing via `FeatureFlag::FramedBinary`.
     pub fn wants_framed(&self) -> bool {
-        self.framed.unwrap_or(false)
-            || self
-                .features
-                .iter()
-                .any(|f| matches!(f, FeatureFlag::FramedBinary))
+        self.features
+            .iter()
+            .any(|f| matches!(f, FeatureFlag::FramedBinary))
     }
 }
 
@@ -202,7 +198,7 @@ pub struct PingResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DiscoverParams {}
 
-/// `system.status` (and `herdr-core` alias `server.status`) parameters.
+/// `system.status` parameters.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StatusParams {}
 

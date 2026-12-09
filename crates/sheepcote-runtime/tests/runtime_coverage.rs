@@ -576,12 +576,11 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
         },
     );
 
-    // Hello negotiation (including compat `framed` alias + ExecStderrFrame)
+    // Hello negotiation (FeatureFlag::FramedBinary + ExecStderrFrame)
     assert!(admin_sess
         .call_rpc(
             "system.hello",
             json!({
-                "framed": true,
                 "features": [
                     FeatureFlag::FramedBinary,
                     FeatureFlag::AutomaticInput,
@@ -597,7 +596,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
     assert!(m1_sess
         .call_rpc(
             "system.hello",
-            json!({ "framed": true, "features": [FeatureFlag::FramedBinary] }),
+            json!({ "features": [FeatureFlag::FramedBinary] }),
         )
         .await
         .unwrap()
@@ -633,11 +632,18 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
         .error
         .is_none());
     assert!(admin_sess
-        .call_rpc("server.status", json!({}))
+        .call_rpc("system.status", json!({}))
         .await
         .unwrap()
         .error
         .is_none());
+    // Removed herdr-core alias `server.status` must not be routed on native runtime
+    assert!(admin_sess
+        .call_rpc("server.status", json!({}))
+        .await
+        .unwrap()
+        .error
+        .is_some());
     assert!(admin_sess
         .call_rpc("system.inspect", json!({}))
         .await
@@ -3025,10 +3031,7 @@ async fn libghostty_vt_runtime_acceptance_matrix() {
             SessionConfig::client_default(),
         );
         let _ = sess
-            .call_rpc(
-                "system.hello",
-                json!({ "framed": true, "features": features }),
-            )
+            .call_rpc("system.hello", json!({ "features": features }))
             .await
             .unwrap();
         sess

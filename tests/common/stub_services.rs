@@ -119,7 +119,7 @@ impl StubHub {
                 )
             }
             "system.ping" => RpcResponse::ok(req.id, json!({ "ts_ms": 1_700_000_000_000u64 })),
-            "system.status" | "server.status" => RpcResponse::ok(
+            "system.status" => RpcResponse::ok(
                 req.id,
                 json!({
                     "role": "hub",
@@ -388,7 +388,7 @@ impl RpcDispatcher for StubWorker {
                 }),
             ),
             "system.ping" => RpcResponse::ok(req.id, json!({ "ts_ms": 1u64 })),
-            "system.status" | "server.status" => RpcResponse::ok(
+            "system.status" => RpcResponse::ok(
                 req.id,
                 json!({
                     "role": "worker-stub",
@@ -445,7 +445,7 @@ impl SessionHandler for StubWorker {
                 }),
             ),
             "system.ping" => RpcResponse::ok(req.id, json!({ "ts_ms": 1u64 })),
-            "system.status" | "server.status" => RpcResponse::ok(
+            "system.status" => RpcResponse::ok(
                 req.id,
                 json!({
                     "role": "worker-stub",

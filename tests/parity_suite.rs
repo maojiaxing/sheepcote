@@ -79,7 +79,6 @@ async fn connect_client_ssh(
         .call_rpc(
             "system.hello",
             json!({
-                "framed": true,
                 "features": [
                     FeatureFlag::FramedBinary,
                     FeatureFlag::AutomaticInput,
@@ -112,7 +111,6 @@ async fn connect_client_ws(url: &str, token: &str, tls_fp: &str) -> SessionHandl
         .call_rpc(
             "system.hello",
             json!({
-                "framed": true,
                 "features": [
                     FeatureFlag::FramedBinary,
                     FeatureFlag::AutomaticInput,
@@ -362,7 +360,6 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         .call_rpc(
             "system.hello",
             json!({
-                "framed": true,
                 "features": [
                     FeatureFlag::FramedBinary,
                     FeatureFlag::ReverseTunnel,
@@ -447,7 +444,6 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         .call_rpc(
             "system.hello",
             json!({
-                "framed": true,
                 "features": [
                     FeatureFlag::FramedBinary,
                     FeatureFlag::ReverseTunnel,
@@ -1196,7 +1192,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         Some(admin_token),
         Some(&tls.fingerprint_sha256),
         None,
-        &RpcRequest::new(RpcId::Number(1), "server.status", json!({})),
+        &RpcRequest::new(RpcId::Number(1), "system.status", json!({})),
     )
     .await
     .unwrap();

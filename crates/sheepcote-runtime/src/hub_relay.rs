@@ -717,7 +717,6 @@ impl HubRelay {
                             .call_rpc(
                                 "system.hello",
                                 serde_json::json!({
-                                    "framed": true,
                                     "features": [
                                         FeatureFlag::FramedBinary,
                                         FeatureFlag::AutomaticInput,

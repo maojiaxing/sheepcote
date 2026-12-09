@@ -42,14 +42,13 @@ pub async fn spawn_via_pipe(cmd: &str, args: &[String]) -> Result<Box<dyn Sessio
         .take()
         .ok_or_else(|| anyhow!("missing child stdout"))?;
 
-    // Send Plain newline-delimited `system.hello { framed: true }` to trigger lossless upgrade.
+    // Send Plain newline-delimited `system.hello` with `framed_binary` to trigger lossless upgrade.
     let hello = RpcRequest::new(
         RpcId::Number(1),
         "system.hello",
         json!({
             "client_name": "sheepcote-via-pipe",
             "protocol_generation": 1,
-            "framed": true,
             "features": [
                 FeatureFlag::FramedBinary,
                 FeatureFlag::AutomaticInput,

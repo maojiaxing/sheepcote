@@ -138,7 +138,7 @@ async fn plain_mode_status_docs_cas_exec_file_and_schema() {
     assert_eq!(st["result"]["role"], "standalone");
     assert!(st["result"]["pid"].as_u64().is_some());
 
-    // 2. rpc.discover via query_herdr_schema helper
+    // 2. rpc.discover via query_herdr_schema helper (independent 31-method herdr schema)
     let schema = query_herdr_schema(&sock_path).await.unwrap();
     let method_names: Vec<&str> = schema["methods"]
         .as_array()
@@ -146,13 +146,18 @@ async fn plain_mode_status_docs_cas_exec_file_and_schema() {
         .iter()
         .filter_map(|m| m["name"].as_str())
         .collect();
+    assert_eq!(method_names.len(), 31);
+    assert_eq!(
+        method_names,
+        sheepcote_proto::herdr::herdr_public_method_names()
+    );
     for expected in [
         "hello",
         "server.status",
         "terminal.run",
         "terminal.attach",
         "terminal.put_begin",
-        "exec",
+        "machine.exec",
         "doc.get",
         "doc.set",
         "events.subscribe",
@@ -165,10 +170,18 @@ async fn plain_mode_status_docs_cas_exec_file_and_schema() {
             "missing `{expected}` in herdr OpenRPC schema"
         );
     }
+    assert!(
+        !method_names.contains(&"exec"),
+        "non-public legacy `exec` must not appear in public herdr OpenRPC schema"
+    );
 
-    // 3. template.* returns not_supported; framed-only methods return invalid_state in Plain mode
+    // 3. template.* and undeclared native methods return -32601; framed-only methods return invalid_state in Plain mode
     let tmpl = plain_rpc(&mut w, &mut br, 2, "template.list", json!({})).await;
     assert_eq!(tmpl["error"]["data"]["kind"], "not_supported");
+
+    let native_rejected = plain_rpc(&mut w, &mut br, 22, "agent.list", json!({})).await;
+    assert_eq!(native_rejected["error"]["code"], -32601);
+    assert_eq!(native_rejected["error"]["data"]["kind"], "not_supported");
 
     let att = plain_rpc(
         &mut w,

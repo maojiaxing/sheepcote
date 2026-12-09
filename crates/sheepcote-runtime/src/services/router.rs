@@ -640,7 +640,7 @@ impl HubRuntime {
             },
             "system.ping" => ok_json(req.id, handle_ping(self.storage.now_ms())),
             "rpc.discover" => RpcResponse::ok(req.id, sheepcote_proto::generate_openrpc_document()),
-            "system.status" | "server.status" => {
+            "system.status" => {
                 let role = self.config.read().unwrap().role.as_str();
                 ok_json(
                     req.id,
@@ -1755,7 +1755,6 @@ impl WorkerRuntime {
                             json!({
                                 "client_name": format!("worker-{}", self.machine_id),
                                 "protocol_generation": 1,
-                                "framed": true,
                                 "features": [
                                     FeatureFlag::FramedBinary,
                                     FeatureFlag::AutomaticInput,
@@ -1848,7 +1847,7 @@ impl WorkerRuntime {
                 ),
             ),
             "rpc.discover" => RpcResponse::ok(req.id, sheepcote_proto::generate_openrpc_document()),
-            "system.status" | "server.status" => ok_json(
+            "system.status" => ok_json(
                 req.id,
                 StatusResult {
                     role: "worker".to_string(),

@@ -37,14 +37,14 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Opens a LocalIpc client connection and upgrades from Plain -> Framed via `system.hello { framed: true }`.
+/// Opens a LocalIpc client connection and upgrades from Plain -> Framed via `system.hello` (`framed_binary`).
 async fn connect_local_ipc_framed(state_dir: &Path) -> Box<dyn SessionTransport> {
     let mut stream = LocalIpcStream::connect(state_dir, LocalEndpointKind::Rpc)
         .await
         .expect("connect LocalIpc");
 
-    // Verify Plain RPC works BEFORE framing upgrade (including herdr-core `server.status` alias)
-    let status_req = RpcRequest::new(RpcId::Number(1), "server.status", json!({}));
+    // Verify Plain RPC works BEFORE framing upgrade
+    let status_req = RpcRequest::new(RpcId::Number(1), "system.status", json!({}));
     let mut line = serde_json::to_vec(&status_req).unwrap();
     line.push(b'\n');
     stream.write_all(&line).await.unwrap();
@@ -67,8 +67,12 @@ async fn connect_local_ipc_framed(state_dir: &Path) -> Box<dyn SessionTransport>
     assert!(resp.error.is_none());
     assert_eq!(resp.result.unwrap()["role"], "hub");
 
-    // Now upgrade via `system.hello { framed: true }`
-    let hello_req = RpcRequest::new(RpcId::Number(2), "system.hello", json!({ "framed": true }));
+    // Now upgrade via `system.hello` with `FeatureFlag::FramedBinary`
+    let hello_req = RpcRequest::new(
+        RpcId::Number(2),
+        "system.hello",
+        json!({ "features": [FeatureFlag::FramedBinary] }),
+    );
     let mut hline = serde_json::to_vec(&hello_req).unwrap();
     hline.push(b'\n');
     stream.write_all(&hline).await.unwrap();
@@ -96,25 +100,23 @@ async fn connect_local_ipc_framed(state_dir: &Path) -> Box<dyn SessionTransport>
 
 /// Runs the full Stage 2 parity assertions against a connected client session targeting `target_machine`.
 async fn assert_parity_on_session(client: &SessionHandle, target_machine: &str, hub: &StubHub) {
-    // 1. system.hello with `framed: true` compat alias + ExecStderrFrame
+    // 1. system.hello with FramedBinary + ExecStderrFrame
     let hello = client
         .call_rpc(
             "system.hello",
             json!({
                 "client_name": "parity-client",
                 "protocol_generation": 1,
-                "framed": true,
-                "features": [FeatureFlag::ExecStderrFrame]
+                "features": [FeatureFlag::FramedBinary, FeatureFlag::ExecStderrFrame]
             }),
         )
         .await
         .unwrap();
     assert!(hello.error.is_none(), "hello failed: {:?}", hello.error);
 
-    // 2. herdr-core `server.status` alias == `system.status`
+    // 2. Native `system.status`
     let s1 = client.call_rpc("system.status", json!({})).await.unwrap();
-    let s2 = client.call_rpc("server.status", json!({})).await.unwrap();
-    assert_eq!(s1.result.unwrap()["role"], s2.result.unwrap()["role"]);
+    assert_eq!(s1.result.unwrap()["role"], "hub");
 
     // 3. Relayed non-streaming RPC (`machine.exec`)
     let exec_resp = client
@@ -497,7 +499,7 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
         Some(bearer_token),
         Some(&tls.fingerprint_sha256),
         None,
-        &RpcRequest::new(RpcId::Number(10), "server.status", json!({})),
+        &RpcRequest::new(RpcId::Number(10), "system.status", json!({})),
     )
     .await
     .unwrap();

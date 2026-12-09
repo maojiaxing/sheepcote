@@ -21,7 +21,7 @@ pub struct MethodDescriptor {
     pub is_notification: bool,
 }
 
-fn schema_for<T: JsonSchema>() -> Value {
+pub(crate) fn schema_for<T: JsonSchema>() -> Value {
     let settings = SchemaSettings::draft07().with(|s| {
         s.inline_subschemas = false;
     });
@@ -45,7 +45,7 @@ fn desc<P: JsonSchema, R: JsonSchema>(
     }
 }
 
-/// Returns the complete registry of all 8 kernel namespaces + `rpc.discover` + `server.status` alias.
+/// Returns the complete registry of all 8 kernel namespaces + `rpc.discover`.
 pub fn all_method_descriptors() -> Vec<MethodDescriptor> {
     use ErrorKind::*;
     vec![
@@ -68,11 +68,6 @@ pub fn all_method_descriptors() -> Vec<MethodDescriptor> {
         desc::<StatusParams, StatusResult>(
             "system.status",
             "Return process role, uptime, and active session/tunnel/terminal counts",
-            vec![Unauthorized, Forbidden],
-        ),
-        desc::<StatusParams, StatusResult>(
-            "server.status",
-            "herdr-core compatibility alias routed to system.status",
             vec![Unauthorized, Forbidden],
         ),
         desc::<ReloadParams, ReloadResult>(

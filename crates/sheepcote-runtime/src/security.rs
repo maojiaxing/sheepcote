@@ -25,7 +25,6 @@ pub const BASELINE_METHODS: &[&str] = &[
     "system.ping",
     "rpc.discover",
     "system.status",
-    "server.status",
 ];
 
 /// Hub-side authoritative policy engine for all principal-scoped ACL decisions.

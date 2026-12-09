@@ -126,11 +126,10 @@ fn strict_jsonrpc_and_meta_nesting() {
 }
 
 #[test]
-fn herdr_core_compat_aliases_and_open_enums() {
-    // HelloParams.framed alias
+fn native_hello_schema_purity_and_open_enums() {
+    // Native HelloParams uses FeatureFlag::FramedBinary (no herdr `framed` field)
     let h: HelloParams = serde_json::from_value(json!({
-        "framed": true,
-        "features": ["automatic_input", "future_ext_flag"]
+        "features": ["framed_binary", "automatic_input", "future_ext_flag"]
     }))
     .unwrap();
     assert!(h.wants_framed());
@@ -138,17 +137,32 @@ fn herdr_core_compat_aliases_and_open_enums() {
         .features
         .contains(&FeatureFlag::Unknown("future_ext_flag".to_string())));
 
-    // server.status is registered in OpenRPC doc
+    // Passing legacy `framed: true` alone does NOT enable framing on native HelloParams
+    let legacy_only: HelloParams = serde_json::from_value(json!({
+        "framed": true
+    }))
+    .unwrap();
+    assert!(!legacy_only.wants_framed());
+
+    // Native OpenRPC document excludes herdr-core aliases (`server.status`, `HelloParams.framed`)
     let doc = generate_openrpc_document();
-    let names: Vec<&str> = doc["methods"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|m| m["name"].as_str())
-        .collect();
-    assert!(names.contains(&"server.status"));
+    let methods = doc["methods"].as_array().unwrap();
+    let names: Vec<&str> = methods.iter().filter_map(|m| m["name"].as_str()).collect();
+    assert!(!names.contains(&"server.status"));
     assert!(names.contains(&"system.status"));
     assert!(names.contains(&"rpc.discover"));
+
+    let hello_method = methods
+        .iter()
+        .find(|m| m["name"] == "system.hello")
+        .expect("system.hello registered");
+    let hello_props = hello_method["params"][0]["schema"]["properties"]
+        .as_object()
+        .unwrap();
+    assert!(
+        !hello_props.contains_key("framed"),
+        "native system.hello schema must not contain herdr `framed` field"
+    );
 
     // Open ErrorKind deserialization & -32099 fallback
     let unknown_kind: ErrorKind = serde_json::from_str("\"brand_new_future_err\"").unwrap();
@@ -168,6 +182,266 @@ fn herdr_core_compat_aliases_and_open_enums() {
         RpcMessage::parse_slice(&encoded).unwrap(),
         RpcMessage::Response(resp)
     );
+}
+
+#[cfg(feature = "herdr")]
+#[test]
+fn herdr_schema_is_fresh() {
+    use sheepcote_proto::herdr::generate_herdr_openrpc_document;
+
+    let doc = generate_herdr_openrpc_document();
+    let pretty = serde_json::to_string_pretty(&doc).unwrap() + "\n";
+    let schema_path = workspace_root().join("schema").join("herdr.openrpc.json");
+
+    if std::env::var("UPDATE_HERDR_SCHEMA").as_deref() == Ok("1") {
+        if let Some(parent) = schema_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&schema_path, &pretty).unwrap();
+        return;
+    }
+
+    let on_disk = std::fs::read_to_string(&schema_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read {}: {e}. Run `UPDATE_HERDR_SCHEMA=1 cargo test -p sheepcote-proto --test schema_guard`",
+            schema_path.display()
+        )
+    });
+    assert_eq!(
+        on_disk, pretty,
+        "schema/herdr.openrpc.json is stale; regenerate with UPDATE_HERDR_SCHEMA=1"
+    );
+}
+
+#[cfg(feature = "herdr")]
+#[test]
+fn herdr_schema_backward_compatibility_guard() {
+    use sheepcote_proto::herdr::generate_herdr_openrpc_document;
+
+    let released_path = workspace_root()
+        .join("schema")
+        .join("herdr.released.openrpc.json");
+    let current = generate_herdr_openrpc_document();
+
+    // Verify self-compatibility and negative breaking-change detection
+    assert!(schema_is_backward_compatible(&current, &current).is_ok());
+
+    let mut broken = current.clone();
+    broken
+        .get_mut("methods")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .retain(|m| m.get("name").and_then(|v| v.as_str()) != Some("server.status"));
+    let errs = schema_is_backward_compatible(&current, &broken).unwrap_err();
+    assert!(errs.iter().any(|e| e.contains("server.status")));
+
+    if !released_path.exists() {
+        // Pre-v1.0: skip released check until schema/herdr.released.openrpc.json is frozen.
+        return;
+    }
+    let released: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&released_path).unwrap()).unwrap();
+    schema_is_backward_compatible(&released, &current)
+        .expect("breaking schema change against schema/herdr.released.openrpc.json");
+}
+
+#[cfg(feature = "herdr")]
+#[test]
+fn herdr_schema_matches_public_methods_and_components() {
+    use sheepcote_proto::herdr::{
+        generate_herdr_openrpc_document, herdr_public_method_names, HERDR_SCHEMA_VERSION,
+    };
+
+    let doc = generate_herdr_openrpc_document();
+    assert_eq!(doc["openrpc"], "1.2.6");
+    assert_eq!(doc["info"]["version"], HERDR_SCHEMA_VERSION);
+
+    let names: Vec<&str> = doc["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    let expected = herdr_public_method_names();
+    assert_eq!(names.len(), 31, "herdr public surface must have 31 methods");
+    assert_eq!(names, expected);
+
+    // Non-public internal compat methods & native-only methods must not leak into herdr.openrpc.json
+    for excluded in [
+        "exec",
+        "doc.delete",
+        "doc.list",
+        "events.poll",
+        "terminal.report_status",
+        "system.hello",
+        "system.status",
+        "agent.list",
+        "inbox.send",
+        "store.get",
+    ] {
+        assert!(
+            !names.contains(&excluded),
+            "`{excluded}` must not appear in public schema/herdr.openrpc.json"
+        );
+    }
+
+    let schemas = doc["components"]["schemas"].as_object().unwrap();
+    for expected_comp in [
+        "HerdrCoreInfo",
+        "HerdrTerminal",
+        "HerdrTerminalStatus",
+        "HerdrTerminalForeground",
+        "HerdrErrorKind",
+        "HerdrErrorData",
+        "HerdrEvent",
+    ] {
+        assert!(
+            schemas.contains_key(expected_comp),
+            "missing component schema `{expected_comp}`"
+        );
+    }
+}
+
+#[cfg(feature = "herdr")]
+#[test]
+fn herdr_dto_serde_roundtrip_and_aliases() {
+    use sheepcote_proto::herdr::*;
+
+    // HelloParams aliases & framing detection
+    let h1: HerdrHelloParams = serde_json::from_value(json!({
+        "framed": true,
+        "generation": 1,
+        "features": ["automatic_input"]
+    }))
+    .unwrap();
+    assert!(h1.wants_framed());
+    assert_eq!(h1.protocol_generation, Some(1));
+
+    let h2: HerdrHelloParams = serde_json::from_value(json!({
+        "features": ["framed_binary"]
+    }))
+    .unwrap();
+    assert!(h2.wants_framed());
+
+    let h3: HerdrHelloParams = serde_json::from_value(json!({})).unwrap();
+    assert!(!h3.wants_framed());
+
+    // Terminal target aliases (`target`, `id`, `terminal_id`, `machine` -> `on`)
+    let t1: HerdrTerminalTargetParams =
+        serde_json::from_value(json!({ "target": "box/t1", "machine": "m1" })).unwrap();
+    assert_eq!(t1.terminal, "box/t1");
+    assert_eq!(t1.on.as_deref(), Some("m1"));
+
+    let t2: HerdrTerminalRunParams =
+        serde_json::from_value(json!({ "cmd": "echo hi", "size": { "cols": 80, "rows": 24 } }))
+            .unwrap();
+    assert_eq!(t2.argv, Some(HerdrCommandSpec::Shell("echo hi".into())));
+    assert_eq!(t2.size.unwrap().cols, Some(80));
+
+    let t3: HerdrTerminalSendParams =
+        serde_json::from_value(json!({ "id": "t2", "input": "ls", "force": true })).unwrap();
+    assert_eq!(t3.terminal, "t2");
+    assert_eq!(t3.text, "ls");
+    assert_eq!(t3.force, Some(true));
+
+    let w1: HerdrTerminalWaitParams =
+        serde_json::from_value(json!({ "terminal": "t2", "until": "exited", "timeout": 2.5 }))
+            .unwrap();
+    assert_eq!(w1.until, Some(HerdrWaitUntil::Shorthand("exited".into())));
+
+    // File, doc, put, machine aliases
+    let fe: HerdrFileEditParams =
+        serde_json::from_value(json!({ "path": "a.txt", "old_text": "a", "new_text": "b" }))
+            .unwrap();
+    assert_eq!(fe.old.as_deref(), Some("a"));
+    assert_eq!(fe.new.as_deref(), Some("b"));
+
+    let dg: HerdrDocGetParams = serde_json::from_value(json!({ "key": "layout" })).unwrap();
+    assert_eq!(dg.name, "layout");
+
+    let pb: HerdrTerminalPutBeginParams = serde_json::from_value(json!({
+        "terminal_id": "t1",
+        "filename": "a.bin",
+        "size": 12
+    }))
+    .unwrap();
+    assert_eq!(pb.terminal, "t1");
+    assert_eq!(pb.name, "a.bin");
+    assert_eq!(pb.bytes, Some(12));
+
+    let pc: HerdrTerminalPutChunkParams =
+        serde_json::from_value(json!({ "upload_id": "u1", "data_b64": "YWJj" })).unwrap();
+    assert_eq!(pc.transfer, "u1");
+    assert_eq!(pc.data.as_deref(), Some("YWJj"));
+
+    let ma: HerdrMachineAddParams =
+        serde_json::from_value(json!({ "machine_id": "m2", "command": "ssh" })).unwrap();
+    assert_eq!(ma.name, "m2");
+    assert_eq!(ma.via_command.as_deref(), Some("ssh"));
+
+    // HerdrErrorKind complete coverage + open-enum roundtrip + From<&ErrorKind>
+    let all_herdr_kinds = [
+        HerdrErrorKind::NotFound,
+        HerdrErrorKind::Conflict,
+        HerdrErrorKind::InvalidParams,
+        HerdrErrorKind::InvalidState,
+        HerdrErrorKind::NotSupported,
+        HerdrErrorKind::Busy,
+        HerdrErrorKind::Blocked,
+        HerdrErrorKind::Forbidden,
+        HerdrErrorKind::Unauthorized,
+        HerdrErrorKind::QuotaExceeded,
+        HerdrErrorKind::RateLimited,
+        HerdrErrorKind::Unavailable,
+        HerdrErrorKind::Internal,
+        HerdrErrorKind::Unknown("future_herdr_err".into()),
+    ];
+    for k in &all_herdr_kinds {
+        let s = serde_json::to_string(k).unwrap();
+        let parsed: HerdrErrorKind = serde_json::from_str(&s).unwrap();
+        assert_eq!(&parsed, k);
+        assert_eq!(&HerdrErrorKind::from_str_open(k.as_str()), k);
+        let _ = k.rpc_code();
+        let _ = k.default_retryable();
+    }
+    let all_native_kinds = [
+        ErrorKind::NotFound,
+        ErrorKind::Conflict,
+        ErrorKind::InvalidParams,
+        ErrorKind::UnsupportedMode,
+        ErrorKind::Busy,
+        ErrorKind::Blocked,
+        ErrorKind::Forbidden,
+        ErrorKind::Unauthorized,
+        ErrorKind::QuotaExceeded,
+        ErrorKind::RateLimited,
+        ErrorKind::Unavailable,
+        ErrorKind::Internal,
+        ErrorKind::Unknown("custom_x".into()),
+    ];
+    for nk in &all_native_kinds {
+        let hk = HerdrErrorKind::from(nk);
+        if *nk == ErrorKind::UnsupportedMode {
+            assert_eq!(hk, HerdrErrorKind::InvalidState);
+        }
+    }
+
+    // HerdrEventNotification serialization roundtrip
+    let notif = HerdrEventNotification::new(HerdrEvent::Doc {
+        seq: 7,
+        data: HerdrDocEventData {
+            name: "layout".into(),
+            version: 3,
+        },
+    });
+    let val = serde_json::to_value(&notif).unwrap();
+    assert_eq!(val["method"], "event");
+    assert_eq!(val["params"]["type"], "doc");
+    assert_eq!(val["params"]["seq"], 7);
+    assert_eq!(val["params"]["data"]["name"], "layout");
+    let roundtrip: HerdrEventNotification = serde_json::from_value(val).unwrap();
+    assert_eq!(roundtrip, notif);
 }
 
 #[test]

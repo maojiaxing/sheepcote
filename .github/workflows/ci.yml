@@ -32,6 +32,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo check --package sheepcote-proto --no-default-features
       - run: cargo test --package sheepcote-proto --test schema_guard
 
   test-matrix:
@@ -96,6 +97,7 @@ jobs:
         run: |
           cargo test --test parity_stage2_stub -- --nocapture
           cargo test --test parity_suite -- --nocapture
+          cargo test --test herdr_compat
           cargo test --test backpressure_relay
           cargo test --test holder_recovery
 

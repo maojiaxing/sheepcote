@@ -1,0 +1,6604 @@
+{
+  "components": {
+    "schemas": {
+      "HerdrCoreInfo": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Identity of the backing `herdr-core` server instance (`hello` / `server.status`).",
+        "properties": {
+          "id": {
+            "description": "Stable 32-hex core identity.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Display hostname of the core instance.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "HerdrCoreInfo",
+        "type": "object"
+      },
+      "HerdrErrorData": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "HerdrErrorKind": {
+            "description": "Open herdr-core error kind (known: not_found, conflict, invalid_params, invalid_state, not_supported, busy, blocked, forbidden, unauthorized, quota_exceeded, rate_limited, unavailable, internal).",
+            "type": "string"
+          }
+        },
+        "description": "Structured `error.data` payload returned by the `herdr-core` compatibility endpoint.",
+        "properties": {
+          "current_version": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "details": true,
+          "hint": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/definitions/HerdrErrorKind"
+          },
+          "retry_after_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hint",
+          "kind",
+          "retryable"
+        ],
+        "title": "HerdrErrorData",
+        "type": "object"
+      },
+      "HerdrErrorKind": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Open herdr-core error kind (known: not_found, conflict, invalid_params, invalid_state, not_supported, busy, blocked, forbidden, unauthorized, quota_exceeded, rate_limited, unavailable, internal).",
+        "title": "HerdrErrorKind",
+        "type": "string"
+      },
+      "HerdrEvent": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "HerdrDocEventData": {
+            "description": "Payload for `doc` events delivered on `herdr-core` event channels.",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "version"
+            ],
+            "type": "object"
+          },
+          "HerdrEmptyObject": {
+            "description": "Empty JSON object placeholder for `herdr` event/method payloads.",
+            "type": "object"
+          },
+          "HerdrFinishedEventData": {
+            "description": "Payload for `finished` events delivered on `herdr-core` event channels.",
+            "properties": {
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "finished_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "signal": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "finished_ms",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "HerdrLabelsEventData": {
+            "description": "Payload for `labels` events delivered on `herdr-core` event channels.",
+            "properties": {
+              "labels": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "labels"
+            ],
+            "type": "object"
+          },
+          "HerdrMissedEventData": {
+            "description": "Payload for `missed` (resync) events delivered on `herdr-core` event channels.",
+            "properties": {
+              "terminals": {
+                "items": {
+                  "$ref": "#/definitions/HerdrTerminal"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "terminals"
+            ],
+            "type": "object"
+          },
+          "HerdrStatusEventData": {
+            "description": "Payload for `status` events delivered on `herdr-core` event channels.",
+            "properties": {
+              "status": {
+                "$ref": "#/definitions/HerdrTerminalStatus"
+              },
+              "status_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "turn": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "status",
+              "status_ms",
+              "turn"
+            ],
+            "type": "object"
+          },
+          "HerdrTerminal": {
+            "description": "Complete `herdr-core` Generation 1 terminal record returned by `terminal.*` methods.",
+            "properties": {
+              "address": {
+                "type": "string"
+              },
+              "argv": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "cols": {
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "created_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "die_with_parent": {
+                "type": "boolean"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "finished_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "foreground": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/HerdrTerminalForeground"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "identity": {
+                "type": "string"
+              },
+              "keep": {
+                "type": "boolean"
+              },
+              "labels": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "notify": {
+                "type": "boolean"
+              },
+              "ok": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "parent": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pid": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "records": {
+                "additionalProperties": true,
+                "default": {},
+                "type": "object"
+              },
+              "reported": {
+                "type": "boolean"
+              },
+              "rm": {
+                "type": "boolean"
+              },
+              "rows": {
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "screen": {
+                "description": "Screen rendering fidelity (`\"exact\"`).",
+                "type": "string"
+              },
+              "signal": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "state": {
+                "description": "Lifecycle state (`\"live\"` or `\"finished\"`).",
+                "type": "string"
+              },
+              "status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/HerdrTerminalStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "template": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminal_id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "turn": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "address",
+              "cols",
+              "created_ms",
+              "cwd",
+              "die_with_parent",
+              "id",
+              "identity",
+              "keep",
+              "notify",
+              "reported",
+              "rm",
+              "rows",
+              "screen",
+              "state",
+              "terminal_id",
+              "title",
+              "turn"
+            ],
+            "type": "object"
+          },
+          "HerdrTerminalForeground": {
+            "description": "Live foreground process snapshot reported in `HerdrTerminal.foreground` and `foreground` events.",
+            "properties": {
+              "argv": {
+                "description": "Process argument vector reported by the OS.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "cwd": {
+                "description": "Current working directory of the foreground process.",
+                "type": "string"
+              },
+              "name": {
+                "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                "type": "string"
+              },
+              "pid": {
+                "description": "Foreground process group leader PID.",
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "argv",
+              "cwd",
+              "name",
+              "pid"
+            ],
+            "type": "object"
+          },
+          "HerdrTerminalStatus": {
+            "description": "Terminal agent status object reported in `HerdrTerminal.status` and `status` events.",
+            "properties": {
+              "state": {
+                "description": "Current terminal state (`idle`, `working`, `done`, `blocked`, `error`).",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "`herdr-core` Generation 1 event stream payload (`params` of `method: \"event\"` NDJSON lines).",
+        "oneOf": [
+          {
+            "properties": {
+              "data": {
+                "$ref": "#/definitions/HerdrDocEventData"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "type": {
+                "enum": [
+                  "doc"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "seq",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "$ref": "#/definitions/HerdrStatusEventData"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "terminal": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "status"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "seq",
+              "terminal",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/HerdrTerminalForeground"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "terminal": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "foreground"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "seq",
+              "terminal",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "$ref": "#/definitions/HerdrFinishedEventData"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "terminal": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "finished"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "seq",
+              "terminal",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "$ref": "#/definitions/HerdrMissedEventData"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "type": {
+                "enum": [
+                  "missed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "seq",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "$ref": "#/definitions/HerdrTerminal"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "terminal": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "created"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "seq",
+              "terminal",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "$ref": "#/definitions/HerdrLabelsEventData"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "terminal": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "labels"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "seq",
+              "terminal",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "$ref": "#/definitions/HerdrEmptyObject"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "terminal": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "removed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "seq",
+              "terminal",
+              "type"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "HerdrEvent"
+      },
+      "HerdrTerminal": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "HerdrTerminalForeground": {
+            "description": "Live foreground process snapshot reported in `HerdrTerminal.foreground` and `foreground` events.",
+            "properties": {
+              "argv": {
+                "description": "Process argument vector reported by the OS.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "cwd": {
+                "description": "Current working directory of the foreground process.",
+                "type": "string"
+              },
+              "name": {
+                "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                "type": "string"
+              },
+              "pid": {
+                "description": "Foreground process group leader PID.",
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "argv",
+              "cwd",
+              "name",
+              "pid"
+            ],
+            "type": "object"
+          },
+          "HerdrTerminalStatus": {
+            "description": "Terminal agent status object reported in `HerdrTerminal.status` and `status` events.",
+            "properties": {
+              "state": {
+                "description": "Current terminal state (`idle`, `working`, `done`, `blocked`, `error`).",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Complete `herdr-core` Generation 1 terminal record returned by `terminal.*` methods.",
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "argv": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cols": {
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "created_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "die_with_parent": {
+            "type": "boolean"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "finished_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "foreground": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/HerdrTerminalForeground"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "keep": {
+            "type": "boolean"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "type": "object"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notify": {
+            "type": "boolean"
+          },
+          "ok": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pid": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "records": {
+            "additionalProperties": true,
+            "default": {},
+            "type": "object"
+          },
+          "reported": {
+            "type": "boolean"
+          },
+          "rm": {
+            "type": "boolean"
+          },
+          "rows": {
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "screen": {
+            "description": "Screen rendering fidelity (`\"exact\"`).",
+            "type": "string"
+          },
+          "signal": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "Lifecycle state (`\"live\"` or `\"finished\"`).",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/HerdrTerminalStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "template": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "terminal_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "turn": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "address",
+          "cols",
+          "created_ms",
+          "cwd",
+          "die_with_parent",
+          "id",
+          "identity",
+          "keep",
+          "notify",
+          "reported",
+          "rm",
+          "rows",
+          "screen",
+          "state",
+          "terminal_id",
+          "title",
+          "turn"
+        ],
+        "title": "HerdrTerminal",
+        "type": "object"
+      },
+      "HerdrTerminalForeground": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Live foreground process snapshot reported in `HerdrTerminal.foreground` and `foreground` events.",
+        "properties": {
+          "argv": {
+            "description": "Process argument vector reported by the OS.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "description": "Current working directory of the foreground process.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+            "type": "string"
+          },
+          "pid": {
+            "description": "Foreground process group leader PID.",
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "argv",
+          "cwd",
+          "name",
+          "pid"
+        ],
+        "title": "HerdrTerminalForeground",
+        "type": "object"
+      },
+      "HerdrTerminalStatus": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Terminal agent status object reported in `HerdrTerminal.status` and `status` events.",
+        "properties": {
+          "state": {
+            "description": "Current terminal state (`idle`, `working`, `done`, `blocked`, `error`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "HerdrTerminalStatus",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "description": "Independent herdr-core Generation 1 compatible wire contract backed by sheepcote",
+    "title": "sheepcote herdr-core Compatible OpenRPC API",
+    "version": "1.0.0"
+  },
+  "methods": [
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        }
+      ],
+      "name": "hello",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`hello` request parameters.",
+            "properties": {
+              "client_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "features": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "framed": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "protocol_generation": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "title": "HerdrHelloParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "HerdrCoreInfo": {
+              "description": "Identity of the backing `herdr-core` server instance (`hello` / `server.status`).",
+              "properties": {
+                "id": {
+                  "description": "Stable 32-hex core identity.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Display hostname of the core instance.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "description": "`hello` response payload.",
+          "properties": {
+            "core": {
+              "$ref": "#/definitions/HerdrCoreInfo"
+            },
+            "epoch_id": {
+              "type": "string"
+            },
+            "features": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "framed": {
+              "type": "boolean"
+            },
+            "generation": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "keeps_running_after_logout": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "logout_linger_user": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "methods": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "protocol_generation": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "server": {
+              "type": "string"
+            },
+            "server_version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "core",
+            "epoch_id",
+            "features",
+            "framed",
+            "generation",
+            "methods",
+            "server",
+            "version"
+          ],
+          "title": "HerdrHelloResult",
+          "type": "object"
+        }
+      },
+      "summary": "Negotiate herdr-core protocol generation and optional 9-byte framed upgrade"
+    },
+    {
+      "errors": [
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        }
+      ],
+      "name": "server.status",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Empty parameters object for parameterless `herdr-core` methods.",
+            "title": "HerdrEmptyParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "HerdrCoreInfo": {
+              "description": "Identity of the backing `herdr-core` server instance (`hello` / `server.status`).",
+              "properties": {
+                "id": {
+                  "description": "Stable 32-hex core identity.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Display hostname of the core instance.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "description": "`server.status` response payload.",
+          "properties": {
+            "active_sessions": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "active_terminals": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "active_tunnels": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "core": {
+              "$ref": "#/definitions/HerdrCoreInfo"
+            },
+            "finished": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "holder": true,
+            "holders": {
+              "default": [],
+              "items": true,
+              "type": "array"
+            },
+            "installed_by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "keeps_running_after_logout": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "live": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "logout_linger_user": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "role": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "uptime_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "uptime_s": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "core",
+            "finished",
+            "live",
+            "pid",
+            "uptime_ms",
+            "version"
+          ],
+          "title": "HerdrServerStatusResult",
+          "type": "object"
+        }
+      },
+      "summary": "Return server identity, uptime, and live terminal summary"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32009,
+          "data": {
+            "kind": "quota_exceeded",
+            "retryable": false
+          },
+          "message": "quota_exceeded"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.run",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "HerdrCommandSpec": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "description": "Command specification accepted by `terminal.run`, `machine.exec`, and `exec`."
+              },
+              "HerdrSize": {
+                "description": "Optional terminal viewport size object accepted by `terminal.run`.",
+                "properties": {
+                  "cols": {
+                    "format": "uint16",
+                    "minimum": 0.0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "rows": {
+                    "format": "uint16",
+                    "minimum": 0.0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "description": "`terminal.run` request parameters.",
+            "properties": {
+              "argv": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/HerdrCommandSpec"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "cols": {
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cwd": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "env": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "labels": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "line": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rows": {
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "size": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/HerdrSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "title": "HerdrTerminalRunParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "HerdrTerminalForeground": {
+              "description": "Live foreground process snapshot reported in `HerdrTerminal.foreground` and `foreground` events.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
+            "HerdrTerminalStatus": {
+              "description": "Terminal agent status object reported in `HerdrTerminal.status` and `status` events.",
+              "properties": {
+                "state": {
+                  "description": "Current terminal state (`idle`, `working`, `done`, `blocked`, `error`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "description": "Complete `herdr-core` Generation 1 terminal record returned by `terminal.*` methods.",
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "argv": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "cols": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "created_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "die_with_parent": {
+              "type": "boolean"
+            },
+            "exit_code": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "finished_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "foreground": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HerdrTerminalForeground"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "identity": {
+              "type": "string"
+            },
+            "keep": {
+              "type": "boolean"
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "notify": {
+              "type": "boolean"
+            },
+            "ok": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "parent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "records": {
+              "additionalProperties": true,
+              "default": {},
+              "type": "object"
+            },
+            "reported": {
+              "type": "boolean"
+            },
+            "rm": {
+              "type": "boolean"
+            },
+            "rows": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "screen": {
+              "description": "Screen rendering fidelity (`\"exact\"`).",
+              "type": "string"
+            },
+            "signal": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "state": {
+              "description": "Lifecycle state (`\"live\"` or `\"finished\"`).",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HerdrTerminalStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "status_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "template": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "turn": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "address",
+            "cols",
+            "created_ms",
+            "cwd",
+            "die_with_parent",
+            "id",
+            "identity",
+            "keep",
+            "notify",
+            "reported",
+            "rm",
+            "rows",
+            "screen",
+            "state",
+            "terminal_id",
+            "title",
+            "turn"
+          ],
+          "title": "HerdrTerminal",
+          "type": "object"
+        }
+      },
+      "summary": "Spawn a managed interactive PTY terminal session"
+    },
+    {
+      "errors": [],
+      "name": "templates.list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Empty parameters object for parameterless `herdr-core` methods.",
+            "title": "HerdrEmptyParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`templates.list` response payload.",
+          "properties": {
+            "templates": {
+              "default": [],
+              "items": true,
+              "type": "array"
+            }
+          },
+          "title": "HerdrTemplatesListResult",
+          "type": "object"
+        }
+      },
+      "summary": "List configured agent templates"
+    },
+    {
+      "errors": [
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`terminal.list` request parameters.",
+            "properties": {
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "title": "HerdrTerminalListParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "HerdrTerminal": {
+              "description": "Complete `herdr-core` Generation 1 terminal record returned by `terminal.*` methods.",
+              "properties": {
+                "address": {
+                  "type": "string"
+                },
+                "argv": {
+                  "default": [],
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cols": {
+                  "format": "uint16",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "created_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "cwd": {
+                  "type": "string"
+                },
+                "die_with_parent": {
+                  "type": "boolean"
+                },
+                "exit_code": {
+                  "format": "int32",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "finished_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "foreground": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/HerdrTerminalForeground"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "identity": {
+                  "type": "string"
+                },
+                "keep": {
+                  "type": "boolean"
+                },
+                "labels": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "default": {},
+                  "type": "object"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "notify": {
+                  "type": "boolean"
+                },
+                "ok": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "parent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pid": {
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "records": {
+                  "additionalProperties": true,
+                  "default": {},
+                  "type": "object"
+                },
+                "reported": {
+                  "type": "boolean"
+                },
+                "rm": {
+                  "type": "boolean"
+                },
+                "rows": {
+                  "format": "uint16",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "screen": {
+                  "description": "Screen rendering fidelity (`\"exact\"`).",
+                  "type": "string"
+                },
+                "signal": {
+                  "format": "int32",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "description": "Lifecycle state (`\"live\"` or `\"finished\"`).",
+                  "type": "string"
+                },
+                "status": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/HerdrTerminalStatus"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "status_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "template": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "terminal_id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "turn": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "address",
+                "cols",
+                "created_ms",
+                "cwd",
+                "die_with_parent",
+                "id",
+                "identity",
+                "keep",
+                "notify",
+                "reported",
+                "rm",
+                "rows",
+                "screen",
+                "state",
+                "terminal_id",
+                "title",
+                "turn"
+              ],
+              "type": "object"
+            },
+            "HerdrTerminalForeground": {
+              "description": "Live foreground process snapshot reported in `HerdrTerminal.foreground` and `foreground` events.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
+            "HerdrTerminalStatus": {
+              "description": "Terminal agent status object reported in `HerdrTerminal.status` and `status` events.",
+              "properties": {
+                "state": {
+                  "description": "Current terminal state (`idle`, `working`, `done`, `blocked`, `error`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "description": "`terminal.list` response payload.",
+          "properties": {
+            "hidden_finished": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "items": {
+              "items": {
+                "$ref": "#/definitions/HerdrTerminal"
+              },
+              "type": "array"
+            },
+            "machines": {
+              "default": [],
+              "items": true,
+              "type": "array"
+            },
+            "terminals": {
+              "items": {
+                "$ref": "#/definitions/HerdrTerminal"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "hidden_finished",
+            "items",
+            "terminals"
+          ],
+          "title": "HerdrTerminalListResult",
+          "type": "object"
+        }
+      },
+      "summary": "List active PTY terminals visible to the caller"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Common target selector for single-terminal methods (`get`, `kill`, `rm`, `interrupt`).",
+            "properties": {
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminal": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "terminal"
+            ],
+            "title": "HerdrTerminalTargetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "HerdrTerminalForeground": {
+              "description": "Live foreground process snapshot reported in `HerdrTerminal.foreground` and `foreground` events.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
+            "HerdrTerminalStatus": {
+              "description": "Terminal agent status object reported in `HerdrTerminal.status` and `status` events.",
+              "properties": {
+                "state": {
+                  "description": "Current terminal state (`idle`, `working`, `done`, `blocked`, `error`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "description": "Complete `herdr-core` Generation 1 terminal record returned by `terminal.*` methods.",
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "argv": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "cols": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "created_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "die_with_parent": {
+              "type": "boolean"
+            },
+            "exit_code": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "finished_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "foreground": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HerdrTerminalForeground"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "identity": {
+              "type": "string"
+            },
+            "keep": {
+              "type": "boolean"
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "notify": {
+              "type": "boolean"
+            },
+            "ok": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "parent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "records": {
+              "additionalProperties": true,
+              "default": {},
+              "type": "object"
+            },
+            "reported": {
+              "type": "boolean"
+            },
+            "rm": {
+              "type": "boolean"
+            },
+            "rows": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "screen": {
+              "description": "Screen rendering fidelity (`\"exact\"`).",
+              "type": "string"
+            },
+            "signal": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "state": {
+              "description": "Lifecycle state (`\"live\"` or `\"finished\"`).",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HerdrTerminalStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "status_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "template": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "turn": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "address",
+            "cols",
+            "created_ms",
+            "cwd",
+            "die_with_parent",
+            "id",
+            "identity",
+            "keep",
+            "notify",
+            "reported",
+            "rm",
+            "rows",
+            "screen",
+            "state",
+            "terminal_id",
+            "title",
+            "turn"
+          ],
+          "title": "HerdrTerminal",
+          "type": "object"
+        }
+      },
+      "summary": "Fetch metadata for a single PTY terminal"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.kill",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Common target selector for single-terminal methods (`get`, `kill`, `rm`, `interrupt`).",
+            "properties": {
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminal": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "terminal"
+            ],
+            "title": "HerdrTerminalTargetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "HerdrTerminalForeground": {
+              "description": "Live foreground process snapshot reported in `HerdrTerminal.foreground` and `foreground` events.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
+            "HerdrTerminalStatus": {
+              "description": "Terminal agent status object reported in `HerdrTerminal.status` and `status` events.",
+              "properties": {
+                "state": {
+                  "description": "Current terminal state (`idle`, `working`, `done`, `blocked`, `error`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "description": "Complete `herdr-core` Generation 1 terminal record returned by `terminal.*` methods.",
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "argv": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "cols": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "created_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "die_with_parent": {
+              "type": "boolean"
+            },
+            "exit_code": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "finished_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "foreground": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HerdrTerminalForeground"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "identity": {
+              "type": "string"
+            },
+            "keep": {
+              "type": "boolean"
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "notify": {
+              "type": "boolean"
+            },
+            "ok": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "parent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "records": {
+              "additionalProperties": true,
+              "default": {},
+              "type": "object"
+            },
+            "reported": {
+              "type": "boolean"
+            },
+            "rm": {
+              "type": "boolean"
+            },
+            "rows": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "screen": {
+              "description": "Screen rendering fidelity (`\"exact\"`).",
+              "type": "string"
+            },
+            "signal": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "state": {
+              "description": "Lifecycle state (`\"live\"` or `\"finished\"`).",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HerdrTerminalStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "status_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "template": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "turn": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "address",
+            "cols",
+            "created_ms",
+            "cwd",
+            "die_with_parent",
+            "id",
+            "identity",
+            "keep",
+            "notify",
+            "reported",
+            "rm",
+            "rows",
+            "screen",
+            "state",
+            "terminal_id",
+            "title",
+            "turn"
+          ],
+          "title": "HerdrTerminal",
+          "type": "object"
+        }
+      },
+      "summary": "Terminate a PTY terminal and its child process tree"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.rm",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Common target selector for single-terminal methods (`get`, `kill`, `rm`, `interrupt`).",
+            "properties": {
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminal": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "terminal"
+            ],
+            "title": "HerdrTerminalTargetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`terminal.rm` response payload.",
+          "properties": {
+            "removed": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "removed"
+          ],
+          "title": "HerdrTerminalRmResult",
+          "type": "object"
+        }
+      },
+      "summary": "Remove a terminal (idempotent if already removed)"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.keep",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`terminal.keep` request parameters.",
+            "properties": {
+              "keep": {
+                "default": false,
+                "type": "boolean"
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminal": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "terminal"
+            ],
+            "title": "HerdrTerminalKeepParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "HerdrTerminalForeground": {
+              "description": "Live foreground process snapshot reported in `HerdrTerminal.foreground` and `foreground` events.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
+            "HerdrTerminalStatus": {
+              "description": "Terminal agent status object reported in `HerdrTerminal.status` and `status` events.",
+              "properties": {
+                "state": {
+                  "description": "Current terminal state (`idle`, `working`, `done`, `blocked`, `error`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "description": "Complete `herdr-core` Generation 1 terminal record returned by `terminal.*` methods.",
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "argv": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "cols": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "created_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "die_with_parent": {
+              "type": "boolean"
+            },
+            "exit_code": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "finished_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "foreground": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HerdrTerminalForeground"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "identity": {
+              "type": "string"
+            },
+            "keep": {
+              "type": "boolean"
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "notify": {
+              "type": "boolean"
+            },
+            "ok": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "parent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "records": {
+              "additionalProperties": true,
+              "default": {},
+              "type": "object"
+            },
+            "reported": {
+              "type": "boolean"
+            },
+            "rm": {
+              "type": "boolean"
+            },
+            "rows": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "screen": {
+              "description": "Screen rendering fidelity (`\"exact\"`).",
+              "type": "string"
+            },
+            "signal": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "state": {
+              "description": "Lifecycle state (`\"live\"` or `\"finished\"`).",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HerdrTerminalStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "status_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "template": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "turn": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "address",
+            "cols",
+            "created_ms",
+            "cwd",
+            "die_with_parent",
+            "id",
+            "identity",
+            "keep",
+            "notify",
+            "reported",
+            "rm",
+            "rows",
+            "screen",
+            "state",
+            "terminal_id",
+            "title",
+            "turn"
+          ],
+          "title": "HerdrTerminal",
+          "type": "object"
+        }
+      },
+      "summary": "Toggle keep-alive recovery metadata on a terminal"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.label",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`terminal.label` request parameters.",
+            "properties": {
+              "labels": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminal": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "labels",
+              "terminal"
+            ],
+            "title": "HerdrTerminalLabelParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "HerdrTerminalForeground": {
+              "description": "Live foreground process snapshot reported in `HerdrTerminal.foreground` and `foreground` events.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
+            "HerdrTerminalStatus": {
+              "description": "Terminal agent status object reported in `HerdrTerminal.status` and `status` events.",
+              "properties": {
+                "state": {
+                  "description": "Current terminal state (`idle`, `working`, `done`, `blocked`, `error`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "description": "Complete `herdr-core` Generation 1 terminal record returned by `terminal.*` methods.",
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "argv": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "cols": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "created_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "die_with_parent": {
+              "type": "boolean"
+            },
+            "exit_code": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "finished_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "foreground": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HerdrTerminalForeground"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "identity": {
+              "type": "string"
+            },
+            "keep": {
+              "type": "boolean"
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "notify": {
+              "type": "boolean"
+            },
+            "ok": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "parent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "records": {
+              "additionalProperties": true,
+              "default": {},
+              "type": "object"
+            },
+            "reported": {
+              "type": "boolean"
+            },
+            "rm": {
+              "type": "boolean"
+            },
+            "rows": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "screen": {
+              "description": "Screen rendering fidelity (`\"exact\"`).",
+              "type": "string"
+            },
+            "signal": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "state": {
+              "description": "Lifecycle state (`\"live\"` or `\"finished\"`).",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HerdrTerminalStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "status_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "template": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "turn": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "address",
+            "cols",
+            "created_ms",
+            "cwd",
+            "die_with_parent",
+            "id",
+            "identity",
+            "keep",
+            "notify",
+            "reported",
+            "rm",
+            "rows",
+            "screen",
+            "state",
+            "terminal_id",
+            "title",
+            "turn"
+          ],
+          "title": "HerdrTerminal",
+          "type": "object"
+        }
+      },
+      "summary": "Update key-value labels on an active PTY terminal"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.read",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`terminal.read` request parameters.",
+            "properties": {
+              "lines": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminal": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "terminal"
+            ],
+            "title": "HerdrTerminalReadParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`terminal.read` response payload.",
+          "properties": {
+            "complete": {
+              "type": "boolean"
+            },
+            "how": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "complete",
+            "how",
+            "text"
+          ],
+          "title": "HerdrTerminalReadResult",
+          "type": "object"
+        }
+      },
+      "summary": "Read rendered screen or scrollback text from a PTY terminal"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32008,
+          "data": {
+            "kind": "invalid_state",
+            "retryable": false
+          },
+          "message": "invalid_state"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32006,
+          "data": {
+            "kind": "busy",
+            "retryable": true
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.attach",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`terminal.attach` request parameters (Framed mode only).",
+            "properties": {
+              "cols": {
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "observe": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "readonly": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "rows": {
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "terminal": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "terminal"
+            ],
+            "title": "HerdrTerminalAttachParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "HerdrTerminal": {
+              "description": "Complete `herdr-core` Generation 1 terminal record returned by `terminal.*` methods.",
+              "properties": {
+                "address": {
+                  "type": "string"
+                },
+                "argv": {
+                  "default": [],
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cols": {
+                  "format": "uint16",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "created_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "cwd": {
+                  "type": "string"
+                },
+                "die_with_parent": {
+                  "type": "boolean"
+                },
+                "exit_code": {
+                  "format": "int32",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "finished_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "foreground": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/HerdrTerminalForeground"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "identity": {
+                  "type": "string"
+                },
+                "keep": {
+                  "type": "boolean"
+                },
+                "labels": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "default": {},
+                  "type": "object"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "notify": {
+                  "type": "boolean"
+                },
+                "ok": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "parent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pid": {
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "records": {
+                  "additionalProperties": true,
+                  "default": {},
+                  "type": "object"
+                },
+                "reported": {
+                  "type": "boolean"
+                },
+                "rm": {
+                  "type": "boolean"
+                },
+                "rows": {
+                  "format": "uint16",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "screen": {
+                  "description": "Screen rendering fidelity (`\"exact\"`).",
+                  "type": "string"
+                },
+                "signal": {
+                  "format": "int32",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "description": "Lifecycle state (`\"live\"` or `\"finished\"`).",
+                  "type": "string"
+                },
+                "status": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/HerdrTerminalStatus"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "status_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "template": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "terminal_id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "turn": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "address",
+                "cols",
+                "created_ms",
+                "cwd",
+                "die_with_parent",
+                "id",
+                "identity",
+                "keep",
+                "notify",
+                "reported",
+                "rm",
+                "rows",
+                "screen",
+                "state",
+                "terminal_id",
+                "title",
+                "turn"
+              ],
+              "type": "object"
+            },
+            "HerdrTerminalForeground": {
+              "description": "Live foreground process snapshot reported in `HerdrTerminal.foreground` and `foreground` events.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
+            "HerdrTerminalStatus": {
+              "description": "Terminal agent status object reported in `HerdrTerminal.status` and `status` events.",
+              "properties": {
+                "state": {
+                  "description": "Current terminal state (`idle`, `working`, `done`, `blocked`, `error`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "description": "`terminal.attach` response payload.",
+          "properties": {
+            "automatic_input": {
+              "type": "boolean"
+            },
+            "channel": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "resize_notifications": {
+              "type": "boolean"
+            },
+            "terminal": {
+              "$ref": "#/definitions/HerdrTerminal"
+            }
+          },
+          "required": [
+            "automatic_input",
+            "channel",
+            "resize_notifications",
+            "terminal"
+          ],
+          "title": "HerdrTerminalAttachResult",
+          "type": "object"
+        }
+      },
+      "summary": "Attach a framed binary channel (Ch >= 1) to a live PTY stream"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32005,
+          "data": {
+            "kind": "blocked",
+            "retryable": false
+          },
+          "message": "blocked"
+        },
+        {
+          "code": -32006,
+          "data": {
+            "kind": "busy",
+            "retryable": true
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.send",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "ConflictMode": {
+                "description": "Human-vs-Agent input conflict policy for `terminal.send`.",
+                "enum": [
+                  "respect_human",
+                  "no_draft_wait",
+                  "force"
+                ],
+                "type": "string"
+              }
+            },
+            "description": "`terminal.send` request parameters.",
+            "properties": {
+              "conflict_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/ConflictMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "force": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminal": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "terminal",
+              "text"
+            ],
+            "title": "HerdrTerminalSendParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`terminal.send` response payload.",
+          "properties": {
+            "accepted": {
+              "type": "boolean"
+            },
+            "started": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "status": true,
+            "turn": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "accepted",
+            "turn"
+          ],
+          "title": "HerdrTerminalSendResult",
+          "type": "object"
+        }
+      },
+      "summary": "Submit text input to a PTY terminal with conflict avoidance"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.wait",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "HerdrWaitUntil": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/definitions/WaitPredicate"
+                  }
+                ],
+                "description": "Wait predicate accepted by `terminal.wait`: either a shorthand string (`\"exited\"`, `\"idle\"`, `\"working\"`, `\"done\"`, `\"blocked\"`, `\"error\"`) or a structured predicate object."
+              },
+              "TerminalStatus": {
+                "description": "Terminal status reported via `OSC 7501` or `terminal.report_status`.",
+                "enum": [
+                  "idle",
+                  "working",
+                  "done",
+                  "blocked",
+                  "error"
+                ],
+                "type": "string"
+              },
+              "WaitPredicate": {
+                "description": "Explicit wait predicate for `terminal.wait`.",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "status_in"
+                        ],
+                        "type": "string"
+                      },
+                      "value": {
+                        "items": {
+                          "$ref": "#/definitions/TerminalStatus"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "turn_gt"
+                        ],
+                        "type": "string"
+                      },
+                      "value": {
+                        "format": "uint64",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "output_contains"
+                        ],
+                        "type": "string"
+                      },
+                      "value": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "exited"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "description": "`terminal.wait` request parameters.",
+            "properties": {
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "output": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminal": {
+                "type": "string"
+              },
+              "timeout": {
+                "description": "Timeout in seconds (upstream `herdr-core` convention).",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "timeout_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "timeout_s": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "until": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/HerdrWaitUntil"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "terminal"
+            ],
+            "title": "HerdrTerminalWaitParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`terminal.wait` response payload.",
+          "properties": {
+            "children": {
+              "default": [],
+              "items": true,
+              "type": "array"
+            },
+            "ended": {
+              "type": "boolean"
+            },
+            "matched": {
+              "type": "boolean"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "status": true,
+            "terminal": {
+              "type": "string"
+            },
+            "timed_out": {
+              "type": "boolean"
+            },
+            "turn": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "ended",
+            "matched",
+            "reason",
+            "status",
+            "terminal",
+            "timed_out",
+            "turn"
+          ],
+          "title": "HerdrTerminalWaitResult",
+          "type": "object"
+        }
+      },
+      "summary": "Wait until a terminal predicate matches or timeout expires"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.keys",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`terminal.keys` request parameters.",
+            "properties": {
+              "keys": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminal": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "keys",
+              "terminal"
+            ],
+            "title": "HerdrTerminalKeysParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`terminal.keys` response payload.",
+          "properties": {
+            "sent": {
+              "type": "boolean"
+            },
+            "status": true,
+            "turn": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "sent",
+            "turn"
+          ],
+          "title": "HerdrTerminalKeysResult",
+          "type": "object"
+        }
+      },
+      "summary": "Send named control or navigation keystrokes to a PTY terminal"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.interrupt",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Common target selector for single-terminal methods (`get`, `kill`, `rm`, `interrupt`).",
+            "properties": {
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminal": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "terminal"
+            ],
+            "title": "HerdrTerminalTargetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`terminal.interrupt` response payload.",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "outcome": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "key",
+            "ok",
+            "outcome"
+          ],
+          "title": "HerdrTerminalInterruptResult",
+          "type": "object"
+        }
+      },
+      "summary": "Send interrupt signal to a terminal foreground process group"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32008,
+          "data": {
+            "kind": "invalid_state",
+            "retryable": false
+          },
+          "message": "invalid_state"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32009,
+          "data": {
+            "kind": "quota_exceeded",
+            "retryable": false
+          },
+          "message": "quota_exceeded"
+        },
+        {
+          "code": -32006,
+          "data": {
+            "kind": "busy",
+            "retryable": true
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.put_begin",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`terminal.put_begin` request parameters (Framed mode only).",
+            "properties": {
+              "bytes": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminal": {
+                "type": "string"
+              },
+              "transfer": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "terminal"
+            ],
+            "title": "HerdrTerminalPutBeginParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`terminal.put_begin` response payload.",
+          "properties": {
+            "transfer": {
+              "type": "string"
+            },
+            "upload_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "transfer",
+            "upload_id"
+          ],
+          "title": "HerdrTerminalPutBeginResult",
+          "type": "object"
+        }
+      },
+      "summary": "Begin a framed chunked file upload to a terminal staging directory"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32008,
+          "data": {
+            "kind": "invalid_state",
+            "retryable": false
+          },
+          "message": "invalid_state"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        }
+      ],
+      "name": "terminal.put_chunk",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`terminal.put_chunk` request parameters (Framed mode only).",
+            "properties": {
+              "data": {
+                "description": "Base64-encoded chunk bytes.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "offset": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "text": {
+                "description": "Optional UTF-8 fallback payload when `data` is omitted.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "transfer": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "transfer"
+            ],
+            "title": "HerdrTerminalPutChunkParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`terminal.put_chunk` response payload.",
+          "properties": {
+            "bytes": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "bytes_received": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "bytes",
+            "bytes_received",
+            "ok"
+          ],
+          "title": "HerdrTerminalPutChunkResult",
+          "type": "object"
+        }
+      },
+      "summary": "Send a base64-encoded chunk for an active terminal.put_* upload"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32008,
+          "data": {
+            "kind": "invalid_state",
+            "retryable": false
+          },
+          "message": "invalid_state"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.put_finish",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`terminal.put_finish` and `terminal.put_abort` request parameters (Framed mode only).",
+            "properties": {
+              "transfer": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "transfer"
+            ],
+            "title": "HerdrTerminalPutTransferParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`terminal.put_finish` response payload.",
+          "properties": {
+            "bytes": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "bytes_written": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "bytes",
+            "bytes_written",
+            "path",
+            "sha256"
+          ],
+          "title": "HerdrTerminalPutFinishResult",
+          "type": "object"
+        }
+      },
+      "summary": "Finalize a terminal.put_* upload and return the staged path"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32008,
+          "data": {
+            "kind": "invalid_state",
+            "retryable": false
+          },
+          "message": "invalid_state"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        }
+      ],
+      "name": "terminal.put_abort",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`terminal.put_finish` and `terminal.put_abort` request parameters (Framed mode only).",
+            "properties": {
+              "transfer": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "transfer"
+            ],
+            "title": "HerdrTerminalPutTransferParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`terminal.put_abort` response payload.",
+          "properties": {
+            "aborted": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "aborted"
+          ],
+          "title": "HerdrTerminalPutAbortResult",
+          "type": "object"
+        }
+      },
+      "summary": "Abort an active terminal.put_* upload"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "machine.exec",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "HerdrCommandSpec": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "description": "Command specification accepted by `terminal.run`, `machine.exec`, and `exec`."
+              }
+            },
+            "description": "`machine.exec` request parameters.",
+            "properties": {
+              "argv": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/HerdrCommandSpec"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "cwd": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "env": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "line": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "timeout": {
+                "description": "Timeout in seconds (upstream `herdr-core` convention).",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "timeout_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "title": "HerdrMachineExecParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`machine.exec` response payload.",
+          "properties": {
+            "code": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "signal": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "stderr": {
+              "description": "Base64-encoded stderr bytes.",
+              "type": "string"
+            },
+            "stdout": {
+              "description": "Base64-encoded stdout bytes.",
+              "type": "string"
+            },
+            "timed_out": {
+              "type": "boolean"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "code",
+            "ms",
+            "stderr",
+            "stdout",
+            "timed_out",
+            "truncated"
+          ],
+          "title": "HerdrMachineExecResult",
+          "type": "object"
+        }
+      },
+      "summary": "Execute a non-interactive command on local or remote machine"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "file.read",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`file.read` request parameters.",
+            "properties": {
+              "cwd": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "limit": {
+                "description": "Maximum number of lines to return.",
+                "format": "uint",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_bytes": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "offset": {
+                "description": "1-based starting line number.",
+                "format": "uint",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "title": "HerdrFileReadParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`file.read` response payload.",
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "content_b64": {
+              "type": "string"
+            },
+            "first": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "last": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "lines": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "size_bytes": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "content",
+            "content_b64",
+            "first",
+            "last",
+            "lines",
+            "size_bytes",
+            "text",
+            "truncated"
+          ],
+          "title": "HerdrFileReadResult",
+          "type": "object"
+        }
+      },
+      "summary": "Read a file within worker sandbox roots with optional 1-based line slicing"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "file.write",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`file.write` request parameters.",
+            "properties": {
+              "content": {
+                "description": "Optional UTF-8 text payload when `data` is omitted.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "create_parents": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "cwd": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "data": {
+                "description": "Base64-encoded file bytes.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "title": "HerdrFileWriteParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`file.write` response payload.",
+          "properties": {
+            "bytes": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "bytes_written": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "bytes",
+            "bytes_written",
+            "path",
+            "sha256"
+          ],
+          "title": "HerdrFileWriteResult",
+          "type": "object"
+        }
+      },
+      "summary": "Atomically write base64 or UTF-8 content to a file within worker sandbox roots"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32007,
+          "data": {
+            "kind": "unavailable",
+            "retryable": true
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "file.edit",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "HerdrFileEditOp": {
+                "description": "Single exact-once find/replace edit entry for `file.edit`.",
+                "properties": {
+                  "new": {
+                    "type": "string"
+                  },
+                  "old": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "new",
+                  "old"
+                ],
+                "type": "object"
+              }
+            },
+            "description": "`file.edit` request parameters.",
+            "properties": {
+              "cwd": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "edits": {
+                "items": {
+                  "$ref": "#/definitions/HerdrFileEditOp"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "new": {
+                "description": "Single-edit shorthand: replacement text.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "old": {
+                "description": "Single-edit shorthand: exact text to replace.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "title": "HerdrFileEditParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`file.edit` response payload.",
+          "properties": {
+            "bytes": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "edits_applied": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "bytes",
+            "edits_applied",
+            "path",
+            "sha256"
+          ],
+          "title": "HerdrFileEditResult",
+          "type": "object"
+        }
+      },
+      "summary": "Apply ordered exact-once find/replace text edits atomically"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal",
+            "retryable": false
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "doc.get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`doc.get` request parameters.",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "HerdrDocGetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`doc.get` response payload.",
+          "properties": {
+            "value": true,
+            "version": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "value",
+            "version"
+          ],
+          "title": "HerdrDocGetResult",
+          "type": "object"
+        }
+      },
+      "summary": "Read an opaque JSON document and its monotonic CAS version"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32004,
+          "data": {
+            "kind": "conflict",
+            "retryable": true
+          },
+          "message": "conflict"
+        },
+        {
+          "code": -32009,
+          "data": {
+            "kind": "quota_exceeded",
+            "retryable": false
+          },
+          "message": "quota_exceeded"
+        },
+        {
+          "code": -32006,
+          "data": {
+            "kind": "busy",
+            "retryable": true
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal",
+            "retryable": false
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "doc.set",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`doc.set` request parameters.",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "on": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "value": {
+                "default": null
+              },
+              "version": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "HerdrDocSetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`doc.set` response payload.",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            },
+            "version": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "ok",
+            "version"
+          ],
+          "title": "HerdrDocSetResult",
+          "type": "object"
+        }
+      },
+      "summary": "Atomically write a JSON document with optimistic CAS version check"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32008,
+          "data": {
+            "kind": "invalid_state",
+            "retryable": false
+          },
+          "message": "invalid_state"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32006,
+          "data": {
+            "kind": "busy",
+            "retryable": true
+          },
+          "message": "busy"
+        }
+      ],
+      "name": "events.subscribe",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "EventCursor": {
+                "description": "Event stream cursor bound to an in-memory Hub boot `epoch_id`.",
+                "properties": {
+                  "epoch_id": {
+                    "type": "string"
+                  },
+                  "seq": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "epoch_id",
+                  "seq"
+                ],
+                "type": "object"
+              },
+              "EventScope": {
+                "description": "Top-level event subscription scopes (at most 5).",
+                "enum": [
+                  "terminal",
+                  "agent",
+                  "inbox",
+                  "store",
+                  "machine"
+                ],
+                "type": "string"
+              }
+            },
+            "description": "`events.subscribe` request parameters (Framed mode only).",
+            "properties": {
+              "cursor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/EventCursor"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "docs": {
+                "description": "Document key filters (exact name or trailing `*` prefix wildcard).",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "scopes": {
+                "items": {
+                  "$ref": "#/definitions/EventScope"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "title": "HerdrEventsSubscribeParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "HerdrTerminal": {
+              "description": "Complete `herdr-core` Generation 1 terminal record returned by `terminal.*` methods.",
+              "properties": {
+                "address": {
+                  "type": "string"
+                },
+                "argv": {
+                  "default": [],
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cols": {
+                  "format": "uint16",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "created_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "cwd": {
+                  "type": "string"
+                },
+                "die_with_parent": {
+                  "type": "boolean"
+                },
+                "exit_code": {
+                  "format": "int32",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "finished_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "foreground": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/HerdrTerminalForeground"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "identity": {
+                  "type": "string"
+                },
+                "keep": {
+                  "type": "boolean"
+                },
+                "labels": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "default": {},
+                  "type": "object"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "notify": {
+                  "type": "boolean"
+                },
+                "ok": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "parent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pid": {
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "records": {
+                  "additionalProperties": true,
+                  "default": {},
+                  "type": "object"
+                },
+                "reported": {
+                  "type": "boolean"
+                },
+                "rm": {
+                  "type": "boolean"
+                },
+                "rows": {
+                  "format": "uint16",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "screen": {
+                  "description": "Screen rendering fidelity (`\"exact\"`).",
+                  "type": "string"
+                },
+                "signal": {
+                  "format": "int32",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "description": "Lifecycle state (`\"live\"` or `\"finished\"`).",
+                  "type": "string"
+                },
+                "status": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/HerdrTerminalStatus"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "status_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "template": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "terminal_id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "turn": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "address",
+                "cols",
+                "created_ms",
+                "cwd",
+                "die_with_parent",
+                "id",
+                "identity",
+                "keep",
+                "notify",
+                "reported",
+                "rm",
+                "rows",
+                "screen",
+                "state",
+                "terminal_id",
+                "title",
+                "turn"
+              ],
+              "type": "object"
+            },
+            "HerdrTerminalForeground": {
+              "description": "Live foreground process snapshot reported in `HerdrTerminal.foreground` and `foreground` events.",
+              "properties": {
+                "argv": {
+                  "description": "Process argument vector reported by the OS.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "cwd": {
+                  "description": "Current working directory of the foreground process.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Foreground process group leader PID.",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "argv",
+                "cwd",
+                "name",
+                "pid"
+              ],
+              "type": "object"
+            },
+            "HerdrTerminalStatus": {
+              "description": "Terminal agent status object reported in `HerdrTerminal.status` and `status` events.",
+              "properties": {
+                "state": {
+                  "description": "Current terminal state (`idle`, `working`, `done`, `blocked`, `error`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "description": "`events.subscribe` response payload.",
+          "properties": {
+            "channel": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "seq": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "subscribed": {
+              "type": "boolean"
+            },
+            "terminals": {
+              "items": {
+                "$ref": "#/definitions/HerdrTerminal"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "seq",
+            "subscribed",
+            "terminals"
+          ],
+          "title": "HerdrEventsSubscribeResult",
+          "type": "object"
+        }
+      },
+      "summary": "Subscribe to real-time herdr-core event stream on a framed Ch >= 1 channel"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32004,
+          "data": {
+            "kind": "conflict",
+            "retryable": true
+          },
+          "message": "conflict"
+        },
+        {
+          "code": -32006,
+          "data": {
+            "kind": "busy",
+            "retryable": true
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal",
+            "retryable": false
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "machine.add",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`machine.add` request parameters.",
+            "properties": {
+              "labels": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "via": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "via_args": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "via_command": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "HerdrMachineAddParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "FeatureFlag": {
+              "description": "Open feature flag (known: framed_binary, automatic_input, resize_notifications, long_poll, idempotency, reverse_tunnel, exec_stderr_frame).",
+              "type": "string"
+            }
+          },
+          "description": "Machine entry returned by `machine.add` and `machine.list`.",
+          "properties": {
+            "capabilities": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/FeatureFlag"
+              },
+              "type": "array"
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "machine_id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "online": {
+              "type": "boolean"
+            },
+            "os": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "type": "string"
+            },
+            "via_args": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "via_command": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "machine_id",
+            "name",
+            "online",
+            "state"
+          ],
+          "title": "HerdrMachineRecord",
+          "type": "object"
+        }
+      },
+      "summary": "Register a --via external pipe machine node (admin only)"
+    },
+    {
+      "errors": [
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        }
+      ],
+      "name": "machine.list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Empty parameters object for parameterless `herdr-core` methods.",
+            "title": "HerdrEmptyParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "definitions": {
+            "FeatureFlag": {
+              "description": "Open feature flag (known: framed_binary, automatic_input, resize_notifications, long_poll, idempotency, reverse_tunnel, exec_stderr_frame).",
+              "type": "string"
+            },
+            "HerdrMachineRecord": {
+              "description": "Machine entry returned by `machine.add` and `machine.list`.",
+              "properties": {
+                "capabilities": {
+                  "default": [],
+                  "items": {
+                    "$ref": "#/definitions/FeatureFlag"
+                  },
+                  "type": "array"
+                },
+                "labels": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "default": {},
+                  "type": "object"
+                },
+                "machine_id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "online": {
+                  "type": "boolean"
+                },
+                "os": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "type": "string"
+                },
+                "via_args": {
+                  "default": [],
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "via_command": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "machine_id",
+                "name",
+                "online",
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "description": "`machine.list` response payload.",
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/definitions/HerdrMachineRecord"
+              },
+              "type": "array"
+            },
+            "machines": {
+              "items": {
+                "$ref": "#/definitions/HerdrMachineRecord"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "items",
+            "machines"
+          ],
+          "title": "HerdrMachineListResult",
+          "type": "object"
+        }
+      },
+      "summary": "List machines visible to the calling principal"
+    },
+    {
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params",
+            "retryable": false
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32002,
+          "data": {
+            "kind": "unauthorized",
+            "retryable": false
+          },
+          "message": "unauthorized"
+        },
+        {
+          "code": -32003,
+          "data": {
+            "kind": "forbidden",
+            "retryable": false
+          },
+          "message": "forbidden"
+        },
+        {
+          "code": -32001,
+          "data": {
+            "kind": "not_found",
+            "retryable": false
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal",
+            "retryable": false
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "machine.remove",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "`machine.remove` request parameters.",
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "HerdrMachineRemoveParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "description": "`machine.remove` response payload.",
+          "properties": {
+            "removed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "removed"
+          ],
+          "title": "HerdrMachineRemoveResult",
+          "type": "object"
+        }
+      },
+      "summary": "Remove a --via machine node and stop its supervisor (admin only)"
+    },
+    {
+      "errors": [],
+      "name": "rpc.discover",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Empty parameters object for parameterless `herdr-core` methods.",
+            "title": "HerdrEmptyParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "title": "AnyValue"
+        }
+      },
+      "summary": "Return the independent herdr-core compatible OpenRPC 1.2.6 specification document"
+    }
+  ],
+  "openrpc": "1.2.6"
+}

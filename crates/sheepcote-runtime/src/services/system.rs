@@ -1,4 +1,4 @@
-//! `system` namespace service (`hello`, `ping`, `discover`, `status`/`server.status`,
+//! `system` namespace service (`hello`, `ping`, `discover`, `status`,
 //! `reload`, `inspect`, and admin-only `principal_*` / `token_create`).
 
 use crate::hub_relay::HubRelay;

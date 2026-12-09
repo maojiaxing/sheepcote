@@ -8,6 +8,8 @@
 //! - OpenRPC 1.x document generator (`rpc.discover` / `schema/current.openrpc.json`)
 
 pub mod frame;
+#[cfg(feature = "herdr")]
+pub mod herdr;
 pub mod methods;
 pub mod openrpc;
 pub mod rpc;

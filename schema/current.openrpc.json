@@ -880,7 +880,7 @@
                 "type": "string"
               }
             },
-            "description": "`system.hello` parameters (`framed` kept as `herdr-core` compatibility alias for `FramedBinary`).",
+            "description": "`system.hello` parameters.",
             "properties": {
               "client_name": {
                 "type": [
@@ -894,12 +894,6 @@
                   "$ref": "#/definitions/FeatureFlag"
                 },
                 "type": "array"
-              },
-              "framed": {
-                "type": [
-                  "boolean",
-                  "null"
-                ]
               },
               "protocol_generation": {
                 "format": "uint32",
@@ -1047,7 +1041,7 @@
           "required": true,
           "schema": {
             "$schema": "http://json-schema.org/draft-07/schema#",
-            "description": "`system.status` (and `herdr-core` alias `server.status`) parameters.",
+            "description": "`system.status` parameters.",
             "title": "StatusParams",
             "type": "object"
           }
@@ -1095,81 +1089,6 @@
         }
       },
       "summary": "Return process role, uptime, and active session/tunnel/terminal counts",
-      "x-notification": false
-    },
-    {
-      "errors": [
-        {
-          "code": -32002,
-          "data": {
-            "retryable": false
-          },
-          "message": "unauthorized"
-        },
-        {
-          "code": -32003,
-          "data": {
-            "retryable": false
-          },
-          "message": "forbidden"
-        }
-      ],
-      "name": "server.status",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "params",
-          "required": true,
-          "schema": {
-            "$schema": "http://json-schema.org/draft-07/schema#",
-            "description": "`system.status` (and `herdr-core` alias `server.status`) parameters.",
-            "title": "StatusParams",
-            "type": "object"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$schema": "http://json-schema.org/draft-07/schema#",
-          "description": "`system.status` response.",
-          "properties": {
-            "active_sessions": {
-              "format": "uint32",
-              "minimum": 0.0,
-              "type": "integer"
-            },
-            "active_terminals": {
-              "format": "uint32",
-              "minimum": 0.0,
-              "type": "integer"
-            },
-            "active_tunnels": {
-              "format": "uint32",
-              "minimum": 0.0,
-              "type": "integer"
-            },
-            "role": {
-              "type": "string"
-            },
-            "uptime_s": {
-              "format": "uint64",
-              "minimum": 0.0,
-              "type": "integer"
-            }
-          },
-          "required": [
-            "active_sessions",
-            "active_terminals",
-            "active_tunnels",
-            "role",
-            "uptime_s"
-          ],
-          "title": "StatusResult",
-          "type": "object"
-        }
-      },
-      "summary": "herdr-core compatibility alias routed to system.status",
       "x-notification": false
     },
     {

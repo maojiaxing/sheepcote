@@ -1,15 +1,18 @@
 //! `herdr-core` JSON-RPC wire protocol adapter & `HerdrFramedTransport`.
 //!
+//! Strongly-typed bidirectional translator between `sheepcote_proto::herdr` DTOs
+//! and native `sheepcote_proto::methods` contracts.
+//!
 //! Holds no persistent business state; maintains only connection-scoped translation state:
-//! - `pending_rpcs`: correlates Hub `RpcResponse` (`id`) back to original `herdr-core` method
-//! - `event_channels`: bridges Hub `Ch >= 1` `EventEnvelope` streams to `herdr-core` `Ch >= 1` JSON lines + `Credit` accounting
-//! - `known_terminals`: caches connection-seen `herdr-core` `Terminal` snapshots for `kill`/`attach`
+//! - `pending_rpcs`: correlates Hub `RpcResponse` (`id`) back to originating `PendingRpcKind`
+//! - `event_channels`: bridges Hub `Ch >= 1` `EventEnvelope` streams to `HerdrEvent` NDJSON lines + `Credit`
+//! - `known_terminals`: caches connection-seen `HerdrTerminal` snapshots for `kill`/`attach`
 //! - `uploads`: Phase 2 `terminal.put_*` -> `filesystem.upload_*` (`TerminalStaging`) bridge
 
 use crate::herdr::codec::{herdr_wire_codec, split_inbound_frame};
 use crate::herdr::errors::{
-    error_response_value, invalid_params_response, invalid_state_response, not_found_response,
-    not_supported_response,
+    error_response_value, invalid_params_response, invalid_state_response,
+    method_not_found_response, not_found_response, not_supported_response,
 };
 use crate::herdr::upload::HerdrUploadRegistry;
 use crate::herdr::{resolve_default_shell, HerdrConfig, HERDR_DOC_NAMESPACE};
@@ -17,18 +20,56 @@ use anyhow::Result;
 use async_trait::async_trait;
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
-use serde_json::{json, Map, Value};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{json, Value};
 use sheepcote_core::ports::{
     CallContext, FrameReader, FrameWriter, RpcDispatcher, SessionTransport, TransportKind,
 };
 use sheepcote_proto::frame::{Frame, FrameKind};
+use sheepcote_proto::herdr::{
+    generate_herdr_openrpc_document, herdr_public_method_names, HerdrCommandSpec, HerdrCoreInfo,
+    HerdrDocDeleteParams, HerdrDocDeleteResult, HerdrDocEventData, HerdrDocGetParams,
+    HerdrDocGetResult, HerdrDocListItem, HerdrDocListParams, HerdrDocListResult, HerdrDocSetParams,
+    HerdrDocSetResult, HerdrEmptyObject, HerdrEmptyParams, HerdrEvent, HerdrEventNotification,
+    HerdrEventsPollParams, HerdrEventsPollResult, HerdrEventsSubscribeParams,
+    HerdrEventsSubscribeResult, HerdrFileEditParams, HerdrFileEditResult, HerdrFileReadParams,
+    HerdrFileReadResult, HerdrFileWriteParams, HerdrFileWriteResult, HerdrFinishedEventData,
+    HerdrHelloParams, HerdrHelloResult, HerdrLabelsEventData, HerdrLegacyExecResult,
+    HerdrMachineAddParams, HerdrMachineExecParams, HerdrMachineExecResult, HerdrMachineListResult,
+    HerdrMachineRecord, HerdrMachineRemoveParams, HerdrMachineRemoveResult, HerdrMissedEventData,
+    HerdrServerStatusResult, HerdrStatusEventData, HerdrTemplatesListResult, HerdrTerminal,
+    HerdrTerminalAttachParams, HerdrTerminalAttachResult, HerdrTerminalForeground,
+    HerdrTerminalInterruptResult, HerdrTerminalKeepParams, HerdrTerminalKeysParams,
+    HerdrTerminalKeysResult, HerdrTerminalLabelParams, HerdrTerminalListParams,
+    HerdrTerminalListResult, HerdrTerminalPutAbortResult, HerdrTerminalPutBeginParams,
+    HerdrTerminalPutBeginResult, HerdrTerminalPutChunkParams, HerdrTerminalPutChunkResult,
+    HerdrTerminalPutFinishResult, HerdrTerminalPutTransferParams, HerdrTerminalReadParams,
+    HerdrTerminalReadResult, HerdrTerminalReportStatusParams, HerdrTerminalRmResult,
+    HerdrTerminalRunParams, HerdrTerminalSendParams, HerdrTerminalSendResult, HerdrTerminalStatus,
+    HerdrTerminalTargetParams, HerdrTerminalWaitParams, HerdrTerminalWaitResult, HerdrWaitUntil,
+    HERDR_FEATURES, HERDR_PROTOCOL_GENERATION,
+};
 use sheepcote_proto::methods::{
-    EventEnvelope, EventPayload, EventScope, FeatureFlag, StoreEventFilter,
+    ConflictMode, EventEnvelope, EventScope, EventsPollParams, EventsPollResult,
+    EventsSubscribeParams, EventsSubscribeResult, FeatureFlag, FilesystemAbortResult,
+    FilesystemEditParams, FilesystemEditResult, FilesystemReadParams, FilesystemReadResult,
+    FilesystemUploadAbortParams, FilesystemUploadBeginParams, FilesystemUploadBeginResult,
+    FilesystemUploadFinishParams, FilesystemUploadFinishResult, FilesystemUploadTarget,
+    FilesystemWriteParams, FilesystemWriteResult, HelloParams, HelloResult, MachineAddParams,
+    MachineExecParams, MachineExecResult, MachineListParams, MachineListResult, MachineRecord,
+    MachineRemoveParams, MachineRemoveResult, StatusParams, StatusResult, StoreEventFilter,
+    StoreGetParams, StoreGetResult, StoreListParams, StoreListResult, StoreObjectMeta,
+    StorePutParams, TerminalAttachParams, TerminalAttachResult, TerminalGetParams,
+    TerminalIdParams, TerminalKeysParams, TerminalLabelParams, TerminalListParams,
+    TerminalListResult, TerminalReadParams, TerminalReadResult, TerminalRecord,
+    TerminalReportStatusParams, TerminalRunParams, TerminalSendParams, TerminalStatus,
+    TerminalWaitParams, TerminalWaitResult, TextEdit, WaitPredicate,
 };
 use sheepcote_proto::rpc::{
     ErrorKind, RpcId, RpcMessage, RpcRequest, RpcResponse, JSONRPC_VERSION,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,52 +77,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{FramedRead, FramedWrite};
 
-/// Feature flags advertised in `herdr-core` Generation 1 `hello` responses.
-pub const HERDR_FEATURES: &[&str] = &[
-    "framed",
-    "attach",
-    "events",
-    "status",
-    "shell",
-    "resize_notifications",
-    "automatic_input",
-    "put_chunks",
-];
-
-/// Method names advertised in `herdr-core` Generation 1 `hello` responses.
-pub const HERDR_METHODS: &[&str] = &[
-    "hello",
-    "server.status",
-    "terminal.run",
-    "templates.list",
-    "terminal.list",
-    "terminal.get",
-    "terminal.kill",
-    "terminal.rm",
-    "terminal.keep",
-    "terminal.label",
-    "terminal.read",
-    "terminal.attach",
-    "terminal.send",
-    "terminal.wait",
-    "terminal.keys",
-    "terminal.interrupt",
-    "terminal.put_begin",
-    "terminal.put_chunk",
-    "terminal.put_finish",
-    "terminal.put_abort",
-    "machine.exec",
-    "file.read",
-    "file.write",
-    "file.edit",
-    "doc.get",
-    "doc.set",
-    "events.subscribe",
-    "machine.add",
-    "machine.list",
-    "machine.remove",
-    "rpc.discover",
-];
+/// Re-export of the independent `herdr-core` OpenRPC 1.2.6 document generator.
+pub use sheepcote_proto::herdr::generate_herdr_openrpc_document as herdr_openrpc_document;
 
 /// Tracks which `herdr-core` method originated an in-flight RPC so the response can be rewritten.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,10 +114,13 @@ pub enum PendingRpcKind {
     TerminalRm {
         terminal_id: String,
     },
+    TerminalReportStatus,
     MachineExec {
         started_at_ms: u64,
     },
     Exec,
+    MachineAdd,
+    MachineRemove,
     MachineList,
     DocGet,
     DocSet,
@@ -148,17 +148,16 @@ pub enum PendingRpcKind {
     TerminalPutAbort {
         client_id: String,
     },
-    Passthrough,
 }
 
 /// Outcome of translating an inbound `herdr-core` JSON-RPC request.
 pub enum TranslatedRequest {
-    /// Forward the translated `RpcRequest` to `HubRuntime` and rewrite the response using `kind`.
+    /// Forward the translated native `RpcRequest` to `HubRuntime` and rewrite the response using `kind`.
     Forward {
         req: RpcRequest,
         kind: PendingRpcKind,
     },
-    /// Reply directly to the client without hitting `HubRuntime` (e.g. `template.*`, `templates.list`, `rpc.discover`).
+    /// Reply directly to the client without hitting `HubRuntime` (e.g. `template.*`, `templates.list`, `rpc.discover`, errors).
     LocalResponse(Value),
     /// Handled by the Framed upload bridge (`terminal.put_chunk` / `put_finish` / `put_abort`).
     UploadAction(UploadAction),
@@ -187,7 +186,7 @@ pub struct HerdrConnectionState {
     pub pending_rpcs: HashMap<RpcId, PendingRpcKind>,
     pub event_channels: HashSet<u32>,
     pub last_event_seq: u64,
-    pub known_terminals: HashMap<String, Value>,
+    pub known_terminals: HashMap<String, HerdrTerminal>,
     pub uploads: HerdrUploadRegistry,
 }
 
@@ -203,13 +202,10 @@ impl HerdrConnectionState {
         next
     }
 
-    pub fn cache_terminal(&mut self, term: &Value) {
-        if let Some(addr) = term
-            .get("address")
-            .or_else(|| term.get("terminal_id"))
-            .and_then(Value::as_str)
-        {
-            self.known_terminals.insert(addr.to_string(), term.clone());
+    pub fn cache_terminal(&mut self, term: &HerdrTerminal) {
+        if !term.address.is_empty() {
+            self.known_terminals
+                .insert(term.address.clone(), term.clone());
         }
     }
 }
@@ -238,6 +234,7 @@ fn user_home_string() -> Option<String> {
             }
         }
     }
+    #[allow(deprecated)]
     std::env::home_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|s| !s.trim().is_empty())
@@ -266,183 +263,81 @@ fn expand_tilde(path: &str) -> String {
     path.to_string()
 }
 
-fn normalize_cwd_param(obj: &mut Map<String, Value>) {
-    match obj.get("cwd") {
-        Some(Value::Null) => {
-            obj.remove("cwd");
-        }
-        Some(Value::String(s)) if s.trim().is_empty() => {
-            obj.remove("cwd");
-        }
-        Some(Value::String(s)) => {
-            let expanded = expand_tilde(s);
-            obj.insert("cwd".to_string(), Value::String(expanded));
-        }
-        _ => {}
-    }
+fn non_empty(opt: Option<String>) -> Option<String> {
+    opt.filter(|s| !s.is_empty())
 }
 
-fn resolve_file_path_with_cwd(obj: &mut Map<String, Value>) -> Option<String> {
-    let cwd = obj
-        .remove("cwd")
-        .and_then(|v| v.as_str().map(expand_tilde))
-        .filter(|s| !s.trim().is_empty());
-    let raw_path = obj.get("path").and_then(Value::as_str).map(expand_tilde)?;
-    let resolved = if Path::new(&raw_path).is_absolute() {
-        raw_path
-    } else if let Some(base) = cwd {
+fn normalize_cwd(cwd: Option<String>) -> Option<String> {
+    cwd.filter(|s| !s.trim().is_empty())
+        .map(|s| expand_tilde(&s))
+}
+
+fn resolve_file_path(raw_path: &str, cwd: Option<String>) -> String {
+    let expanded_path = expand_tilde(raw_path);
+    if Path::new(&expanded_path).is_absolute() {
+        expanded_path
+    } else if let Some(base) = normalize_cwd(cwd) {
         Path::new(&base)
-            .join(&raw_path)
+            .join(&expanded_path)
             .to_string_lossy()
             .into_owned()
     } else {
         Path::new(&default_cwd_string())
-            .join(&raw_path)
+            .join(&expanded_path)
             .to_string_lossy()
             .into_owned()
-    };
-    obj.insert("path".to_string(), Value::String(resolved.clone()));
-    Some(resolved)
-}
-
-/// Splits `<machine>/<target>` composite identifiers and maps `on` -> `machine`,
-/// `terminal` / `target` / `id` -> `terminal_id`.
-pub fn normalize_machine_and_terminal_target(obj: &mut Map<String, Value>) {
-    // Normalize `on` -> `machine`
-    if !obj.contains_key("machine") {
-        if let Some(on_val) = obj.remove("on") {
-            if let Some(s) = on_val.as_str().filter(|s| !s.is_empty()) {
-                obj.insert("machine".to_string(), Value::String(s.to_string()));
-            }
-        }
-    } else {
-        obj.remove("on");
-    }
-
-    // Extract terminal target from `terminal_id`, `terminal`, `target`, or `id`
-    let raw_tid = obj
-        .get("terminal_id")
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .or_else(|| {
-            obj.remove("terminal")
-                .and_then(|v| v.as_str().map(ToString::to_string))
-        })
-        .or_else(|| {
-            obj.remove("target")
-                .and_then(|v| v.as_str().map(ToString::to_string))
-        })
-        .or_else(|| {
-            obj.remove("id")
-                .and_then(|v| v.as_str().map(ToString::to_string))
-        });
-
-    if let Some(tid) = raw_tid {
-        if let Some((machine, rest)) = tid.split_once('/') {
-            if !machine.is_empty() && !rest.is_empty() {
-                if !obj.contains_key("machine") {
-                    obj.insert("machine".to_string(), Value::String(machine.to_string()));
-                }
-                obj.insert("terminal_id".to_string(), Value::String(rest.to_string()));
-                return;
-            }
-        }
-        obj.insert("terminal_id".to_string(), Value::String(tid));
     }
 }
 
-fn normalize_machine_only(obj: &mut Map<String, Value>) {
-    if !obj.contains_key("machine") {
-        if let Some(on_val) = obj.remove("on") {
-            if let Some(s) = on_val.as_str().filter(|s| !s.is_empty()) {
-                obj.insert("machine".to_string(), Value::String(s.to_string()));
-            }
+/// Splits `<machine>/<target>` composite identifiers and resolves explicit `on` / `machine`.
+fn resolve_machine_and_terminal(on: Option<String>, terminal: String) -> (Option<String>, String) {
+    let explicit_machine = non_empty(on);
+    if let Some((machine, rest)) = terminal.split_once('/') {
+        if !machine.is_empty() && !rest.is_empty() {
+            return (
+                explicit_machine.or_else(|| Some(machine.to_string())),
+                rest.to_string(),
+            );
         }
-    } else {
-        obj.remove("on");
     }
+    (explicit_machine, terminal)
 }
 
-fn extract_argv(
-    obj: &mut Map<String, Value>,
-    default_shell: bool,
+fn resolve_argv(
+    argv: Option<HerdrCommandSpec>,
+    line: Option<String>,
+    allow_default_shell: bool,
     configured_default_shell: Option<&[String]>,
 ) -> Result<Vec<String>, String> {
-    let line = obj
-        .remove("line")
-        .and_then(|v| v.as_str().map(ToString::to_string))
-        .filter(|s| !s.trim().is_empty());
+    let clean_line = line.filter(|s| !s.trim().is_empty());
 
-    let raw = obj
-        .remove("argv")
-        .or_else(|| obj.remove("cmd"))
-        .or_else(|| obj.remove("command"));
-
-    match raw {
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item
-                    .as_str()
-                    .ok_or_else(|| "argv/cmd array entries must be strings".to_string())?;
-                out.push(s.to_string());
-            }
-            if out.is_empty() {
-                if let Some(l) = line {
-                    return Ok(vec!["sh".to_string(), "-c".to_string(), l]);
-                }
-                if default_shell {
-                    return Ok(resolve_default_shell(configured_default_shell));
-                }
-                return Err("argv/cmd/line must not be empty".to_string());
-            }
-            Ok(out)
-        }
-        Some(Value::String(s)) => {
-            if s.trim().is_empty() {
-                if let Some(l) = line {
-                    return Ok(vec!["sh".to_string(), "-c".to_string(), l]);
-                }
-                if default_shell {
-                    return Ok(resolve_default_shell(configured_default_shell));
-                }
-                return Err("cmd must not be empty".to_string());
-            }
+    match argv {
+        Some(HerdrCommandSpec::Argv(arr)) if !arr.is_empty() => Ok(arr),
+        Some(HerdrCommandSpec::Shell(s)) if !s.trim().is_empty() => {
             Ok(vec!["sh".to_string(), "-c".to_string(), s])
         }
-        None | Some(Value::Null) => {
-            if let Some(l) = line {
+        _ => {
+            if let Some(l) = clean_line {
                 return Ok(vec!["sh".to_string(), "-c".to_string(), l]);
             }
-            if default_shell {
+            if allow_default_shell {
                 return Ok(resolve_default_shell(configured_default_shell));
             }
             Err("missing required `argv`, `line`, or `cmd` parameter".to_string())
         }
-        Some(_) => Err("`argv`/`cmd` must be a string or array of strings".to_string()),
     }
 }
 
-fn extract_doc_name(obj: &Map<String, Value>) -> Option<String> {
-    obj.get("name")
-        .or_else(|| obj.get("key"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
-fn build_store_filter_from_docs(obj: &Map<String, Value>) -> Option<StoreEventFilter> {
-    let docs_val = obj.get("docs")?;
-    let arr = docs_val.as_array()?;
-    let prefixes: Vec<String> = arr
-        .iter()
-        .filter_map(|v| v.as_str().map(ToString::to_string))
+fn build_store_filter_from_docs(docs: Option<Vec<String>>) -> StoreEventFilter {
+    let prefixes: Vec<String> = docs
+        .unwrap_or_default()
+        .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
-    Some(StoreEventFilter {
+    StoreEventFilter {
         namespace: HERDR_DOC_NAMESPACE.to_string(),
         key_prefixes: prefixes,
-    })
+    }
 }
 
 fn normalize_key_name(key: &str) -> String {
@@ -466,141 +361,217 @@ fn normalize_key_name(key: &str) -> String {
     }
 }
 
-/// Converts a `sheepcote` `TerminalRecord` JSON value into an upstream `herdr-core` `Terminal` object.
-pub fn to_herdr_terminal(val: Value) -> Value {
-    let obj = val.as_object();
-    let tid = obj
-        .and_then(|o| o.get("terminal_id").or_else(|| o.get("address")))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let argv = obj
-        .and_then(|o| o.get("argv"))
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    let cwd = obj
-        .and_then(|o| o.get("cwd"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(default_cwd_string);
-    let cols = obj
-        .and_then(|o| o.get("cols"))
-        .and_then(Value::as_u64)
-        .unwrap_or(120);
-    let rows = obj
-        .and_then(|o| o.get("rows"))
-        .and_then(Value::as_u64)
-        .unwrap_or(40);
-    let turn = obj
-        .and_then(|o| o.get("turn"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let pid = obj
-        .and_then(|o| o.get("pid"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let labels = obj
-        .and_then(|o| o.get("labels"))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let created_ms = obj
-        .and_then(|o| o.get("created_at_ms").or_else(|| o.get("created_ms")))
-        .and_then(Value::as_u64)
-        .unwrap_or_else(now_unix_ms);
-
-    let raw_status = obj.and_then(|o| o.get("status"));
-    let (status_obj, reported) = match raw_status {
-        Some(Value::Object(m)) => (Value::Object(m.clone()), true),
-        Some(Value::String(s)) if s != "idle" || turn > 0 => (json!({ "state": s }), true),
-        _ => (Value::Null, false),
+fn parse_herdr_params<T: DeserializeOwned>(params: Value) -> Result<T, String> {
+    let normalized = match params {
+        Value::Null => Value::Object(serde_json::Map::new()),
+        Value::Object(m) => Value::Object(m),
+        other => return Err(format!("params must be a JSON object, got {other}")),
     };
-
-    let state = obj
-        .and_then(|o| o.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("live");
-
-    let foreground = obj
-        .and_then(|o| o.get("foreground"))
-        .filter(|v| !v.is_null())
-        .cloned();
-
-    let mut out = json!({
-        "address": tid,
-        "terminal_id": tid,
-        "id": tid,
-        "name": Value::Null,
-        "argv": argv,
-        "cwd": cwd,
-        "cols": cols,
-        "rows": rows,
-        "state": state,
-        "screen": "exact",
-        "created_ms": created_ms,
-        "finished_ms": Value::Null,
-        "exit_code": Value::Null,
-        "signal": Value::Null,
-        "reason": Value::Null,
-        "pid": pid,
-        "labels": labels,
-        "status": status_obj,
-        "status_ms": Value::Null,
-        "reported": reported,
-        "turn": turn,
-        "records": {},
-        "title": "",
-        "identity": "ghostty",
-        "keep": false,
-        "rm": false,
-        "notify": false,
-        "die_with_parent": false,
-        "parent": Value::Null,
-        "template": Value::Null,
-    });
-    if let (Some(fg), Some(map)) = (foreground, out.as_object_mut()) {
-        map.insert("foreground".to_string(), fg);
-    }
-    out
+    serde_json::from_value(normalized).map_err(|e| format!("invalid params: {e}"))
 }
 
-fn minimal_finished_terminal(tid: &str, reason: &str, signal: Option<i32>) -> Value {
+fn ok_envelope<T: Serialize>(id: Option<RpcId>, result: T) -> Value {
     json!({
-        "address": tid,
-        "terminal_id": tid,
-        "id": tid,
-        "name": Value::Null,
-        "argv": [],
-        "cwd": default_cwd_string(),
-        "cols": 120,
-        "rows": 40,
-        "state": "finished",
-        "screen": "exact",
-        "created_ms": now_unix_ms(),
-        "finished_ms": now_unix_ms(),
-        "exit_code": Value::Null,
-        "signal": signal,
-        "reason": reason,
-        "pid": Value::Null,
-        "labels": {},
-        "status": Value::Null,
-        "status_ms": Value::Null,
-        "reported": false,
-        "turn": 0,
-        "records": {},
-        "title": "",
-        "identity": "ghostty",
-        "keep": false,
-        "rm": false,
-        "notify": false,
-        "die_with_parent": false,
-        "parent": Value::Null,
-        "template": Value::Null,
-        "ok": true,
+        "jsonrpc": JSONRPC_VERSION,
+        "id": id,
+        "result": result,
     })
 }
 
-/// Translates an inbound `herdr-core` JSON-RPC request into a `sheepcote` `RpcRequest`
+fn forward_typed<P: Serialize>(
+    id: RpcId,
+    native_method: &str,
+    native_params: P,
+    kind: PendingRpcKind,
+) -> TranslatedRequest {
+    match serde_json::to_value(native_params) {
+        Ok(val) => TranslatedRequest::Forward {
+            req: RpcRequest::new(id, native_method, val),
+            kind,
+        },
+        Err(e) => TranslatedRequest::LocalResponse(invalid_params_response(
+            &id,
+            format!("failed serializing native params: {e}"),
+        )),
+    }
+}
+
+fn terminal_status_str(st: TerminalStatus) -> &'static str {
+    match st {
+        TerminalStatus::Idle => "idle",
+        TerminalStatus::Working => "working",
+        TerminalStatus::Done => "done",
+        TerminalStatus::Blocked => "blocked",
+        TerminalStatus::Error => "error",
+    }
+}
+
+/// Converts a native `TerminalRecord` into a strongly-typed `HerdrTerminal`.
+pub fn terminal_record_to_herdr(rec: TerminalRecord) -> HerdrTerminal {
+    let tid = rec.terminal_id;
+    let cwd = rec
+        .cwd
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_cwd_string);
+    let reported = rec.status != TerminalStatus::Idle || rec.turn > 0;
+    let status = if reported {
+        Some(HerdrTerminalStatus {
+            state: terminal_status_str(rec.status).to_string(),
+        })
+    } else {
+        None
+    };
+    let foreground = rec.foreground.map(|fg| HerdrTerminalForeground {
+        pid: fg.pid,
+        name: fg.name,
+        argv: fg.argv,
+        cwd: fg.cwd,
+    });
+
+    HerdrTerminal {
+        address: tid.clone(),
+        terminal_id: tid.clone(),
+        id: tid,
+        name: None,
+        argv: rec.argv,
+        cwd,
+        cols: rec.cols,
+        rows: rec.rows,
+        state: "live".to_string(),
+        screen: "exact".to_string(),
+        created_ms: rec.created_at_ms,
+        finished_ms: None,
+        exit_code: None,
+        signal: None,
+        reason: None,
+        pid: rec.pid,
+        labels: rec.labels,
+        status,
+        status_ms: None,
+        reported,
+        turn: rec.turn,
+        records: BTreeMap::new(),
+        title: String::new(),
+        identity: "ghostty".to_string(),
+        keep: false,
+        rm: false,
+        notify: false,
+        die_with_parent: false,
+        parent: None,
+        template: None,
+        foreground,
+        ok: None,
+    }
+}
+
+/// Converts a raw JSON `TerminalRecord` value into a strongly-typed `HerdrTerminal`
+/// (with graceful fallback for partial stub records).
+pub fn to_herdr_terminal(val: Value) -> HerdrTerminal {
+    if let Ok(rec) = serde_json::from_value::<TerminalRecord>(val.clone()) {
+        return terminal_record_to_herdr(rec);
+    }
+    let tid = val
+        .get("terminal_id")
+        .or_else(|| val.get("address"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let cols = val.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
+    let rows = val.get("rows").and_then(Value::as_u64).unwrap_or(40) as u16;
+    HerdrTerminal {
+        address: tid.clone(),
+        terminal_id: tid.clone(),
+        id: tid,
+        name: None,
+        argv: Vec::new(),
+        cwd: default_cwd_string(),
+        cols,
+        rows,
+        state: "live".to_string(),
+        screen: "exact".to_string(),
+        created_ms: now_unix_ms(),
+        finished_ms: None,
+        exit_code: None,
+        signal: None,
+        reason: None,
+        pid: None,
+        labels: BTreeMap::new(),
+        status: None,
+        status_ms: None,
+        reported: false,
+        turn: 0,
+        records: BTreeMap::new(),
+        title: String::new(),
+        identity: "ghostty".to_string(),
+        keep: false,
+        rm: false,
+        notify: false,
+        die_with_parent: false,
+        parent: None,
+        template: None,
+        foreground: None,
+        ok: None,
+    }
+}
+
+fn minimal_finished_terminal(tid: &str, reason: &str, signal: Option<i32>) -> HerdrTerminal {
+    let now = now_unix_ms();
+    HerdrTerminal {
+        address: tid.to_string(),
+        terminal_id: tid.to_string(),
+        id: tid.to_string(),
+        name: None,
+        argv: Vec::new(),
+        cwd: default_cwd_string(),
+        cols: 120,
+        rows: 40,
+        state: "finished".to_string(),
+        screen: "exact".to_string(),
+        created_ms: now,
+        finished_ms: Some(now),
+        exit_code: None,
+        signal,
+        reason: Some(reason.to_string()),
+        pid: None,
+        labels: BTreeMap::new(),
+        status: None,
+        status_ms: None,
+        reported: false,
+        turn: 0,
+        records: BTreeMap::new(),
+        title: String::new(),
+        identity: "ghostty".to_string(),
+        keep: false,
+        rm: false,
+        notify: false,
+        die_with_parent: false,
+        parent: None,
+        template: None,
+        foreground: None,
+        ok: Some(true),
+    }
+}
+
+fn machine_record_to_herdr(rec: MachineRecord) -> HerdrMachineRecord {
+    let state = if rec.online {
+        "connected"
+    } else {
+        "unreachable"
+    };
+    HerdrMachineRecord {
+        name: rec.machine_id.clone(),
+        machine_id: rec.machine_id,
+        state: state.to_string(),
+        online: rec.online,
+        via_command: rec.via_command,
+        via_args: rec.via_args,
+        labels: rec.labels,
+        os: rec.os,
+        capabilities: rec.capabilities,
+    }
+}
+
+/// Translates an inbound `herdr-core` JSON-RPC request into a native `sheepcote` `RpcRequest`
 /// (or a local response / upload action).
 pub fn translate_request(req: RpcRequest, is_framed: bool) -> TranslatedRequest {
     translate_request_with_shell(req, is_framed, None)
@@ -617,11 +588,10 @@ pub fn translate_request_with_shell(
 
     // Upstream `templates.list` (plural): return empty template list cleanly so clients/UI work
     if method == "templates.list" {
-        return TranslatedRequest::LocalResponse(json!({
-            "jsonrpc": JSONRPC_VERSION,
-            "id": id,
-            "result": { "templates": [] },
-        }));
+        return TranslatedRequest::LocalResponse(ok_envelope(
+            Some(id),
+            HerdrTemplatesListResult::default(),
+        ));
     }
 
     // Unsupported singular `template.*` namespaces
@@ -629,256 +599,336 @@ pub fn translate_request_with_shell(
         return TranslatedRequest::LocalResponse(not_supported_response(&id, method));
     }
 
-    let mut params_obj = match req.params {
-        Value::Object(map) => map,
-        Value::Null => Map::new(),
-        other => {
-            return TranslatedRequest::LocalResponse(invalid_params_response(
-                &id,
-                format!("params must be a JSON object, got {other}"),
-            ));
-        }
-    };
-
     match method {
-        // ---- Handshake & status ----
+        // ---- Handshake, status & discovery ----
         "hello" | "system.hello" => {
-            let framed = params_obj
-                .get("framed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || params_obj
-                    .get("features")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("framed_binary")));
-            // Strip ExecStderrFrame so Hub never emits FrameKind::Stderr (kind = 7) to herdr clients.
-            if let Some(features) = params_obj.get_mut("features").and_then(Value::as_array_mut) {
-                features.retain(|v| v.as_str() != Some("exec_stderr_frame"));
+            let p: HerdrHelloParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let framed = p.wants_framed();
+            let mut features: Vec<FeatureFlag> = p
+                .features
+                .into_iter()
+                // Strip ExecStderrFrame so Hub never emits FrameKind::Stderr (kind = 7) to herdr clients.
+                .filter(|f| f != "exec_stderr_frame")
+                .map(|f| {
+                    if f == "framed" {
+                        FeatureFlag::FramedBinary
+                    } else {
+                        FeatureFlag::from_str_open(&f)
+                    }
+                })
+                .collect();
+            if framed && !features.contains(&FeatureFlag::FramedBinary) {
+                features.push(FeatureFlag::FramedBinary);
             }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "system.hello", Value::Object(params_obj)),
-                kind: PendingRpcKind::Hello { framed },
-            }
+            forward_typed(
+                id,
+                "system.hello",
+                HelloParams {
+                    client_name: p.client_name,
+                    protocol_generation: p.protocol_generation,
+                    features,
+                },
+                PendingRpcKind::Hello { framed },
+            )
         }
-        "server.status" | "system.status" => TranslatedRequest::Forward {
-            req: RpcRequest::new(id, "server.status", Value::Object(params_obj)),
-            kind: PendingRpcKind::ServerStatus,
-        },
-        "rpc.discover" => TranslatedRequest::LocalResponse(json!({
-            "jsonrpc": JSONRPC_VERSION,
-            "id": id,
-            "result": herdr_openrpc_document(),
-        })),
+        "server.status" | "system.status" => {
+            if let Err(msg) = parse_herdr_params::<HerdrEmptyParams>(req.params) {
+                return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg));
+            }
+            forward_typed(
+                id,
+                "system.status",
+                StatusParams {},
+                PendingRpcKind::ServerStatus,
+            )
+        }
+        "rpc.discover" => TranslatedRequest::LocalResponse(ok_envelope(
+            Some(id),
+            generate_herdr_openrpc_document(),
+        )),
 
         // ---- Terminals ----
         "terminal.run" => {
-            normalize_machine_only(&mut params_obj);
-            normalize_cwd_param(&mut params_obj);
-            // Upstream `terminal.run` passes `size: { cols, rows }`
-            if let Some(size_obj) = params_obj
-                .remove("size")
-                .and_then(|v| v.as_object().cloned())
-            {
-                if !params_obj.contains_key("cols") {
-                    if let Some(c) = size_obj.get("cols") {
-                        params_obj.insert("cols".to_string(), c.clone());
-                    }
+            let p: HerdrTerminalRunParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
                 }
-                if !params_obj.contains_key("rows") {
-                    if let Some(r) = size_obj.get("rows") {
-                        params_obj.insert("rows".to_string(), r.clone());
-                    }
+            };
+            let argv = match resolve_argv(p.argv, p.line, true, default_shell) {
+                Ok(a) => a,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
                 }
-            }
-            match extract_argv(&mut params_obj, true, default_shell) {
-                Ok(argv) => {
-                    params_obj.insert("argv".to_string(), json!(argv));
-                    TranslatedRequest::Forward {
-                        req: RpcRequest::new(id, "terminal.run", Value::Object(params_obj)),
-                        kind: PendingRpcKind::TerminalRun,
-                    }
-                }
-                Err(msg) => TranslatedRequest::LocalResponse(invalid_params_response(&id, msg)),
-            }
+            };
+            let cols = p.cols.or_else(|| p.size.as_ref().and_then(|s| s.cols));
+            let rows = p.rows.or_else(|| p.size.as_ref().and_then(|s| s.rows));
+            forward_typed(
+                id,
+                "terminal.run",
+                TerminalRunParams {
+                    machine: non_empty(p.on),
+                    argv,
+                    cwd: normalize_cwd(p.cwd),
+                    env: p.env,
+                    cols,
+                    rows,
+                    labels: p.labels,
+                },
+                PendingRpcKind::TerminalRun,
+            )
         }
         "terminal.list" => {
-            normalize_machine_only(&mut params_obj);
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "terminal.list", Value::Object(params_obj)),
-                kind: PendingRpcKind::TerminalList,
-            }
+            let p: HerdrTerminalListParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            forward_typed(
+                id,
+                "terminal.list",
+                TerminalListParams {
+                    machine: non_empty(p.on),
+                },
+                PendingRpcKind::TerminalList,
+            )
         }
         "terminal.get" => {
-            normalize_machine_and_terminal_target(&mut params_obj);
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "terminal.get", Value::Object(params_obj)),
-                kind: PendingRpcKind::TerminalRecord,
-            }
+            let p: HerdrTerminalTargetParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
+            forward_typed(
+                id,
+                "terminal.get",
+                TerminalGetParams {
+                    machine,
+                    terminal_id,
+                },
+                PendingRpcKind::TerminalRecord,
+            )
         }
         "terminal.label" => {
-            normalize_machine_and_terminal_target(&mut params_obj);
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "terminal.label", Value::Object(params_obj)),
-                kind: PendingRpcKind::TerminalLabel,
-            }
+            let p: HerdrTerminalLabelParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
+            forward_typed(
+                id,
+                "terminal.label",
+                TerminalLabelParams {
+                    machine,
+                    terminal_id,
+                    labels: p.labels,
+                },
+                PendingRpcKind::TerminalLabel,
+            )
         }
         "terminal.keep" => {
-            normalize_machine_and_terminal_target(&mut params_obj);
-            let keep = params_obj
-                .remove("keep")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "terminal.get", Value::Object(params_obj)),
-                kind: PendingRpcKind::TerminalKeep { keep },
-            }
+            let p: HerdrTerminalKeepParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
+            forward_typed(
+                id,
+                "terminal.get",
+                TerminalGetParams {
+                    machine,
+                    terminal_id,
+                },
+                PendingRpcKind::TerminalKeep { keep: p.keep },
+            )
         }
         "terminal.read" => {
-            normalize_machine_and_terminal_target(&mut params_obj);
-            if !params_obj.contains_key("last_lines") {
-                // In herdr-core, `lines: 0` means screen only (do NOT map 0 -> last_lines: 0!)
-                if let Some(lines_val) = params_obj.remove("lines") {
-                    if let Some(n) = lines_val.as_u64().filter(|&n| n > 0) {
-                        params_obj.insert("last_lines".to_string(), json!(n));
-                    }
+            let p: HerdrTerminalReadParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
                 }
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "terminal.read", Value::Object(params_obj)),
-                kind: PendingRpcKind::TerminalRead,
-            }
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
+            // In herdr-core, `lines: 0` means screen only (do NOT map 0 -> last_lines: 0).
+            let last_lines = p.lines.filter(|&n| n > 0);
+            forward_typed(
+                id,
+                "terminal.read",
+                TerminalReadParams {
+                    machine,
+                    terminal_id,
+                    last_lines,
+                },
+                PendingRpcKind::TerminalRead,
+            )
         }
         "terminal.send" => {
-            normalize_machine_and_terminal_target(&mut params_obj);
-            if !params_obj.contains_key("text") {
-                if let Some(v) = params_obj
-                    .remove("input")
-                    .or_else(|| params_obj.remove("data"))
-                {
-                    params_obj.insert("text".to_string(), v);
+            let p: HerdrTerminalSendParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
                 }
-            }
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
             // Upstream `terminal.send` submits `text` with Enter (`\r`)
-            if let Some(text) = params_obj.get("text").and_then(Value::as_str) {
-                if !text.ends_with('\r') && !text.ends_with('\n') {
-                    params_obj.insert("text".to_string(), Value::String(format!("{text}\r")));
-                }
-            }
-            if !params_obj.contains_key("conflict_mode")
-                && params_obj
-                    .remove("force")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            {
-                params_obj.insert("conflict_mode".to_string(), json!("force"));
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "terminal.send", Value::Object(params_obj)),
-                kind: PendingRpcKind::TerminalSend,
-            }
+            let text = if !p.text.ends_with('\r') && !p.text.ends_with('\n') {
+                format!("{}\r", p.text)
+            } else {
+                p.text
+            };
+            let conflict_mode = p
+                .conflict_mode
+                .or_else(|| p.force.filter(|&f| f).map(|_| ConflictMode::Force));
+            forward_typed(
+                id,
+                "terminal.send",
+                TerminalSendParams {
+                    machine,
+                    terminal_id,
+                    text,
+                    conflict_mode,
+                },
+                PendingRpcKind::TerminalSend,
+            )
         }
         "terminal.keys" => {
-            normalize_machine_and_terminal_target(&mut params_obj);
-            if let Some(keys) = params_obj.get_mut("keys").and_then(Value::as_array_mut) {
-                for k in keys.iter_mut() {
-                    if let Some(s) = k.as_str() {
-                        *k = Value::String(normalize_key_name(s));
-                    }
+            let p: HerdrTerminalKeysParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
                 }
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "terminal.keys", Value::Object(params_obj)),
-                kind: PendingRpcKind::TerminalKeys,
-            }
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
+            let keys = p.keys.iter().map(|k| normalize_key_name(k)).collect();
+            forward_typed(
+                id,
+                "terminal.keys",
+                TerminalKeysParams {
+                    machine,
+                    terminal_id,
+                    keys,
+                },
+                PendingRpcKind::TerminalKeys,
+            )
         }
         "terminal.interrupt" => {
-            normalize_machine_and_terminal_target(&mut params_obj);
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "terminal.interrupt", Value::Object(params_obj)),
-                kind: PendingRpcKind::TerminalInterrupt,
-            }
+            let p: HerdrTerminalTargetParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
+            forward_typed(
+                id,
+                "terminal.interrupt",
+                TerminalIdParams {
+                    machine,
+                    terminal_id,
+                },
+                PendingRpcKind::TerminalInterrupt,
+            )
         }
         "terminal.kill" => {
-            normalize_machine_and_terminal_target(&mut params_obj);
-            let tid = params_obj
-                .get("terminal_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "terminal.kill", Value::Object(params_obj)),
-                kind: PendingRpcKind::TerminalKill { terminal_id: tid },
-            }
+            let p: HerdrTerminalTargetParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
+            forward_typed(
+                id,
+                "terminal.kill",
+                TerminalIdParams {
+                    machine,
+                    terminal_id: terminal_id.clone(),
+                },
+                PendingRpcKind::TerminalKill { terminal_id },
+            )
         }
         "terminal.rm" => {
-            normalize_machine_and_terminal_target(&mut params_obj);
-            let tid = params_obj
-                .get("terminal_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "terminal.kill", Value::Object(params_obj)),
-                kind: PendingRpcKind::TerminalRm { terminal_id: tid },
-            }
+            let p: HerdrTerminalTargetParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
+            forward_typed(
+                id,
+                "terminal.kill",
+                TerminalIdParams {
+                    machine,
+                    terminal_id: terminal_id.clone(),
+                },
+                PendingRpcKind::TerminalRm { terminal_id },
+            )
         }
         "terminal.wait" => {
-            normalize_machine_and_terminal_target(&mut params_obj);
-            let tid = params_obj
-                .get("terminal_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if !params_obj.contains_key("timeout_ms") {
-                if let Some(sec_f) = params_obj.remove("timeout").and_then(|v| v.as_f64()) {
-                    let ms = (sec_f.max(0.0) * 1000.0) as u64;
-                    params_obj.insert("timeout_ms".to_string(), json!(ms));
-                } else if let Some(sec) = params_obj.remove("timeout_s").and_then(|v| v.as_u64()) {
-                    params_obj.insert("timeout_ms".to_string(), json!(sec.saturating_mul(1000)));
-                } else {
-                    params_obj.insert("timeout_ms".to_string(), json!(30_000));
+            let p: HerdrTerminalWaitParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
                 }
-            }
-            if !params_obj.contains_key("until") {
-                if let Some(out) = params_obj
-                    .remove("output")
-                    .and_then(|v| v.as_str().map(ToString::to_string))
-                    .filter(|s| !s.is_empty())
-                {
-                    params_obj.insert(
-                        "until".to_string(),
-                        json!({ "kind": "output_contains", "value": out }),
-                    );
-                } else {
-                    params_obj.insert(
-                        "until".to_string(),
-                        json!({ "kind": "status_in", "value": ["idle", "done", "blocked", "error"] }),
-                    );
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
+            let timeout_ms = p
+                .timeout_ms
+                .or_else(|| p.timeout.map(|s| (s.max(0.0) * 1000.0) as u64))
+                .or_else(|| p.timeout_s.map(|s| s.saturating_mul(1000)))
+                .unwrap_or(30_000);
+            let until = match p.until {
+                Some(HerdrWaitUntil::Predicate(pred)) => pred,
+                Some(HerdrWaitUntil::Shorthand(s)) => match s.as_str() {
+                    "exited" => WaitPredicate::Exited,
+                    other => match TerminalStatus::from_osc_str(other) {
+                        Some(st) => WaitPredicate::StatusIn(vec![st]),
+                        None => {
+                            return TranslatedRequest::LocalResponse(invalid_params_response(
+                                &id,
+                                format!("unsupported terminal.wait `until` value `{other}`"),
+                            ));
+                        }
+                    },
+                },
+                None => {
+                    if let Some(out) = p.output.filter(|s| !s.is_empty()) {
+                        WaitPredicate::OutputContains(out)
+                    } else {
+                        WaitPredicate::StatusIn(vec![
+                            TerminalStatus::Idle,
+                            TerminalStatus::Done,
+                            TerminalStatus::Blocked,
+                            TerminalStatus::Error,
+                        ])
+                    }
                 }
-            } else if let Some(until_str) = params_obj.get("until").and_then(Value::as_str) {
-                let normalized = match until_str {
-                    "exited" => Some(json!({ "kind": "exited" })),
-                    "idle" | "working" | "done" | "blocked" | "error" => Some(json!({
-                        "kind": "status_in",
-                        "value": [until_str]
-                    })),
-                    _ => None,
-                };
-                if let Some(v) = normalized {
-                    params_obj.insert("until".to_string(), v);
-                }
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "terminal.wait", Value::Object(params_obj)),
-                kind: PendingRpcKind::TerminalWait { terminal_id: tid },
-            }
-        }
-        "terminal.report_status" => {
-            normalize_machine_and_terminal_target(&mut params_obj);
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, method, Value::Object(params_obj)),
-                kind: PendingRpcKind::Passthrough,
-            }
+            };
+            forward_typed(
+                id,
+                "terminal.wait",
+                TerminalWaitParams {
+                    machine,
+                    terminal_id: terminal_id.clone(),
+                    until,
+                    timeout_ms,
+                },
+                PendingRpcKind::TerminalWait { terminal_id },
+            )
         }
         "terminal.attach" => {
             if !is_framed {
@@ -888,41 +938,33 @@ pub fn translate_request_with_shell(
                     "send hello with {\"framed\": true} before calling terminal.attach",
                 ));
             }
-            normalize_machine_and_terminal_target(&mut params_obj);
-            let observe = params_obj
-                .remove("observe")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if observe && !params_obj.contains_key("readonly") {
-                params_obj.insert("readonly".to_string(), json!(true));
-            }
-            let cols = params_obj
-                .get("cols")
-                .and_then(Value::as_u64)
-                .and_then(|v| u16::try_from(v).ok());
-            let rows = params_obj
-                .get("rows")
-                .and_then(Value::as_u64)
-                .and_then(|v| u16::try_from(v).ok());
-            let machine = params_obj
-                .get("machine")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let terminal_id = params_obj
-                .get("terminal_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "terminal.attach", Value::Object(params_obj)),
-                kind: PendingRpcKind::TerminalAttach {
+            let p: HerdrTerminalAttachParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
+            let observe = p.observe.unwrap_or(false);
+            let readonly = p.readonly.or_else(|| observe.then_some(true));
+            forward_typed(
+                id,
+                "terminal.attach",
+                TerminalAttachParams {
+                    machine: machine.clone(),
+                    terminal_id: terminal_id.clone(),
+                    readonly,
+                    cols: p.cols,
+                    rows: p.rows,
+                },
+                PendingRpcKind::TerminalAttach {
                     machine,
                     terminal_id,
-                    cols,
-                    rows,
+                    cols: p.cols,
+                    rows: p.rows,
                     observe,
                 },
-            }
+            )
         }
 
         // ---- Phase 2: terminal.put_* upload bridge (Framed only) ----
@@ -934,73 +976,49 @@ pub fn translate_request_with_shell(
                     "send hello with {\"framed\": true} before calling terminal.put_begin",
                 ));
             }
-            normalize_machine_and_terminal_target(&mut params_obj);
-            let Some(terminal_id) = params_obj
-                .get("terminal_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-            else {
+            let p: HerdrTerminalPutBeginParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
+            if terminal_id.is_empty() {
                 return TranslatedRequest::LocalResponse(invalid_params_response(
                     &id,
-                    "terminal.put_begin requires `terminal` or `terminal_id`",
+                    "terminal.put_begin requires non-empty `terminal`",
                 ));
-            };
-            let Some(raw_filename) = params_obj
-                .get("filename")
-                .or_else(|| params_obj.get("name"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
+            }
+            if p.name.is_empty() {
                 return TranslatedRequest::LocalResponse(invalid_params_response(
                     &id,
-                    "terminal.put_begin requires `filename` or `name`",
+                    "terminal.put_begin requires non-empty `name`",
                 ));
-            };
+            }
             // Upstream `hc put` may pass a full client path as `name`; extract basename for staging.
-            let filename = Path::new(raw_filename)
+            let filename = Path::new(&p.name)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .filter(|s| !s.is_empty())
-                .unwrap_or(raw_filename)
+                .unwrap_or(&p.name)
                 .to_string();
-            let machine = params_obj
-                .get("machine")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let client_transfer = params_obj
-                .get("transfer")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let expected_size = params_obj
-                .get("expected_size_bytes")
-                .or_else(|| params_obj.get("bytes"))
-                .or_else(|| params_obj.get("size"))
-                .and_then(Value::as_u64);
-
-            let mut out = Map::new();
-            if let Some(ref m) = machine {
-                out.insert("machine".to_string(), json!(m));
-            }
-            out.insert(
-                "target".to_string(),
-                json!({
-                    "kind": "terminal_staging",
-                    "terminal_id": terminal_id,
-                    "filename": filename,
-                }),
-            );
-            if let Some(sz) = expected_size {
-                out.insert("expected_size_bytes".to_string(), json!(sz));
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "filesystem.upload_begin", Value::Object(out)),
-                kind: PendingRpcKind::TerminalPutBegin {
+            let client_transfer = non_empty(p.transfer);
+            forward_typed(
+                id,
+                "filesystem.upload_begin",
+                FilesystemUploadBeginParams {
+                    machine: machine.clone(),
+                    target: FilesystemUploadTarget::TerminalStaging {
+                        terminal_id,
+                        filename,
+                    },
+                    expected_size_bytes: p.bytes,
+                },
+                PendingRpcKind::TerminalPutBegin {
                     machine,
                     client_transfer,
                 },
-            }
+            )
         }
         "terminal.put_chunk" => {
             if !is_framed {
@@ -1010,24 +1028,19 @@ pub fn translate_request_with_shell(
                     "send hello with {\"framed\": true} first",
                 ));
             }
-            let Some(client_id) = params_obj
-                .get("transfer")
-                .or_else(|| params_obj.get("upload_id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-            else {
+            let p: HerdrTerminalPutChunkParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            if p.transfer.is_empty() {
                 return TranslatedRequest::LocalResponse(invalid_params_response(
                     &id,
-                    "terminal.put_chunk requires `transfer` or `upload_id`",
+                    "terminal.put_chunk requires non-empty `transfer`",
                 ));
-            };
-            let bytes = if let Some(b64) = params_obj
-                .get("data_b64")
-                .or_else(|| params_obj.get("data"))
-                .or_else(|| params_obj.get("chunk"))
-                .and_then(Value::as_str)
-            {
+            }
+            let bytes = if let Some(b64) = p.data {
                 match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
                     Ok(b) => b,
                     Err(e) => {
@@ -1037,8 +1050,8 @@ pub fn translate_request_with_shell(
                         ));
                     }
                 }
-            } else if let Some(text) = params_obj.get("text").and_then(Value::as_str) {
-                text.as_bytes().to_vec()
+            } else if let Some(text) = p.text {
+                text.into_bytes()
             } else {
                 return TranslatedRequest::LocalResponse(invalid_params_response(
                     &id,
@@ -1047,7 +1060,7 @@ pub fn translate_request_with_shell(
             };
             TranslatedRequest::UploadAction(UploadAction::Chunk {
                 id,
-                client_id,
+                client_id: p.transfer,
                 bytes,
             })
         }
@@ -1059,19 +1072,22 @@ pub fn translate_request_with_shell(
                     "send hello with {\"framed\": true} first",
                 ));
             }
-            let Some(client_id) = params_obj
-                .get("transfer")
-                .or_else(|| params_obj.get("upload_id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-            else {
+            let p: HerdrTerminalPutTransferParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            if p.transfer.is_empty() {
                 return TranslatedRequest::LocalResponse(invalid_params_response(
                     &id,
-                    "terminal.put_finish requires `transfer` or `upload_id`",
+                    "terminal.put_finish requires non-empty `transfer`",
                 ));
-            };
-            TranslatedRequest::UploadAction(UploadAction::Finish { id, client_id })
+            }
+            TranslatedRequest::UploadAction(UploadAction::Finish {
+                id,
+                client_id: p.transfer,
+            })
         }
         "terminal.put_abort" => {
             if !is_framed {
@@ -1081,137 +1097,160 @@ pub fn translate_request_with_shell(
                     "send hello with {\"framed\": true} first",
                 ));
             }
-            let Some(client_id) = params_obj
-                .get("transfer")
-                .or_else(|| params_obj.get("upload_id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-            else {
+            let p: HerdrTerminalPutTransferParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            if p.transfer.is_empty() {
                 return TranslatedRequest::LocalResponse(invalid_params_response(
                     &id,
-                    "terminal.put_abort requires `transfer` or `upload_id`",
+                    "terminal.put_abort requires non-empty `transfer`",
                 ));
-            };
-            TranslatedRequest::UploadAction(UploadAction::Abort { id, client_id })
-        }
-
-        // ---- Exec ----
-        "machine.exec" => {
-            normalize_machine_only(&mut params_obj);
-            normalize_cwd_param(&mut params_obj);
-            if !params_obj.contains_key("timeout_ms") {
-                if let Some(sec_f) = params_obj.remove("timeout").and_then(|v| v.as_f64()) {
-                    let ms = (sec_f.max(0.0) * 1000.0) as u64;
-                    params_obj.insert("timeout_ms".to_string(), json!(ms));
-                }
             }
-            match extract_argv(&mut params_obj, false, None) {
-                Ok(argv) => {
-                    params_obj.insert("argv".to_string(), json!(argv));
-                    TranslatedRequest::Forward {
-                        req: RpcRequest::new(id, "machine.exec", Value::Object(params_obj)),
-                        kind: PendingRpcKind::MachineExec {
-                            started_at_ms: now_unix_ms(),
-                        },
-                    }
-                }
-                Err(msg) => TranslatedRequest::LocalResponse(invalid_params_response(&id, msg)),
-            }
-        }
-        "exec" => {
-            normalize_machine_only(&mut params_obj);
-            normalize_cwd_param(&mut params_obj);
-            match extract_argv(&mut params_obj, false, None) {
-                Ok(argv) => {
-                    params_obj.insert("argv".to_string(), json!(argv));
-                    TranslatedRequest::Forward {
-                        req: RpcRequest::new(id, "machine.exec", Value::Object(params_obj)),
-                        kind: PendingRpcKind::Exec,
-                    }
-                }
-                Err(msg) => TranslatedRequest::LocalResponse(invalid_params_response(&id, msg)),
-            }
+            TranslatedRequest::UploadAction(UploadAction::Abort {
+                id,
+                client_id: p.transfer,
+            })
         }
 
         // ---- Machines ----
+        "machine.exec" => {
+            let p: HerdrMachineExecParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let argv = match resolve_argv(p.argv, p.line, false, None) {
+                Ok(a) => a,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let timeout_ms = p
+                .timeout_ms
+                .or_else(|| p.timeout.map(|s| (s.max(0.0) * 1000.0) as u64));
+            forward_typed(
+                id,
+                "machine.exec",
+                MachineExecParams {
+                    machine: non_empty(p.on),
+                    argv,
+                    cwd: normalize_cwd(p.cwd),
+                    env: p.env,
+                    timeout_ms,
+                },
+                PendingRpcKind::MachineExec {
+                    started_at_ms: now_unix_ms(),
+                },
+            )
+        }
         "machine.add" => {
-            if !params_obj.contains_key("machine_id") {
-                if let Some(v) = params_obj
-                    .remove("name")
-                    .or_else(|| params_obj.remove("id"))
-                {
-                    params_obj.insert("machine_id".to_string(), v);
+            let p: HerdrMachineAddParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
                 }
-            }
-            if !params_obj.contains_key("via_command") {
-                if let Some(Value::Array(arr)) = params_obj.remove("via") {
-                    let strs: Vec<String> = arr
-                        .into_iter()
-                        .filter_map(|v| v.as_str().map(ToString::to_string))
-                        .collect();
-                    if let Some((first, rest)) = strs.split_first() {
-                        params_obj.insert("via_command".to_string(), json!(first));
-                        params_obj.insert("via_args".to_string(), json!(rest));
-                    }
-                } else if let Some(cmd) = params_obj.remove("command") {
-                    params_obj.insert("via_command".to_string(), cmd);
-                }
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "machine.add", Value::Object(params_obj)),
-                kind: PendingRpcKind::Passthrough,
-            }
+            };
+            let (via_command, via_args) = if let Some(cmd) = p.via_command {
+                (cmd, p.via_args)
+            } else if let Some(via) = p.via {
+                let Some((first, rest)) = via.split_first() else {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(
+                        &id,
+                        "machine.add `via` array must not be empty",
+                    ));
+                };
+                (first.clone(), rest.to_vec())
+            } else {
+                return TranslatedRequest::LocalResponse(invalid_params_response(
+                    &id,
+                    "machine.add requires `via` or `via_command`",
+                ));
+            };
+            forward_typed(
+                id,
+                "machine.add",
+                MachineAddParams {
+                    machine_id: p.name,
+                    via_command,
+                    via_args,
+                    labels: if p.labels.is_empty() {
+                        None
+                    } else {
+                        Some(p.labels)
+                    },
+                },
+                PendingRpcKind::MachineAdd,
+            )
         }
         "machine.remove" | "machine.rm" => {
-            if !params_obj.contains_key("machine_id") {
-                if let Some(v) = params_obj
-                    .remove("machine")
-                    .or_else(|| params_obj.remove("name"))
-                    .or_else(|| params_obj.remove("id"))
-                {
-                    params_obj.insert("machine_id".to_string(), v);
+            let p: HerdrMachineRemoveParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
                 }
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "machine.remove", Value::Object(params_obj)),
-                kind: PendingRpcKind::Passthrough,
-            }
+            };
+            forward_typed(
+                id,
+                "machine.remove",
+                MachineRemoveParams { machine_id: p.name },
+                PendingRpcKind::MachineRemove,
+            )
         }
-        "machine.list" => TranslatedRequest::Forward {
-            req: RpcRequest::new(id, "machine.list", Value::Object(params_obj)),
-            kind: PendingRpcKind::MachineList,
-        },
+        "machine.list" => {
+            if let Err(msg) = parse_herdr_params::<HerdrEmptyParams>(req.params) {
+                return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg));
+            }
+            forward_typed(
+                id,
+                "machine.list",
+                MachineListParams {},
+                PendingRpcKind::MachineList,
+            )
+        }
 
-        // ---- Phase 1: doc.* -> store.* (namespace = "herdr_doc") ----
+        // ---- Docs ----
         "doc.get" => {
-            let Some(name) = extract_doc_name(&params_obj) else {
+            let p: HerdrDocGetParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            if p.name.is_empty() {
                 return TranslatedRequest::LocalResponse(invalid_params_response(
                     &id,
                     "doc.get requires non-empty `name`",
                 ));
-            };
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(
-                    id,
-                    "store.get",
-                    json!({
-                        "namespace": HERDR_DOC_NAMESPACE,
-                        "key": name,
-                    }),
-                ),
-                kind: PendingRpcKind::DocGet,
             }
+            forward_typed(
+                id,
+                "store.get",
+                StoreGetParams {
+                    namespace: HERDR_DOC_NAMESPACE.to_string(),
+                    key: p.name,
+                    msg_id: None,
+                },
+                PendingRpcKind::DocGet,
+            )
         }
         "doc.set" => {
-            let Some(name) = extract_doc_name(&params_obj) else {
+            let p: HerdrDocSetParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            if p.name.is_empty() {
                 return TranslatedRequest::LocalResponse(invalid_params_response(
                     &id,
                     "doc.set requires non-empty `name`",
                 ));
-            };
-            let value = params_obj.get("value").cloned().unwrap_or(Value::Null);
-            let encoded = match serde_json::to_string(&value) {
+            }
+            let encoded = match serde_json::to_string(&p.value) {
                 Ok(s) => s,
                 Err(e) => {
                     return TranslatedRequest::LocalResponse(invalid_params_response(
@@ -1220,66 +1259,22 @@ pub fn translate_request_with_shell(
                     ));
                 }
             };
-            let expected_version = params_obj
-                .get("version")
-                .or_else(|| params_obj.get("expected_version"))
-                .and_then(Value::as_u64);
-
             // Store literal JSON `"null"` when value == null so monotonic version is preserved
             // indefinitely (matching upstream herdr-core docs.json CAS semantics).
-            let mut out = Map::new();
-            out.insert("namespace".to_string(), json!(HERDR_DOC_NAMESPACE));
-            out.insert("key".to_string(), json!(name));
-            out.insert("content_utf8".to_string(), json!(encoded));
-            out.insert("content_encoding".to_string(), json!("application/json"));
-            if let Some(ver) = expected_version {
-                out.insert("expected_version".to_string(), json!(ver));
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "store.put", Value::Object(out)),
-                kind: PendingRpcKind::DocSet,
-            }
-        }
-        "doc.delete" => {
-            let Some(name) = extract_doc_name(&params_obj) else {
-                return TranslatedRequest::LocalResponse(invalid_params_response(
-                    &id,
-                    "doc.delete requires non-empty `name`",
-                ));
-            };
-            let expected_version = params_obj
-                .get("version")
-                .or_else(|| params_obj.get("expected_version"))
-                .and_then(Value::as_u64);
-            let mut out = Map::new();
-            out.insert("namespace".to_string(), json!(HERDR_DOC_NAMESPACE));
-            out.insert("key".to_string(), json!(name));
-            out.insert("content_utf8".to_string(), json!("null"));
-            out.insert("content_encoding".to_string(), json!("application/json"));
-            if let Some(ver) = expected_version {
-                out.insert("expected_version".to_string(), json!(ver));
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "store.put", Value::Object(out)),
-                kind: PendingRpcKind::DocDelete,
-            }
-        }
-        "doc.list" => {
-            let mut out = Map::new();
-            out.insert("namespace".to_string(), json!(HERDR_DOC_NAMESPACE));
-            if let Some(p) = params_obj.get("prefix").cloned() {
-                out.insert("prefix".to_string(), p);
-            }
-            if let Some(c) = params_obj.get("cursor").cloned() {
-                out.insert("cursor".to_string(), c);
-            }
-            if let Some(l) = params_obj.get("limit").cloned() {
-                out.insert("limit".to_string(), l);
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "store.list", Value::Object(out)),
-                kind: PendingRpcKind::DocList,
-            }
+            forward_typed(
+                id,
+                "store.put",
+                StorePutParams {
+                    namespace: HERDR_DOC_NAMESPACE.to_string(),
+                    key: p.name,
+                    content_b64: None,
+                    content_utf8: Some(encoded),
+                    expected_version: p.version,
+                    ttl_seconds: None,
+                    content_encoding: Some("application/json".to_string()),
+                },
+                PendingRpcKind::DocSet,
+            )
         }
 
         // ---- Events ----
@@ -1291,169 +1286,245 @@ pub fn translate_request_with_shell(
                     "send hello with {\"framed\": true} before calling events.subscribe",
                 ));
             }
-            let store_filter = build_store_filter_from_docs(&params_obj);
-            let mut out = Map::new();
-            if let Some(cursor) = params_obj.get("cursor").cloned() {
-                out.insert("cursor".to_string(), cursor);
-            }
-            if let Some(scopes) = params_obj.get("scopes").cloned() {
-                out.insert("scopes".to_string(), scopes);
-            } else {
-                // Subscribe to terminal, store, and machine events by default for herdr clients
-                out.insert(
-                    "scopes".to_string(),
-                    json!([EventScope::Terminal, EventScope::Store, EventScope::Machine]),
-                );
-            }
-            if let Some(sf) = store_filter {
-                out.insert("store_filter".to_string(), json!(sf));
-            } else {
-                // Restrict store events to herdr_doc namespace so unrelated store traffic stays private
-                out.insert(
-                    "store_filter".to_string(),
-                    json!(StoreEventFilter {
-                        namespace: HERDR_DOC_NAMESPACE.to_string(),
-                        key_prefixes: Vec::new(),
-                    }),
-                );
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "events.subscribe", Value::Object(out)),
-                kind: PendingRpcKind::EventsSubscribe,
-            }
-        }
-        "events.poll" => {
-            let store_filter = build_store_filter_from_docs(&params_obj);
-            let mut out = Map::new();
-            if let Some(cursor) = params_obj.get("cursor").cloned() {
-                out.insert("cursor".to_string(), cursor);
-            }
-            if let Some(wait_ms) = params_obj.get("wait_ms").cloned() {
-                out.insert("wait_ms".to_string(), wait_ms);
-            }
-            if let Some(limit) = params_obj.get("limit").cloned() {
-                out.insert("limit".to_string(), limit);
-            }
-            if let Some(scopes) = params_obj.get("scopes").cloned() {
-                out.insert("scopes".to_string(), scopes);
-            } else {
-                out.insert(
-                    "scopes".to_string(),
-                    json!([EventScope::Terminal, EventScope::Store, EventScope::Machine]),
-                );
-            }
-            if let Some(sf) = store_filter {
-                out.insert("store_filter".to_string(), json!(sf));
-            } else {
-                out.insert(
-                    "store_filter".to_string(),
-                    json!(StoreEventFilter {
-                        namespace: HERDR_DOC_NAMESPACE.to_string(),
-                        key_prefixes: Vec::new(),
-                    }),
-                );
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "events.poll", Value::Object(out)),
-                kind: PendingRpcKind::EventsPoll,
-            }
+            let p: HerdrEventsSubscribeParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let scopes = p.scopes.unwrap_or_else(|| {
+                vec![EventScope::Terminal, EventScope::Store, EventScope::Machine]
+            });
+            let store_filter = build_store_filter_from_docs(p.docs);
+            forward_typed(
+                id,
+                "events.subscribe",
+                EventsSubscribeParams {
+                    cursor: p.cursor,
+                    scopes: Some(scopes),
+                    store_filter: Some(store_filter),
+                },
+                PendingRpcKind::EventsSubscribe,
+            )
         }
 
-        // ---- Phase 2: file.* -> filesystem.* ----
+        // ---- Files ----
         "file.read" => {
-            normalize_machine_only(&mut params_obj);
-            resolve_file_path_with_cwd(&mut params_obj);
-            // Upstream `offset`/`limit` are 1-based line numbers; slice in translate_response
-            let offset = params_obj
-                .remove("offset")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize);
-            let limit = params_obj
-                .remove("limit")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize);
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "filesystem.read", Value::Object(params_obj)),
-                kind: PendingRpcKind::FileRead { offset, limit },
-            }
+            let p: HerdrFileReadParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let path = resolve_file_path(&p.path, p.cwd);
+            forward_typed(
+                id,
+                "filesystem.read",
+                FilesystemReadParams {
+                    machine: non_empty(p.on),
+                    path,
+                    offset_bytes: None,
+                    max_bytes: p.max_bytes,
+                },
+                PendingRpcKind::FileRead {
+                    offset: p.offset,
+                    limit: p.limit,
+                },
+            )
         }
         "file.write" => {
-            normalize_machine_only(&mut params_obj);
-            let path = resolve_file_path_with_cwd(&mut params_obj).unwrap_or_default();
-            if !params_obj.contains_key("content_b64") {
-                // Upstream `file.write` sends base64 `data`
-                if let Some(b64) = params_obj
-                    .remove("data")
-                    .and_then(|v| v.as_str().map(ToString::to_string))
-                {
-                    params_obj.insert("content_b64".to_string(), Value::String(b64));
-                } else if let Some(text) = params_obj
-                    .remove("content")
-                    .or_else(|| params_obj.remove("content_utf8"))
-                    .and_then(|v| v.as_str().map(ToString::to_string))
-                {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-                    params_obj.insert("content_b64".to_string(), Value::String(b64));
+            let p: HerdrFileWriteParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
                 }
-            }
-            if !params_obj.contains_key("create_parents") {
-                // Upstream `file.write` auto-creates parent directories by default
-                params_obj.insert("create_parents".to_string(), json!(true));
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "filesystem.write", Value::Object(params_obj)),
-                kind: PendingRpcKind::FileWrite { path },
-            }
+            };
+            let path = resolve_file_path(&p.path, p.cwd);
+            let content_b64 = if let Some(b64) = p.data {
+                b64
+            } else if let Some(text) = p.content {
+                base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
+            } else {
+                return TranslatedRequest::LocalResponse(invalid_params_response(
+                    &id,
+                    "file.write requires base64 `data` or UTF-8 `content`",
+                ));
+            };
+            forward_typed(
+                id,
+                "filesystem.write",
+                FilesystemWriteParams {
+                    machine: non_empty(p.on),
+                    path: path.clone(),
+                    content_b64,
+                    create_parents: Some(p.create_parents.unwrap_or(true)),
+                },
+                PendingRpcKind::FileWrite { path },
+            )
         }
         "file.edit" => {
-            normalize_machine_only(&mut params_obj);
-            let path = resolve_file_path_with_cwd(&mut params_obj).unwrap_or_default();
-            if let Some(edits) = params_obj.get_mut("edits").and_then(Value::as_array_mut) {
-                for entry in edits.iter_mut() {
-                    if let Some(eobj) = entry.as_object_mut() {
-                        if !eobj.contains_key("old_text") {
-                            if let Some(o) = eobj.remove("old") {
-                                eobj.insert("old_text".to_string(), o);
-                            }
-                        }
-                        if !eobj.contains_key("new_text") {
-                            if let Some(n) = eobj.remove("new") {
-                                eobj.insert("new_text".to_string(), n);
-                            }
-                        }
-                    }
+            let p: HerdrFileEditParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
                 }
+            };
+            let path = resolve_file_path(&p.path, p.cwd);
+            let edits: Vec<TextEdit> = if let Some(ops) = p.edits {
+                ops.into_iter()
+                    .map(|op| TextEdit {
+                        old_text: op.old,
+                        new_text: op.new,
+                    })
+                    .collect()
+            } else if let (Some(old_text), Some(new_text)) = (p.old, p.new) {
+                vec![TextEdit { old_text, new_text }]
             } else {
-                // Support single-edit shorthand `{ path, old, new }` or `{ path, old_text, new_text }`
-                let old = params_obj
-                    .remove("old")
-                    .or_else(|| params_obj.remove("old_text"));
-                let new = params_obj
-                    .remove("new")
-                    .or_else(|| params_obj.remove("new_text"));
-                if let (Some(o), Some(n)) = (old, new) {
-                    params_obj.insert(
-                        "edits".to_string(),
-                        json!([{ "old_text": o, "new_text": n }]),
-                    );
-                }
-            }
-            TranslatedRequest::Forward {
-                req: RpcRequest::new(id, "filesystem.edit", Value::Object(params_obj)),
-                kind: PendingRpcKind::FileEdit { path },
-            }
+                return TranslatedRequest::LocalResponse(invalid_params_response(
+                    &id,
+                    "file.edit requires `edits` array or `old`/`new` shorthand",
+                ));
+            };
+            forward_typed(
+                id,
+                "filesystem.edit",
+                FilesystemEditParams {
+                    machine: non_empty(p.on),
+                    path: path.clone(),
+                    edits,
+                },
+                PendingRpcKind::FileEdit { path },
+            )
         }
 
-        // ---- Default passthrough for any other native method ----
-        _ => TranslatedRequest::Forward {
-            req: RpcRequest::new(id, method, Value::Object(params_obj)),
-            kind: PendingRpcKind::Passthrough,
-        },
+        // ---- Non-public internal compatibility methods (5 methods, NOT in schema/herdr.openrpc.json) ----
+        "exec" => {
+            let p: HerdrMachineExecParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let argv = match resolve_argv(p.argv, p.line, false, None) {
+                Ok(a) => a,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let timeout_ms = p
+                .timeout_ms
+                .or_else(|| p.timeout.map(|s| (s.max(0.0) * 1000.0) as u64));
+            forward_typed(
+                id,
+                "machine.exec",
+                MachineExecParams {
+                    machine: non_empty(p.on),
+                    argv,
+                    cwd: normalize_cwd(p.cwd),
+                    env: p.env,
+                    timeout_ms,
+                },
+                PendingRpcKind::Exec,
+            )
+        }
+        "doc.delete" => {
+            let p: HerdrDocDeleteParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            if p.name.is_empty() {
+                return TranslatedRequest::LocalResponse(invalid_params_response(
+                    &id,
+                    "doc.delete requires non-empty `name`",
+                ));
+            }
+            forward_typed(
+                id,
+                "store.put",
+                StorePutParams {
+                    namespace: HERDR_DOC_NAMESPACE.to_string(),
+                    key: p.name,
+                    content_b64: None,
+                    content_utf8: Some("null".to_string()),
+                    expected_version: p.version,
+                    ttl_seconds: None,
+                    content_encoding: Some("application/json".to_string()),
+                },
+                PendingRpcKind::DocDelete,
+            )
+        }
+        "doc.list" => {
+            let p: HerdrDocListParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            forward_typed(
+                id,
+                "store.list",
+                StoreListParams {
+                    namespace: HERDR_DOC_NAMESPACE.to_string(),
+                    prefix: p.prefix,
+                    cursor: p.cursor,
+                    limit: p.limit,
+                },
+                PendingRpcKind::DocList,
+            )
+        }
+        "events.poll" => {
+            let p: HerdrEventsPollParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let scopes = p.scopes.unwrap_or_else(|| {
+                vec![EventScope::Terminal, EventScope::Store, EventScope::Machine]
+            });
+            let store_filter = build_store_filter_from_docs(p.docs);
+            forward_typed(
+                id,
+                "events.poll",
+                EventsPollParams {
+                    cursor: p.cursor,
+                    wait_ms: p.wait_ms,
+                    limit: p.limit,
+                    scopes: Some(scopes),
+                    store_filter: Some(store_filter),
+                },
+                PendingRpcKind::EventsPoll,
+            )
+        }
+        "terminal.report_status" => {
+            let p: HerdrTerminalReportStatusParams = match parse_herdr_params(req.params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return TranslatedRequest::LocalResponse(invalid_params_response(&id, msg))
+                }
+            };
+            let (machine, terminal_id) = resolve_machine_and_terminal(p.on, p.terminal);
+            forward_typed(
+                id,
+                "terminal.report_status",
+                TerminalReportStatusParams {
+                    machine,
+                    terminal_id,
+                    status: p.status,
+                },
+                PendingRpcKind::TerminalReportStatus,
+            )
+        }
+
+        // ---- Strict protocol boundary: reject undeclared methods with -32601 ----
+        _ => TranslatedRequest::LocalResponse(method_not_found_response(&id, method)),
     }
 }
 
-/// Translates a `HubRuntime` `RpcResponse` back into the `herdr-core` wire JSON envelope
-/// according to the originating `PendingRpcKind`.
+/// Translates a `HubRuntime` native `RpcResponse` back into the strongly-typed `herdr-core`
+/// wire JSON envelope according to the originating `PendingRpcKind`.
 pub fn translate_response(
     resp: RpcResponse,
     kind: PendingRpcKind,
@@ -1466,23 +1537,23 @@ pub fn translate_response(
     if let Some(err) = resp.error {
         // Special case: `doc.get` on an unwritten key MUST return `{ value: null, version: 0 }`
         if matches!(kind, PendingRpcKind::DocGet) && err.kind() == ErrorKind::NotFound {
-            return json!({
-                "jsonrpc": JSONRPC_VERSION,
-                "id": id,
-                "result": {
-                    "value": Value::Null,
-                    "version": 0,
-                }
-            });
+            return ok_envelope(
+                id,
+                HerdrDocGetResult {
+                    value: Value::Null,
+                    version: 0,
+                },
+            );
         }
         // Special case: `terminal.rm` on an already-removed terminal returns `{ removed: tid }`
         if let PendingRpcKind::TerminalRm { ref terminal_id } = kind {
             if err.kind() == ErrorKind::NotFound {
-                return json!({
-                    "jsonrpc": JSONRPC_VERSION,
-                    "id": id,
-                    "result": { "removed": terminal_id },
-                });
+                return ok_envelope(
+                    id,
+                    HerdrTerminalRmResult {
+                        removed: terminal_id.clone(),
+                    },
+                );
             }
         }
         if let PendingRpcKind::TerminalPutFinish { client_id }
@@ -1496,54 +1567,67 @@ pub fn translate_response(
     }
 
     let result = resp.result.unwrap_or(Value::Null);
-    let rewritten = match kind {
+    let rewritten: Value = match kind {
         PendingRpcKind::Hello { framed } => {
-            let mut obj = result.as_object().cloned().unwrap_or_default();
-            let version = obj
-                .get("server_version")
-                .and_then(Value::as_str)
-                .unwrap_or(env!("CARGO_PKG_VERSION"))
-                .to_string();
-            obj.insert("generation".to_string(), json!(1));
-            obj.insert("version".to_string(), json!(version));
-            obj.insert(
-                "core".to_string(),
-                json!({ "id": core_id, "name": core_name }),
-            );
-            obj.insert("framed".to_string(), json!(framed));
-            obj.insert("methods".to_string(), json!(HERDR_METHODS));
-            obj.insert("features".to_string(), json!(HERDR_FEATURES));
-            obj.insert("keeps_running_after_logout".to_string(), Value::Null);
-            obj.insert("logout_linger_user".to_string(), Value::Null);
-            obj.insert("server".to_string(), json!("sheepcote"));
-            Value::Object(obj)
+            let hub: HelloResult = serde_json::from_value(result).unwrap_or_else(|_| HelloResult {
+                server_version: env!("CARGO_PKG_VERSION").to_string(),
+                protocol_generation: 1,
+                features: Vec::new(),
+                epoch_id: String::new(),
+            });
+            let out = HerdrHelloResult {
+                generation: HERDR_PROTOCOL_GENERATION,
+                version: hub.server_version.clone(),
+                core: HerdrCoreInfo {
+                    id: core_id.to_string(),
+                    name: core_name.to_string(),
+                },
+                framed,
+                methods: herdr_public_method_names()
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                features: HERDR_FEATURES.iter().map(|s| (*s).to_string()).collect(),
+                server: "sheepcote".to_string(),
+                epoch_id: hub.epoch_id,
+                keeps_running_after_logout: None,
+                logout_linger_user: None,
+                server_version: Some(hub.server_version),
+                protocol_generation: Some(hub.protocol_generation),
+            };
+            serde_json::to_value(out).unwrap_or(Value::Null)
         }
         PendingRpcKind::ServerStatus => {
-            let mut obj = result.as_object().cloned().unwrap_or_default();
-            let uptime_ms = obj
-                .get("uptime_s")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .saturating_mul(1000);
-            let live = obj
-                .get("active_terminals")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            obj.insert(
-                "core".to_string(),
-                json!({ "id": core_id, "name": core_name }),
-            );
-            obj.insert("version".to_string(), json!(env!("CARGO_PKG_VERSION")));
-            obj.insert("pid".to_string(), json!(std::process::id()));
-            obj.insert("uptime_ms".to_string(), json!(uptime_ms));
-            obj.insert("holder".to_string(), Value::Null);
-            obj.insert("holders".to_string(), json!([]));
-            obj.insert("installed_by".to_string(), Value::Null);
-            obj.insert("keeps_running_after_logout".to_string(), Value::Null);
-            obj.insert("logout_linger_user".to_string(), Value::Null);
-            obj.insert("live".to_string(), json!(live));
-            obj.insert("finished".to_string(), json!(0));
-            Value::Object(obj)
+            let st: StatusResult =
+                serde_json::from_value(result).unwrap_or_else(|_| StatusResult {
+                    role: "hub".to_string(),
+                    uptime_s: 0,
+                    active_sessions: 0,
+                    active_tunnels: 0,
+                    active_terminals: 0,
+                });
+            let out = HerdrServerStatusResult {
+                core: HerdrCoreInfo {
+                    id: core_id.to_string(),
+                    name: core_name.to_string(),
+                },
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                pid: std::process::id(),
+                uptime_ms: st.uptime_s.saturating_mul(1000),
+                holder: None,
+                holders: Vec::new(),
+                installed_by: None,
+                keeps_running_after_logout: None,
+                logout_linger_user: None,
+                live: st.active_terminals as u64,
+                finished: 0,
+                role: Some(st.role),
+                uptime_s: Some(st.uptime_s),
+                active_sessions: Some(st.active_sessions),
+                active_tunnels: Some(st.active_tunnels),
+                active_terminals: Some(st.active_terminals),
+            };
+            serde_json::to_value(out).unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalRun
         | PendingRpcKind::TerminalRecord
@@ -1552,41 +1636,37 @@ pub fn translate_response(
             if let Some(st) = conn_state {
                 st.lock().unwrap().cache_terminal(&t);
             }
-            t
+            serde_json::to_value(t).unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalKeep { keep } => {
             let mut t = to_herdr_terminal(result);
-            if let Some(obj) = t.as_object_mut() {
-                obj.insert("keep".to_string(), json!(keep));
-            }
+            t.keep = keep;
             if let Some(st) = conn_state {
                 st.lock().unwrap().cache_terminal(&t);
             }
-            t
+            serde_json::to_value(t).unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalList => {
-            let items: Vec<Value> = result
-                .get("items")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .cloned()
-                        .map(|raw| {
-                            let t = to_herdr_terminal(raw);
-                            if let Some(st) = conn_state {
-                                st.lock().unwrap().cache_terminal(&t);
-                            }
-                            t
-                        })
-                        .collect()
+            let list: TerminalListResult =
+                serde_json::from_value(result).unwrap_or(TerminalListResult { items: Vec::new() });
+            let items: Vec<HerdrTerminal> = list
+                .items
+                .into_iter()
+                .map(|rec| {
+                    let t = terminal_record_to_herdr(rec);
+                    if let Some(st) = conn_state {
+                        st.lock().unwrap().cache_terminal(&t);
+                    }
+                    t
                 })
-                .unwrap_or_default();
-            json!({
-                "terminals": items.clone(),
-                "hidden_finished": 0,
-                "machines": [],
-                "items": items,
-            })
+                .collect();
+            let out = HerdrTerminalListResult {
+                terminals: items.clone(),
+                hidden_finished: 0,
+                machines: Vec::new(),
+                items,
+            };
+            serde_json::to_value(out).unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalAttach {
             terminal_id,
@@ -1594,7 +1674,8 @@ pub fn translate_response(
             rows,
             ..
         } => {
-            let ch = result.get("channel").and_then(Value::as_u64).unwrap_or(0);
+            let att: TerminalAttachResult =
+                serde_json::from_value(result).unwrap_or(TerminalAttachResult { channel: 0 });
             let mut term = conn_state
                 .and_then(|st| {
                     st.lock()
@@ -1610,239 +1691,215 @@ pub fn translate_response(
                         "rows": rows.unwrap_or(40),
                     }))
                 });
-            if let Some(obj) = term.as_object_mut() {
-                if let Some(c) = cols {
-                    obj.insert("cols".to_string(), json!(c));
-                }
-                if let Some(r) = rows {
-                    obj.insert("rows".to_string(), json!(r));
-                }
+            if let Some(c) = cols {
+                term.cols = c;
             }
-            json!({
-                "channel": ch,
-                "terminal": term,
-                "resize_notifications": true,
-                "automatic_input": true,
-            })
+            if let Some(r) = rows {
+                term.rows = r;
+            }
+            let out = HerdrTerminalAttachResult {
+                channel: att.channel,
+                terminal: term,
+                resize_notifications: true,
+                automatic_input: true,
+            };
+            serde_json::to_value(out).unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalRead => {
-            let text = result
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            json!({
-                "text": text,
-                "complete": true,
-                "how": "screen",
-                "why": Value::Null,
-            })
+            let rd: TerminalReadResult =
+                serde_json::from_value(result).unwrap_or(TerminalReadResult {
+                    text: String::new(),
+                    status: TerminalStatus::Idle,
+                    turn: 0,
+                });
+            let out = HerdrTerminalReadResult {
+                text: rd.text,
+                complete: true,
+                how: "screen".to_string(),
+                why: None,
+            };
+            serde_json::to_value(out).unwrap_or(Value::Null)
         }
-        PendingRpcKind::TerminalSend => {
-            json!({
-                "turn": 0,
-                "status": Value::Null,
-                "started": Value::Null,
-                "accepted": true,
-            })
-        }
-        PendingRpcKind::TerminalKeys => {
-            json!({
-                "turn": 0,
-                "status": Value::Null,
-                "sent": true,
-            })
-        }
-        PendingRpcKind::TerminalInterrupt => {
-            json!({
-                "outcome": "unknown",
-                "key": "ctrl+c",
-                "ok": true,
-            })
-        }
+        PendingRpcKind::TerminalSend => serde_json::to_value(HerdrTerminalSendResult {
+            turn: 0,
+            status: None,
+            started: None,
+            accepted: true,
+        })
+        .unwrap_or(Value::Null),
+        PendingRpcKind::TerminalKeys => serde_json::to_value(HerdrTerminalKeysResult {
+            turn: 0,
+            status: None,
+            sent: true,
+        })
+        .unwrap_or(Value::Null),
+        PendingRpcKind::TerminalInterrupt => serde_json::to_value(HerdrTerminalInterruptResult {
+            outcome: "unknown".to_string(),
+            key: "ctrl+c".to_string(),
+            ok: true,
+        })
+        .unwrap_or(Value::Null),
         PendingRpcKind::TerminalWait { terminal_id } => {
-            let timed_out = result
-                .get("timed_out")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let matched = result
-                .get("matched")
-                .and_then(Value::as_bool)
-                .unwrap_or(!timed_out);
-            let turn = result.get("turn").and_then(Value::as_u64).unwrap_or(0);
-            let status = result.get("status").cloned().unwrap_or(Value::Null);
-            json!({
-                "terminal": terminal_id,
-                "ended": !timed_out,
-                "reason": if timed_out { "timeout" } else { "status" },
-                "turn": turn,
-                "status": status,
-                "children": [],
-                "matched": matched,
-                "timed_out": timed_out,
-            })
+            let w: TerminalWaitResult =
+                serde_json::from_value(result).unwrap_or(TerminalWaitResult {
+                    matched: false,
+                    status: TerminalStatus::Idle,
+                    turn: 0,
+                    timed_out: true,
+                });
+            let out = HerdrTerminalWaitResult {
+                terminal: terminal_id,
+                ended: !w.timed_out,
+                reason: if w.timed_out { "timeout" } else { "status" }.to_string(),
+                turn: w.turn,
+                status: json!(w.status),
+                children: Vec::new(),
+                matched: w.matched,
+                timed_out: w.timed_out,
+            };
+            serde_json::to_value(out).unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalKill { terminal_id } => {
             let mut t = conn_state
                 .and_then(|st| st.lock().unwrap().known_terminals.remove(&terminal_id))
                 .unwrap_or_else(|| minimal_finished_terminal(&terminal_id, "killed", Some(9)));
-            if let Some(obj) = t.as_object_mut() {
-                obj.insert("state".to_string(), json!("finished"));
-                obj.insert("reason".to_string(), json!("killed"));
-                obj.insert("signal".to_string(), json!(9));
-                obj.insert("finished_ms".to_string(), json!(now_unix_ms()));
-                obj.insert("status".to_string(), Value::Null);
-                obj.insert("ok".to_string(), json!(true));
-            }
-            t
+            t.state = "finished".to_string();
+            t.reason = Some("killed".to_string());
+            t.signal = Some(9);
+            t.finished_ms = Some(now_unix_ms());
+            t.status = None;
+            t.ok = Some(true);
+            serde_json::to_value(t).unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalRm { terminal_id } => {
             if let Some(st) = conn_state {
                 st.lock().unwrap().known_terminals.remove(&terminal_id);
             }
-            json!({
-                "removed": terminal_id,
+            serde_json::to_value(HerdrTerminalRmResult {
+                removed: terminal_id,
             })
+            .unwrap_or(Value::Null)
         }
+        PendingRpcKind::TerminalReportStatus => result,
         PendingRpcKind::MachineExec { started_at_ms } => {
-            let exit_code = result
-                .get("exit_code")
-                .and_then(Value::as_i64)
-                .unwrap_or(-1);
-            let stdout_b64 = result
-                .get("stdout_b64")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let stderr_b64 = result
-                .get("stderr_b64")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let truncated = result
-                .get("truncated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let ms = now_unix_ms().saturating_sub(started_at_ms);
-            json!({
-                "code": exit_code,
-                "signal": Value::Null,
-                "stdout": stdout_b64,
-                "stderr": stderr_b64,
-                "truncated": truncated,
-                "timed_out": false,
-                "ms": ms,
-            })
+            let ex: MachineExecResult =
+                serde_json::from_value(result).unwrap_or(MachineExecResult {
+                    exit_code: -1,
+                    stdout_b64: String::new(),
+                    stderr_b64: String::new(),
+                    truncated: false,
+                });
+            let out = HerdrMachineExecResult {
+                code: ex.exit_code,
+                signal: None,
+                stdout: ex.stdout_b64,
+                stderr: ex.stderr_b64,
+                truncated: ex.truncated,
+                timed_out: false,
+                ms: now_unix_ms().saturating_sub(started_at_ms),
+            };
+            serde_json::to_value(out).unwrap_or(Value::Null)
         }
         PendingRpcKind::Exec => {
-            let exit_code = result
-                .get("exit_code")
-                .and_then(Value::as_i64)
-                .unwrap_or(-1);
-            let stdout = decode_b64_lossy(result.get("stdout_b64").and_then(Value::as_str));
-            let stderr = decode_b64_lossy(result.get("stderr_b64").and_then(Value::as_str));
-            let truncated = result
-                .get("truncated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            json!({
-                "exit_code": exit_code,
-                "stdout": stdout,
-                "stderr": stderr,
-                "truncated": truncated,
-            })
+            let ex: MachineExecResult =
+                serde_json::from_value(result).unwrap_or(MachineExecResult {
+                    exit_code: -1,
+                    stdout_b64: String::new(),
+                    stderr_b64: String::new(),
+                    truncated: false,
+                });
+            let out = HerdrLegacyExecResult {
+                exit_code: ex.exit_code,
+                stdout: decode_b64_lossy(Some(&ex.stdout_b64)),
+                stderr: decode_b64_lossy(Some(&ex.stderr_b64)),
+                truncated: ex.truncated,
+            };
+            serde_json::to_value(out).unwrap_or(Value::Null)
+        }
+        PendingRpcKind::MachineAdd => match serde_json::from_value::<MachineRecord>(result.clone())
+        {
+            Ok(rec) => serde_json::to_value(machine_record_to_herdr(rec)).unwrap_or(result),
+            Err(_) => result,
+        },
+        PendingRpcKind::MachineRemove => {
+            match serde_json::from_value::<MachineRemoveResult>(result.clone()) {
+                Ok(rem) => serde_json::to_value(HerdrMachineRemoveResult {
+                    removed: rem.removed,
+                })
+                .unwrap_or(result),
+                Err(_) => result,
+            }
         }
         PendingRpcKind::MachineList => {
-            let items: Vec<Value> = result
-                .get("items")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .cloned()
-                        .map(|mut m| {
-                            if let Some(obj) = m.as_object_mut() {
-                                if let Some(mid) = obj.get("machine_id").cloned() {
-                                    obj.entry("name".to_string()).or_insert(mid);
-                                }
-                                let online =
-                                    obj.get("online").and_then(Value::as_bool).unwrap_or(false);
-                                obj.entry("state".to_string()).or_insert(json!(if online {
-                                    "connected"
-                                } else {
-                                    "unreachable"
-                                }));
-                            }
-                            m
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            json!({
-                "items": items.clone(),
-                "machines": items,
-            })
+            let list: MachineListResult =
+                serde_json::from_value(result).unwrap_or(MachineListResult { items: Vec::new() });
+            let items: Vec<HerdrMachineRecord> = list
+                .items
+                .into_iter()
+                .map(machine_record_to_herdr)
+                .collect();
+            let out = HerdrMachineListResult {
+                machines: items.clone(),
+                items,
+            };
+            serde_json::to_value(out).unwrap_or(Value::Null)
         }
         PendingRpcKind::DocGet => {
-            let version = result
-                .pointer("/meta/version")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let raw_str = result
-                .get("content_utf8")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| {
-                    decode_b64_lossy(result.get("content_b64").and_then(Value::as_str))
-                });
+            let got: Option<StoreGetResult> = serde_json::from_value(result).ok();
+            let (version, raw_str) = match got {
+                Some(g) => {
+                    let raw = g
+                        .content_utf8
+                        .unwrap_or_else(|| decode_b64_lossy(g.content_b64.as_deref()));
+                    (g.meta.version, raw)
+                }
+                None => (0, String::new()),
+            };
             let value: Value = serde_json::from_str(&raw_str).unwrap_or(Value::String(raw_str));
-            json!({
-                "value": value,
-                "version": version,
-            })
+            serde_json::to_value(HerdrDocGetResult { value, version }).unwrap_or(Value::Null)
         }
         PendingRpcKind::DocSet => {
-            let version = result.get("version").and_then(Value::as_u64).unwrap_or(0);
-            json!({
-                "version": version,
-                "ok": true,
-            })
+            let version = serde_json::from_value::<StoreObjectMeta>(result)
+                .map(|m| m.version)
+                .unwrap_or(0);
+            serde_json::to_value(HerdrDocSetResult { version, ok: true }).unwrap_or(Value::Null)
         }
         PendingRpcKind::DocDelete => {
-            let version = result.get("version").and_then(Value::as_u64).unwrap_or(0);
-            json!({
-                "deleted": true,
-                "version": version,
+            let version = serde_json::from_value::<StoreObjectMeta>(result)
+                .map(|m| m.version)
+                .unwrap_or(0);
+            serde_json::to_value(HerdrDocDeleteResult {
+                deleted: true,
+                version,
             })
+            .unwrap_or(Value::Null)
         }
         PendingRpcKind::DocList => {
-            let docs: Vec<Value> = result
-                .get("items")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .map(|it| {
-                            json!({
-                                "name": it.get("key").and_then(Value::as_str).unwrap_or(""),
-                                "version": it.get("version").and_then(Value::as_u64).unwrap_or(0),
-                                "size_bytes": it.get("size_bytes").and_then(Value::as_u64).unwrap_or(0),
-                                "updated_at_ms": it.get("updated_at_ms").and_then(Value::as_u64).unwrap_or(0),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut out = json!({
-                "docs": docs.clone(),
-                "items": docs,
+            let list: StoreListResult = serde_json::from_value(result).unwrap_or(StoreListResult {
+                items: Vec::new(),
+                next_cursor: None,
             });
-            if let Some(nc) = result.get("next_cursor").filter(|v| !v.is_null()) {
-                out["next_cursor"] = nc.clone();
-            }
-            out
+            let docs: Vec<HerdrDocListItem> = list
+                .items
+                .into_iter()
+                .map(|it| HerdrDocListItem {
+                    name: it.key,
+                    version: it.version,
+                    size_bytes: it.size_bytes,
+                    updated_at_ms: it.updated_at_ms,
+                })
+                .collect();
+            let out = HerdrDocListResult {
+                docs: docs.clone(),
+                items: docs,
+                next_cursor: list.next_cursor,
+            };
+            serde_json::to_value(out).unwrap_or(Value::Null)
         }
         PendingRpcKind::EventsSubscribe => {
-            let ch = result
-                .get("channel")
-                .and_then(Value::as_u64)
-                .map(|c| c as u32);
+            let ch = serde_json::from_value::<EventsSubscribeResult>(result)
+                .ok()
+                .map(|r| r.channel);
             let seq = conn_state
                 .map(|st| {
                     let mut g = st.lock().unwrap();
@@ -1852,34 +1909,36 @@ pub fn translate_response(
                     g.last_event_seq
                 })
                 .unwrap_or(0);
-            json!({
-                "channel": ch,
-                "seq": seq,
-                "terminals": [],
-                "subscribed": true,
+            serde_json::to_value(HerdrEventsSubscribeResult {
+                channel: ch,
+                seq,
+                terminals: Vec::new(),
+                subscribed: true,
             })
+            .unwrap_or(Value::Null)
         }
         PendingRpcKind::EventsPoll => {
-            let events: Vec<Value> = result
-                .get("events")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .map(|ev| {
-                            serde_json::from_value::<EventEnvelope>(ev.clone())
-                                .map(|env| translate_event_payload(&env))
-                                .unwrap_or_else(|_| ev.clone())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            json!({
-                "events": events,
-                "next_cursor": result.get("next_cursor").cloned().unwrap_or(Value::Null),
-            })
+            let polled: Option<EventsPollResult> = serde_json::from_value(result.clone()).ok();
+            match polled {
+                Some(p) => {
+                    let events: Vec<Value> = p.events.iter().map(translate_event_payload).collect();
+                    serde_json::to_value(HerdrEventsPollResult {
+                        events,
+                        next_cursor: p.next_cursor,
+                    })
+                    .unwrap_or(Value::Null)
+                }
+                None => result,
+            }
         }
         PendingRpcKind::FileRead { offset, limit } => {
-            let full = decode_b64_lossy(result.get("content_b64").and_then(Value::as_str));
+            let rd: FilesystemReadResult =
+                serde_json::from_value(result).unwrap_or(FilesystemReadResult {
+                    content_b64: String::new(),
+                    size_bytes: 0,
+                    truncated: false,
+                });
+            let full = decode_b64_lossy(Some(&rd.content_b64));
             let all_lines: Vec<&str> = full.split_inclusive('\n').collect();
             let total_lines = all_lines.len();
             let start_1 = offset.unwrap_or(1).max(1);
@@ -1894,45 +1953,57 @@ pub fn translate_response(
             } else {
                 (start_idx + 1, end_idx)
             };
-            let mut obj = result.as_object().cloned().unwrap_or_default();
-            obj.insert("text".to_string(), Value::String(sliced.clone()));
-            obj.insert("content".to_string(), Value::String(sliced));
-            obj.insert("first".to_string(), json!(first));
-            obj.insert("last".to_string(), json!(last));
-            obj.insert("lines".to_string(), json!(total_lines));
-            Value::Object(obj)
+            serde_json::to_value(HerdrFileReadResult {
+                text: sliced.clone(),
+                content: sliced,
+                first,
+                last,
+                lines: total_lines,
+                content_b64: rd.content_b64,
+                size_bytes: rd.size_bytes,
+                truncated: rd.truncated,
+            })
+            .unwrap_or(Value::Null)
         }
         PendingRpcKind::FileWrite { path } => {
-            let bytes = result
-                .get("bytes_written")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let mut obj = result.as_object().cloned().unwrap_or_default();
-            obj.insert("path".to_string(), json!(path));
-            obj.insert("bytes".to_string(), json!(bytes));
-            Value::Object(obj)
+            let wr: FilesystemWriteResult =
+                serde_json::from_value(result).unwrap_or(FilesystemWriteResult {
+                    bytes_written: 0,
+                    sha256: String::new(),
+                });
+            serde_json::to_value(HerdrFileWriteResult {
+                path,
+                bytes: wr.bytes_written,
+                bytes_written: wr.bytes_written,
+                sha256: wr.sha256,
+            })
+            .unwrap_or(Value::Null)
         }
         PendingRpcKind::FileEdit { path } => {
+            let ed: FilesystemEditResult =
+                serde_json::from_value(result).unwrap_or(FilesystemEditResult {
+                    edits_applied: 0,
+                    sha256: String::new(),
+                });
             let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let mut obj = result.as_object().cloned().unwrap_or_default();
-            obj.insert("path".to_string(), json!(path));
-            obj.insert("bytes".to_string(), json!(bytes));
-            Value::Object(obj)
+            serde_json::to_value(HerdrFileEditResult {
+                path,
+                bytes,
+                edits_applied: ed.edits_applied,
+                sha256: ed.sha256,
+            })
+            .unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalPutBegin {
             machine,
             client_transfer,
         } => {
-            let hub_upload_id = result
-                .get("upload_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let beg: Option<FilesystemUploadBeginResult> = serde_json::from_value(result).ok();
+            let (hub_upload_id, channel) = match beg {
+                Some(b) => (b.upload_id, Some(b.channel)),
+                None => (String::new(), None),
+            };
             let client_id = client_transfer.unwrap_or_else(|| hub_upload_id.clone());
-            let channel = result
-                .get("channel")
-                .and_then(Value::as_u64)
-                .map(|c| c as u32);
             if let (Some(ch), Some(st)) = (channel, conn_state) {
                 if !hub_upload_id.is_empty() {
                     st.lock().unwrap().uploads.register_aliased(
@@ -1943,37 +2014,44 @@ pub fn translate_response(
                     );
                 }
             }
-            json!({
-                "transfer": client_id,
-                "upload_id": client_id,
+            serde_json::to_value(HerdrTerminalPutBeginResult {
+                transfer: client_id.clone(),
+                upload_id: client_id,
             })
+            .unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalPutFinish { client_id } => {
             if let Some(st) = conn_state {
                 st.lock().unwrap().uploads.remove(&client_id);
             }
-            let bytes = result
-                .get("bytes_written")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let mut obj = result.as_object().cloned().unwrap_or_default();
-            obj.insert("bytes".to_string(), json!(bytes));
-            Value::Object(obj)
+            let fin: FilesystemUploadFinishResult =
+                serde_json::from_value(result).unwrap_or(FilesystemUploadFinishResult {
+                    path: String::new(),
+                    bytes_written: 0,
+                    sha256: String::new(),
+                });
+            serde_json::to_value(HerdrTerminalPutFinishResult {
+                path: fin.path,
+                bytes: fin.bytes_written,
+                bytes_written: fin.bytes_written,
+                sha256: fin.sha256,
+            })
+            .unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalPutAbort { client_id } => {
             if let Some(st) = conn_state {
                 st.lock().unwrap().uploads.remove(&client_id);
             }
-            result
+            let ab: FilesystemAbortResult =
+                serde_json::from_value(result).unwrap_or(FilesystemAbortResult { aborted: true });
+            serde_json::to_value(HerdrTerminalPutAbortResult {
+                aborted: ab.aborted,
+            })
+            .unwrap_or(Value::Null)
         }
-        PendingRpcKind::Passthrough => result,
     };
 
-    json!({
-        "jsonrpc": JSONRPC_VERSION,
-        "id": id,
-        "result": rewritten,
-    })
+    ok_envelope(id, rewritten)
 }
 
 fn decode_b64_lossy(b64: Option<&str>) -> String {
@@ -2001,138 +2079,9 @@ fn parse_signal_num(sig: Option<&str>) -> Option<i32> {
     }
 }
 
-/// Converts a `sheepcote` `EventEnvelope` into a `herdr-core` event payload object.
-pub fn translate_event_payload(env: &EventEnvelope) -> Value {
-    match &env.payload {
-        EventPayload::StoreUpdated {
-            namespace,
-            key,
-            version,
-            ..
-        } if namespace == HERDR_DOC_NAMESPACE => json!({
-            "type": "doc",
-            "seq": env.seq,
-            "data": {
-                "name": key,
-                "version": version,
-            },
-            "name": key,
-            "version": version,
-            "deleted": false,
-            "epoch_id": env.epoch_id,
-            "timestamp_ms": env.timestamp_ms,
-        }),
-        EventPayload::StoreDeleted {
-            namespace,
-            key,
-            version,
-        } if namespace == HERDR_DOC_NAMESPACE => json!({
-            "type": "doc",
-            "seq": env.seq,
-            "data": {
-                "name": key,
-                "version": version,
-            },
-            "name": key,
-            "version": version,
-            "deleted": true,
-            "epoch_id": env.epoch_id,
-            "timestamp_ms": env.timestamp_ms,
-        }),
-        EventPayload::TerminalStatusChanged {
-            terminal_id,
-            status,
-            turn,
-            ..
-        } => json!({
-            "type": "status",
-            "seq": env.seq,
-            "terminal": terminal_id,
-            "data": {
-                "status": { "state": status },
-                "status_ms": env.timestamp_ms,
-                "turn": turn,
-            },
-        }),
-        EventPayload::TerminalForegroundChanged {
-            terminal_id,
-            foreground,
-            ..
-        } => json!({
-            "type": "foreground",
-            "seq": env.seq,
-            "terminal": terminal_id,
-            "data": foreground,
-        }),
-        EventPayload::TerminalExited {
-            terminal_id,
-            exit_code,
-            signal,
-            ..
-        } => {
-            let sig_num = parse_signal_num(signal.as_deref());
-            let reason = if sig_num.is_some() {
-                "killed"
-            } else {
-                "exited"
-            };
-            json!({
-                "type": "finished",
-                "seq": env.seq,
-                "terminal": terminal_id,
-                "data": {
-                    "exit_code": exit_code,
-                    "finished_ms": env.timestamp_ms,
-                    "reason": reason,
-                    "signal": sig_num,
-                },
-            })
-        }
-        EventPayload::ResyncRequired { current_seq, .. } => json!({
-            "type": "missed",
-            "seq": current_seq,
-            "data": {
-                "terminals": [],
-            },
-        }),
-        other => json!({
-            "type": "event",
-            "payload": other,
-            "epoch_id": env.epoch_id,
-            "seq": env.seq,
-            "timestamp_ms": env.timestamp_ms,
-        }),
-    }
-}
-
-/// Formats an upstream `herdr-core` event channel NDJSON line (`method: "event"`).
-pub fn format_herdr_event_line(
-    event_type: &str,
-    seq: u64,
-    terminal: Option<&str>,
-    data: Value,
-) -> Option<Vec<u8>> {
-    let mut params = Map::new();
-    params.insert("type".to_string(), json!(event_type));
-    params.insert("seq".to_string(), json!(seq));
-    if let Some(t) = terminal {
-        params.insert("terminal".to_string(), json!(t));
-    }
-    params.insert("data".to_string(), data);
-
-    let notif = json!({
-        "jsonrpc": JSONRPC_VERSION,
-        "method": "event",
-        "params": Value::Object(params),
-    });
-    let mut bytes = serde_json::to_vec(&notif).ok()?;
-    bytes.push(b'\n');
-    Some(bytes)
-}
-
-/// Translates a `sheepcote` `EventEnvelope` into a `herdr-core` `Ch >= 1` event JSON line.
-/// Returns `None` for non-herdr internal Hub events (e.g. `AgentPresenceChanged`, `Inbox*`).
-pub fn translate_event_to_herdr_line(env: &EventEnvelope, seq: u64) -> Option<Vec<u8>> {
+/// Converts a `sheepcote` `EventEnvelope` into a strongly-typed `HerdrEvent` (when representable).
+pub fn translate_event_to_herdr(env: &EventEnvelope, seq: u64) -> Option<HerdrEvent> {
+    use sheepcote_proto::methods::EventPayload;
     match &env.payload {
         EventPayload::StoreUpdated {
             namespace,
@@ -2144,40 +2093,43 @@ pub fn translate_event_to_herdr_line(env: &EventEnvelope, seq: u64) -> Option<Ve
             namespace,
             key,
             version,
-        } if namespace == HERDR_DOC_NAMESPACE => format_herdr_event_line(
-            "doc",
+        } if namespace == HERDR_DOC_NAMESPACE => Some(HerdrEvent::Doc {
             seq,
-            None,
-            json!({
-                "name": key,
-                "version": version,
-            }),
-        ),
+            data: HerdrDocEventData {
+                name: key.clone(),
+                version: *version,
+            },
+        }),
         EventPayload::TerminalStatusChanged {
             terminal_id,
             status,
             turn,
             ..
-        } => format_herdr_event_line(
-            "status",
+        } => Some(HerdrEvent::Status {
             seq,
-            Some(terminal_id),
-            json!({
-                "status": { "state": status },
-                "status_ms": env.timestamp_ms,
-                "turn": turn,
-            }),
-        ),
+            terminal: terminal_id.clone(),
+            data: HerdrStatusEventData {
+                status: HerdrTerminalStatus {
+                    state: terminal_status_str(*status).to_string(),
+                },
+                status_ms: env.timestamp_ms,
+                turn: *turn,
+            },
+        }),
         EventPayload::TerminalForegroundChanged {
             terminal_id,
             foreground,
             ..
-        } => format_herdr_event_line(
-            "foreground",
+        } => Some(HerdrEvent::Foreground {
             seq,
-            Some(terminal_id),
-            serde_json::to_value(foreground).unwrap_or(Value::Null),
-        ),
+            terminal: terminal_id.clone(),
+            data: foreground.as_ref().map(|fg| HerdrTerminalForeground {
+                pid: fg.pid,
+                name: fg.name.clone(),
+                argv: fg.argv.clone(),
+                cwd: fg.cwd.clone(),
+            }),
+        }),
         EventPayload::TerminalExited {
             terminal_id,
             exit_code,
@@ -2190,208 +2142,53 @@ pub fn translate_event_to_herdr_line(env: &EventEnvelope, seq: u64) -> Option<Ve
             } else {
                 "exited"
             };
-            format_herdr_event_line(
-                "finished",
+            Some(HerdrEvent::Finished {
                 seq,
-                Some(terminal_id),
-                json!({
-                    "exit_code": exit_code,
-                    "finished_ms": env.timestamp_ms,
-                    "reason": reason,
-                    "signal": sig_num,
-                }),
-            )
+                terminal: terminal_id.clone(),
+                data: HerdrFinishedEventData {
+                    exit_code: *exit_code,
+                    finished_ms: env.timestamp_ms,
+                    reason: reason.to_string(),
+                    signal: sig_num,
+                },
+            })
         }
-        EventPayload::ResyncRequired { .. } => {
-            format_herdr_event_line("missed", seq, None, json!({ "terminals": [] }))
-        }
+        EventPayload::ResyncRequired { .. } => Some(HerdrEvent::Missed {
+            seq,
+            data: HerdrMissedEventData {
+                terminals: Vec::new(),
+            },
+        }),
         _ => None,
     }
 }
 
-/// Generates the `herdr-core`-compatible OpenRPC 1.x document (used by `rpc.discover` and
-/// `sheepcote herdr-schema`), built by mapping/filtering `sheepcote_proto::generate_openrpc_document()`.
-pub fn herdr_openrpc_document() -> Value {
-    let base = sheepcote_proto::generate_openrpc_document();
-    let base_methods = base
-        .get("methods")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut by_name: HashMap<String, Value> = HashMap::new();
-    for m in base_methods {
-        if let Some(name) = m.get("name").and_then(Value::as_str) {
-            by_name.insert(name.to_string(), m);
-        }
+/// Converts a `sheepcote` `EventEnvelope` into a `herdr-core` event payload JSON value (used by `events.poll`).
+pub fn translate_event_payload(env: &EventEnvelope) -> Value {
+    if let Some(ev) = translate_event_to_herdr(env, env.seq) {
+        return serde_json::to_value(ev).unwrap_or(Value::Null);
     }
-
-    let rename_from = |src: &str, new_name: &str, summary: &str| -> Value {
-        let mut m = by_name.get(src).cloned().unwrap_or_else(|| {
-            json!({
-                "name": new_name,
-                "summary": summary,
-                "paramStructure": "by-name",
-                "params": [],
-                "result": { "name": "result", "schema": { "type": "object" } }
-            })
-        });
-        if let Some(obj) = m.as_object_mut() {
-            obj.insert("name".to_string(), json!(new_name));
-            obj.insert("summary".to_string(), json!(summary));
-        }
-        m
-    };
-
-    let mut methods = vec![
-        rename_from(
-            "system.hello",
-            "hello",
-            "Negotiate protocol generation and optional 9-byte framed upgrade",
-        ),
-        rename_from("server.status", "server.status", "Return server status"),
-        rename_from(
-            "rpc.discover",
-            "rpc.discover",
-            "Return the herdr-core compatible OpenRPC document",
-        ),
-        rename_from(
-            "machine.exec",
-            "machine.exec",
-            "Run a non-PTY command on local or remote machine",
-        ),
-        rename_from(
-            "machine.exec",
-            "exec",
-            "Legacy alias for running a non-PTY command",
-        ),
-        json!({
-            "name": "templates.list",
-            "summary": "List agent templates",
-            "paramStructure": "by-name",
-            "params": [],
-            "result": { "name": "result", "schema": { "type": "object", "properties": { "templates": { "type": "array" } } } }
-        }),
-        json!({
-            "name": "doc.get",
-            "summary": "Read an opaque JSON document and its CAS version",
-            "paramStructure": "by-name",
-            "params": [{ "name": "params", "required": true, "schema": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" }, "on": { "type": "string" } } } }],
-            "result": { "name": "result", "schema": { "type": "object", "properties": { "value": {}, "version": { "type": "integer" } } } }
-        }),
-        json!({
-            "name": "doc.set",
-            "summary": "Atomically write a JSON document with optimistic CAS version check",
-            "paramStructure": "by-name",
-            "params": [{ "name": "params", "required": true, "schema": { "type": "object", "required": ["name", "value"], "properties": { "name": { "type": "string" }, "value": {}, "version": { "type": "integer" }, "on": { "type": "string" } } } }],
-            "result": { "name": "result", "schema": { "type": "object", "properties": { "version": { "type": "integer" }, "ok": { "type": "boolean" } } } }
-        }),
-        json!({
-            "name": "doc.delete",
-            "summary": "Logically clear a JSON document while preserving monotonic CAS version",
-            "paramStructure": "by-name",
-            "params": [{ "name": "params", "required": true, "schema": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" }, "version": { "type": "integer" } } } }],
-            "result": { "name": "result", "schema": { "type": "object", "properties": { "deleted": { "type": "boolean" }, "version": { "type": "integer" } } } }
-        }),
-        json!({
-            "name": "doc.list",
-            "summary": "List stored documents under the herdr_doc namespace",
-            "paramStructure": "by-name",
-            "params": [{ "name": "params", "required": false, "schema": { "type": "object", "properties": { "prefix": { "type": "string" }, "cursor": { "type": "string" }, "limit": { "type": "integer" } } } }],
-            "result": { "name": "result", "schema": { "type": "object", "properties": { "docs": { "type": "array" }, "items": { "type": "array" } } } }
-        }),
-        rename_from(
-            "filesystem.read",
-            "file.read",
-            "Read a file within worker sandbox roots",
-        ),
-        rename_from(
-            "filesystem.write",
-            "file.write",
-            "Atomically write a file within worker sandbox roots",
-        ),
-        rename_from(
-            "filesystem.edit",
-            "file.edit",
-            "Apply exact-once text replacements to a file",
-        ),
-        json!({
-            "name": "terminal.rm",
-            "summary": "Remove a finished terminal",
-            "paramStructure": "by-name",
-            "params": [{ "name": "params", "required": true, "schema": { "type": "object", "required": ["terminal"], "properties": { "terminal": { "type": "string" } } } }],
-            "result": { "name": "result", "schema": { "type": "object", "properties": { "removed": { "type": "string" } } } }
-        }),
-        json!({
-            "name": "terminal.keep",
-            "summary": "Toggle keep-alive recovery on a terminal",
-            "paramStructure": "by-name",
-            "params": [{ "name": "params", "required": true, "schema": { "type": "object", "required": ["terminal", "keep"], "properties": { "terminal": { "type": "string" }, "keep": { "type": "boolean" } } } }],
-            "result": { "name": "result", "schema": { "type": "object" } }
-        }),
-        json!({
-            "name": "terminal.put_begin",
-            "summary": "Begin a framed chunked file upload to a terminal staging directory",
-            "paramStructure": "by-name",
-            "params": [{ "name": "params", "required": true, "schema": { "type": "object", "required": ["terminal", "name"], "properties": { "terminal": { "type": "string" }, "name": { "type": "string" }, "bytes": { "type": "integer" }, "transfer": { "type": "string" }, "on": { "type": "string" } } } }],
-            "result": { "name": "result", "schema": { "type": "object", "properties": { "transfer": { "type": "string" }, "upload_id": { "type": "string" } } } }
-        }),
-        json!({
-            "name": "terminal.put_chunk",
-            "summary": "Send a base64-encoded chunk for an active terminal.put_* upload",
-            "paramStructure": "by-name",
-            "params": [{ "name": "params", "required": true, "schema": { "type": "object", "required": ["transfer", "data"], "properties": { "transfer": { "type": "string" }, "data": { "type": "string" }, "offset": { "type": "integer" } } } }],
-            "result": { "name": "result", "schema": { "type": "object", "properties": { "bytes": { "type": "integer" }, "ok": { "type": "boolean" } } } }
-        }),
-        json!({
-            "name": "terminal.put_finish",
-            "summary": "Finalize a terminal.put_* upload and return the staged path",
-            "paramStructure": "by-name",
-            "params": [{ "name": "params", "required": true, "schema": { "type": "object", "required": ["transfer"], "properties": { "transfer": { "type": "string" } } } }],
-            "result": { "name": "result", "schema": { "type": "object", "properties": { "path": { "type": "string" }, "bytes": { "type": "integer" }, "sha256": { "type": "string" } } } }
-        }),
-        json!({
-            "name": "terminal.put_abort",
-            "summary": "Abort an active terminal.put_* upload",
-            "paramStructure": "by-name",
-            "params": [{ "name": "params", "required": true, "schema": { "type": "object", "required": ["transfer"], "properties": { "transfer": { "type": "string" } } } }],
-            "result": { "name": "result", "schema": { "type": "object", "properties": { "aborted": { "type": "boolean" } } } }
-        }),
-    ];
-
-    for passthrough in [
-        "terminal.run",
-        "terminal.list",
-        "terminal.get",
-        "terminal.read",
-        "terminal.send",
-        "terminal.keys",
-        "terminal.interrupt",
-        "terminal.wait",
-        "terminal.kill",
-        "terminal.label",
-        "terminal.report_status",
-        "terminal.attach",
-        "events.subscribe",
-        "events.poll",
-        "machine.add",
-        "machine.list",
-        "machine.remove",
-    ] {
-        if let Some(m) = by_name.get(passthrough) {
-            methods.push(m.clone());
-        }
-    }
-
     json!({
-        "openrpc": "1.2.6",
-        "info": {
-            "title": "sheepcote herdr-core Compatible OpenRPC API",
-            "version": env!("CARGO_PKG_VERSION"),
-            "description": "herdr-core Generation 1 compatible surface backed by sheepcote HubRuntime"
-        },
-        "methods": methods,
+        "type": "event",
+        "payload": env.payload,
+        "epoch_id": env.epoch_id,
+        "seq": env.seq,
+        "timestamp_ms": env.timestamp_ms,
     })
+}
+
+/// Serializes a strongly-typed `HerdrEvent` into an upstream `herdr-core` event channel NDJSON line.
+pub fn format_herdr_event_line(event: HerdrEvent) -> Option<Vec<u8>> {
+    let notif = HerdrEventNotification::new(event);
+    let mut bytes = serde_json::to_vec(&notif).ok()?;
+    bytes.push(b'\n');
+    Some(bytes)
+}
+
+/// Translates a `sheepcote` `EventEnvelope` into a `herdr-core` `Ch >= 1` event JSON line.
+/// Returns `None` for non-herdr internal Hub events (e.g. `AgentPresenceChanged`, `Inbox*`).
+pub fn translate_event_to_herdr_line(env: &EventEnvelope, seq: u64) -> Option<Vec<u8>> {
+    translate_event_to_herdr(env, seq).and_then(format_herdr_event_line)
 }
 
 // ============================================================================
@@ -2574,15 +2371,14 @@ impl<R> HerdrFrameReader<R> {
                             for f in ready_frames {
                                 self.local_queue.push_back(f);
                             }
-                            self.send_direct_client_json(&json!({
-                                "jsonrpc": JSONRPC_VERSION,
-                                "id": id,
-                                "result": {
-                                    "ok": true,
-                                    "bytes": total_received,
-                                    "bytes_received": total_received,
-                                }
-                            }));
+                            self.send_direct_client_json(&ok_envelope(
+                                Some(id),
+                                HerdrTerminalPutChunkResult {
+                                    bytes: total_received,
+                                    bytes_received: total_received,
+                                    ok: true,
+                                },
+                            ));
                         }
                         UploadAction::Finish { id, client_id } => {
                             let finish_info = {
@@ -2596,16 +2392,15 @@ impl<R> HerdrFrameReader<R> {
                                     return;
                                 };
                                 let sha256 = up.current_sha256_hex();
-                                let mut params = Map::new();
-                                if let Some(ref m) = up.machine {
-                                    params.insert("machine".to_string(), json!(m));
-                                }
-                                params.insert("upload_id".to_string(), json!(up.hub_upload_id));
-                                params.insert("sha256".to_string(), json!(sha256));
+                                let finish_params = FilesystemUploadFinishParams {
+                                    machine: up.machine.clone(),
+                                    upload_id: up.hub_upload_id.clone(),
+                                    sha256,
+                                };
                                 let finish_req = RpcRequest::new(
                                     id.clone(),
                                     "filesystem.upload_finish",
-                                    Value::Object(params),
+                                    serde_json::to_value(finish_params).unwrap_or(Value::Null),
                                 );
                                 let finish_bytes =
                                     RpcMessage::Request(finish_req).to_vec().unwrap_or_default();
@@ -2647,15 +2442,14 @@ impl<R> HerdrFrameReader<R> {
                                 );
                                 (machine, hub_id)
                             };
-                            let mut params = Map::new();
-                            if let Some(m) = machine {
-                                params.insert("machine".to_string(), json!(m));
-                            }
-                            params.insert("upload_id".to_string(), json!(hub_upload_id));
+                            let abort_params = FilesystemUploadAbortParams {
+                                machine,
+                                upload_id: hub_upload_id,
+                            };
                             let abort_req = RpcRequest::new(
                                 id,
                                 "filesystem.upload_abort",
-                                Value::Object(params),
+                                serde_json::to_value(abort_params).unwrap_or(Value::Null),
                             );
                             if let Ok(bytes) = RpcMessage::Request(abort_req).to_vec() {
                                 self.local_queue.push_back(Frame::data(0, bytes));
@@ -2742,12 +2536,10 @@ impl HerdrFrameWriter {
             .map_err(|_| anyhow::anyhow!("herdr wire writer closed"))
     }
 
-    fn emit_herdr_event_to_channels(
-        &self,
-        event_type: &str,
-        terminal: Option<&str>,
-        data: Value,
-    ) -> Result<()> {
+    fn emit_herdr_event_to_channels<F>(&self, build_event: F) -> Result<()>
+    where
+        F: FnOnce(u64) -> HerdrEvent,
+    {
         let (channels, seq) = {
             let mut st = self.state.lock().unwrap();
             if st.event_channels.is_empty() {
@@ -2757,7 +2549,7 @@ impl HerdrFrameWriter {
             let chs: Vec<u32> = st.event_channels.iter().copied().collect();
             (chs, seq)
         };
-        if let Some(line_bytes) = format_herdr_event_line(event_type, seq, terminal, data) {
+        if let Some(line_bytes) = format_herdr_event_line(build_event(seq)) {
             for ch in channels {
                 self.send_wire(Frame::data(ch, line_bytes.clone()))?;
             }
@@ -2765,7 +2557,7 @@ impl HerdrFrameWriter {
         Ok(())
     }
 
-    async fn fetch_live_terminals(&self) -> Vec<Value> {
+    async fn fetch_live_terminals(&self) -> Vec<HerdrTerminal> {
         let Some(ref disp) = self.dispatcher else {
             return Vec::new();
         };
@@ -2781,18 +2573,15 @@ impl HerdrFrameWriter {
         if resp.error.is_some() {
             return Vec::new();
         }
-        let items = resp
+        let list: TerminalListResult = resp
             .result
-            .as_ref()
-            .and_then(|r| r.get("items"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .and_then(|r| serde_json::from_value(r).ok())
+            .unwrap_or(TerminalListResult { items: Vec::new() });
         let mut st = self.state.lock().unwrap();
-        items
+        list.items
             .into_iter()
-            .map(|raw| {
-                let t = to_herdr_terminal(raw);
+            .map(|rec| {
+                let t = terminal_record_to_herdr(rec);
                 st.cache_terminal(&t);
                 t
             })
@@ -2803,20 +2592,19 @@ impl HerdrFrameWriter {
         &self,
         machine: Option<&str>,
         terminal_id: &str,
-    ) -> Option<Value> {
+    ) -> Option<HerdrTerminal> {
         let disp = self.dispatcher.as_ref()?;
         let mut ctx =
             CallContext::new(self.cfg.local_principal.clone(), TransportKind::LocalIpc, 0);
         ctx.is_framed = false;
-        let mut params = Map::new();
-        if let Some(m) = machine {
-            params.insert("machine".to_string(), json!(m));
-        }
-        params.insert("terminal_id".to_string(), json!(terminal_id));
+        let params = TerminalGetParams {
+            machine: machine.map(ToString::to_string),
+            terminal_id: terminal_id.to_string(),
+        };
         let req = RpcRequest::new(
             RpcId::String("_herdr_attach_get".into()),
             "terminal.get",
-            Value::Object(params),
+            serde_json::to_value(params).ok()?,
         );
         let resp = disp.dispatch(&ctx, req).await;
         if resp.error.is_some() {
@@ -2844,11 +2632,13 @@ impl FrameWriter for HerdrFrameWriter {
                         return Ok(());
                     }
                     RpcMessage::Response(resp) => {
-                        let kind = resp
+                        let Some(kind) = resp
                             .id
                             .as_ref()
                             .and_then(|id| self.state.lock().unwrap().pending_rpcs.remove(id))
-                            .unwrap_or(PendingRpcKind::Passthrough);
+                        else {
+                            return self.send_wire(frame);
+                        };
                         let is_ok = resp.error.is_none();
 
                         // Enrich async responses that need Hub state (`events.subscribe`, `terminal.attach`)
@@ -2892,19 +2682,17 @@ impl FrameWriter for HerdrFrameWriter {
                                 );
                                 if let Some(mut term) = fetched {
                                     if !observe_flag {
-                                        if let Some(obj) = term.as_object_mut() {
-                                            if let Some(c) = req_cols {
-                                                obj.insert("cols".to_string(), json!(c));
-                                            }
-                                            if let Some(r) = req_rows {
-                                                obj.insert("rows".to_string(), json!(r));
-                                            }
+                                        if let Some(c) = req_cols {
+                                            term.cols = c;
+                                        }
+                                        if let Some(r) = req_rows {
+                                            term.rows = r;
                                         }
                                     }
                                     if let Some(res_obj) =
                                         rewritten.get_mut("result").and_then(Value::as_object_mut)
                                     {
-                                        res_obj.insert("terminal".to_string(), term);
+                                        res_obj.insert("terminal".to_string(), json!(term));
                                     }
                                 }
                                 let bytes = serde_json::to_vec(&rewritten)?;
@@ -2928,46 +2716,56 @@ impl FrameWriter for HerdrFrameWriter {
                             if let Some(res) = rewritten.get("result") {
                                 match kind_for_events {
                                     PendingRpcKind::TerminalRun => {
-                                        if let Some(addr) =
-                                            res.get("address").and_then(Value::as_str)
+                                        if let Ok(term) =
+                                            serde_json::from_value::<HerdrTerminal>(res.clone())
                                         {
-                                            let _ = self.emit_herdr_event_to_channels(
-                                                "created",
-                                                Some(addr),
-                                                res.clone(),
-                                            );
+                                            let addr = term.address.clone();
+                                            let _ = self.emit_herdr_event_to_channels(|seq| {
+                                                HerdrEvent::Created {
+                                                    seq,
+                                                    terminal: addr,
+                                                    data: Box::new(term),
+                                                }
+                                            });
                                         }
                                     }
                                     PendingRpcKind::TerminalLabel => {
-                                        if let (Some(addr), Some(labels)) = (
-                                            res.get("address").and_then(Value::as_str),
-                                            res.get("labels"),
-                                        ) {
-                                            let _ = self.emit_herdr_event_to_channels(
-                                                "labels",
-                                                Some(addr),
-                                                json!({ "labels": labels }),
-                                            );
+                                        if let Ok(term) =
+                                            serde_json::from_value::<HerdrTerminal>(res.clone())
+                                        {
+                                            let addr = term.address;
+                                            let labels = term.labels;
+                                            let _ = self.emit_herdr_event_to_channels(|seq| {
+                                                HerdrEvent::Labels {
+                                                    seq,
+                                                    terminal: addr,
+                                                    data: HerdrLabelsEventData { labels },
+                                                }
+                                            });
                                         }
                                     }
                                     PendingRpcKind::TerminalKill { terminal_id } => {
-                                        let _ = self.emit_herdr_event_to_channels(
-                                            "finished",
-                                            Some(&terminal_id),
-                                            json!({
-                                                "exit_code": Value::Null,
-                                                "finished_ms": now_unix_ms(),
-                                                "reason": "killed",
-                                                "signal": 9,
-                                            }),
-                                        );
+                                        let _ = self.emit_herdr_event_to_channels(|seq| {
+                                            HerdrEvent::Finished {
+                                                seq,
+                                                terminal: terminal_id,
+                                                data: HerdrFinishedEventData {
+                                                    exit_code: None,
+                                                    finished_ms: now_unix_ms(),
+                                                    reason: "killed".to_string(),
+                                                    signal: Some(9),
+                                                },
+                                            }
+                                        });
                                     }
                                     PendingRpcKind::TerminalRm { terminal_id } => {
-                                        let _ = self.emit_herdr_event_to_channels(
-                                            "removed",
-                                            Some(&terminal_id),
-                                            json!({}),
-                                        );
+                                        let _ = self.emit_herdr_event_to_channels(|seq| {
+                                            HerdrEvent::Removed {
+                                                seq,
+                                                terminal: terminal_id,
+                                                data: HerdrEmptyObject {},
+                                            }
+                                        });
                                     }
                                     _ => {}
                                 }
@@ -2983,7 +2781,7 @@ impl FrameWriter for HerdrFrameWriter {
             return self.send_wire(frame);
         }
 
-        // Translate Hub `events.subscribe` channel frames (`Ch >= 1` EventEnvelope -> `Ch >= 1` herdr event NDJSON line + Hub Credit return)
+        // Translate Hub `events.subscribe` channel frames (`Ch >= 1` EventEnvelope -> `Ch >= 1` HerdrEvent NDJSON line + Hub Credit return)
         let is_event_ch = self
             .state
             .lock()
@@ -3084,15 +2882,20 @@ mod tests {
     }
 
     #[test]
-    fn hello_and_status_include_herdr_core_identity_and_required_fields() {
+    fn hello_and_status_translate_to_pure_native_methods_and_emit_herdr_shape() {
         let hello = RpcRequest::new(
             RpcId::Number(1),
             "hello",
             json!({ "generation": 1, "framed": true }),
         );
-        let TranslatedRequest::Forward { kind, .. } = translate_request(hello, false) else {
+        let TranslatedRequest::Forward { req: fwd_h, kind } = translate_request(hello, false)
+        else {
             panic!("expected Forward");
         };
+        assert_eq!(fwd_h.method, "system.hello");
+        assert_eq!(fwd_h.params["features"], json!(["framed_binary"]));
+        assert!(fwd_h.params.get("framed").is_none());
+
         let hub_resp = RpcResponse::ok(
             RpcId::Number(1),
             json!({
@@ -3108,12 +2911,19 @@ mod tests {
         assert_eq!(out["result"]["framed"], true);
         assert_eq!(out["result"]["core"]["id"], TEST_CORE_ID);
         assert_eq!(out["result"]["core"]["name"], TEST_CORE_NAME);
-        assert!(out["result"]["methods"].as_array().unwrap().len() >= 20);
+        assert_eq!(out["result"]["methods"].as_array().unwrap().len(), 31);
         assert!(out["result"]["features"]
             .as_array()
             .unwrap()
             .iter()
             .any(|v| v.as_str() == Some("framed")));
+
+        let status_req = RpcRequest::new(RpcId::Number(2), "server.status", json!({}));
+        let TranslatedRequest::Forward { req: fwd_st, .. } = translate_request(status_req, false)
+        else {
+            panic!("expected Forward");
+        };
+        assert_eq!(fwd_st.method, "system.status");
 
         let status_resp = RpcResponse::ok(
             RpcId::Number(2),
@@ -3176,7 +2986,7 @@ mod tests {
     }
 
     #[test]
-    fn hello_strips_exec_stderr_frame_and_template_returns_not_supported() {
+    fn hello_strips_exec_stderr_frame_and_rejects_template_and_unknown_native_methods() {
         let hello = RpcRequest::new(
             RpcId::Number(1),
             "hello",
@@ -3187,7 +2997,10 @@ mod tests {
         };
         assert_eq!(fwd.method, "system.hello");
         assert_eq!(kind, PendingRpcKind::Hello { framed: true });
-        assert_eq!(fwd.params["features"], json!(["automatic_input"]));
+        assert_eq!(
+            fwd.params["features"],
+            json!(["automatic_input", "framed_binary"])
+        );
 
         let tmpl = RpcRequest::new(RpcId::Number(2), "template.list", json!({}));
         let TranslatedRequest::LocalResponse(val) = translate_request(tmpl, true) else {
@@ -3200,6 +3013,14 @@ mod tests {
             panic!("expected LocalResponse");
         };
         assert_eq!(val2["result"]["templates"], json!([]));
+
+        // Strict boundary: native-only methods like `agent.list` / `inbox.send` must NOT passthrough
+        let native_only = RpcRequest::new(RpcId::Number(4), "agent.list", json!({}));
+        let TranslatedRequest::LocalResponse(err_val) = translate_request(native_only, true) else {
+            panic!("expected LocalResponse for undeclared native method");
+        };
+        assert_eq!(err_val["error"]["code"], -32601);
+        assert_eq!(err_val["error"]["data"]["kind"], "not_supported");
     }
 
     #[test]
