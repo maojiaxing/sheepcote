@@ -519,14 +519,48 @@ impl WorkerLocalSandbox {
     }
 
     /// Produces a filtered child environment map stripping `strip_env_prefixes`.
+    ///
+    /// On Unix, when running under minimal service managers (e.g. systemd/launchd) where
+    /// `HOME`, `USER`, `LOGNAME`, or `SHELL` are unset, backfills missing entries from the
+    /// effective user's OS account record (`getpwuid_r`) before applying caller `extra` overrides.
     pub fn build_child_env(
         &self,
         extra: Option<&BTreeMap<String, String>>,
     ) -> BTreeMap<String, String> {
+        self.build_child_env_from_base(std::env::vars(), extra)
+    }
+
+    pub(crate) fn build_child_env_from_base(
+        &self,
+        base: impl IntoIterator<Item = (String, String)>,
+        extra: Option<&BTreeMap<String, String>>,
+    ) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        for (k, v) in std::env::vars() {
+        for (k, v) in base {
             if !self.is_env_stripped(&k) {
                 out.insert(k, v);
+            }
+        }
+        #[cfg(unix)]
+        {
+            let needs_account = ["HOME", "USER", "LOGNAME", "SHELL"]
+                .iter()
+                .any(|&key| out.get(key).is_none_or(|v| v.trim().is_empty()));
+            if needs_account {
+                if let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::Uid::effective()) {
+                    let mut fill = |key: &str, val: String| {
+                        if !val.trim().is_empty()
+                            && !self.is_env_stripped(key)
+                            && out.get(key).is_none_or(|v| v.trim().is_empty())
+                        {
+                            out.insert(key.to_string(), val);
+                        }
+                    };
+                    fill("HOME", user.dir.to_string_lossy().into_owned());
+                    fill("USER", user.name.clone());
+                    fill("LOGNAME", user.name);
+                    fill("SHELL", user.shell.to_string_lossy().into_owned());
+                }
             }
         }
         if let Some(ext) = extra {
@@ -819,5 +853,41 @@ mod tests {
         // 3. Empty machine_allowed_roots returns None
         let sb_empty = WorkerLocalSandbox::new(vec![], vec![vec!["sh".into()]], vec![]);
         assert_eq!(sb_empty.default_cwd_with_home(Some(&fake_home)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_child_env_populates_missing_unix_account_vars_and_honors_overrides() {
+        let sb = WorkerLocalSandbox::new(
+            vec![std::env::temp_dir()],
+            vec![vec!["sh".into()]],
+            vec!["SHEEPCOTE_".into()],
+        );
+
+        // Minimal daemon base env (no HOME/USER/LOGNAME/SHELL) gets backfilled from passwd
+        let env = sb.build_child_env_from_base(
+            vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("SHEEPCOTE_SECRET".into(), "drop".into()),
+            ],
+            None,
+        );
+        assert!(
+            env.get("HOME").is_some_and(|v| !v.is_empty()),
+            "HOME must be backfilled from OS account when missing from daemon env"
+        );
+        assert!(env.get("USER").is_some_and(|v| !v.is_empty()));
+        assert!(env.get("LOGNAME").is_some_and(|v| !v.is_empty()));
+        assert!(env.get("SHELL").is_some_and(|v| !v.is_empty()));
+        assert!(!env.contains_key("SHEEPCOTE_SECRET"));
+
+        // Explicit caller extra overrides backfilled HOME
+        let extra = BTreeMap::from([("HOME".into(), "/custom/home".into())]);
+        let env_override =
+            sb.build_child_env_from_base(Vec::<(String, String)>::new(), Some(&extra));
+        assert_eq!(
+            env_override.get("HOME").map(String::as_str),
+            Some("/custom/home")
+        );
     }
 }
