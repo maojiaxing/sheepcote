@@ -10,6 +10,7 @@ pub mod codec;
 pub mod errors;
 pub mod handshake;
 pub mod server;
+pub mod terminal_ids;
 pub mod upload;
 
 use sheepcote_core::config::HerdrCompatConfig;
@@ -20,6 +21,7 @@ use std::path::{Path, PathBuf};
 pub use adapter::{herdr_openrpc_document, HerdrFramedTransport};
 pub use bridge::{query_herdr_schema, run_stdio_bridge};
 pub use server::serve_herdr;
+pub use terminal_ids::HerdrTerminalAddressMap;
 
 /// Dedicated `store` namespace storing `herdr-core` `doc.*` JSON documents.
 pub const HERDR_DOC_NAMESPACE: &str = "herdr_doc";
@@ -44,6 +46,8 @@ pub struct HerdrConfig {
     pub max_stream_chunk_len: usize,
     /// Optional interactive default shell argv for `terminal.run` without argv/cmd/line.
     pub default_shell: Option<Vec<String>>,
+    /// Stable `herdr-core` IDs and reverse routing for native Sheepcote terminal IDs.
+    pub terminal_addresses: HerdrTerminalAddressMap,
 }
 
 impl Default for HerdrConfig {
@@ -56,6 +60,7 @@ impl Default for HerdrConfig {
             local_principal: default_herdr_principal(None),
             max_stream_chunk_len: MAX_STREAM_FRAME_LEN,
             default_shell: None,
+            terminal_addresses: HerdrTerminalAddressMap::default(),
         }
     }
 }
@@ -71,6 +76,7 @@ impl HerdrConfig {
             local_principal: default_herdr_principal(cfg.principal_id.as_deref()),
             max_stream_chunk_len: cfg.max_stream_chunk_len.clamp(1, MAX_STREAM_FRAME_LEN),
             default_shell: cfg.default_shell.clone(),
+            terminal_addresses: HerdrTerminalAddressMap::default(),
         }
     }
 
@@ -78,6 +84,7 @@ impl HerdrConfig {
     pub fn from_compat_config_with_state_dir(cfg: &HerdrCompatConfig, state_dir: &Path) -> Self {
         let mut out = Self::from_compat_config(cfg);
         out.core_id = load_or_create_core_id(state_dir);
+        out.terminal_addresses = HerdrTerminalAddressMap::open(state_dir);
         out
     }
 

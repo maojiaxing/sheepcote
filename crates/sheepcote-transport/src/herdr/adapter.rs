@@ -15,7 +15,9 @@ use crate::herdr::errors::{
     method_not_found_response, not_found_response, not_supported_response,
 };
 use crate::herdr::upload::HerdrUploadRegistry;
-use crate::herdr::{resolve_default_shell, HerdrConfig, HERDR_DOC_NAMESPACE};
+use crate::herdr::{
+    resolve_default_shell, HerdrConfig, HerdrTerminalAddressMap, HERDR_DOC_NAMESPACE,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use base64::Engine;
@@ -122,7 +124,9 @@ pub enum PendingRpcKind {
     MachineAdd,
     MachineRemove,
     MachineList,
-    DocGet,
+    DocGet {
+        name: String,
+    },
     DocSet,
     DocDelete,
     DocList,
@@ -188,9 +192,17 @@ pub struct HerdrConnectionState {
     pub last_event_seq: u64,
     pub known_terminals: HashMap<String, HerdrTerminal>,
     pub uploads: HerdrUploadRegistry,
+    pub terminal_addresses: HerdrTerminalAddressMap,
 }
 
 impl HerdrConnectionState {
+    pub fn with_terminal_addresses(terminal_addresses: HerdrTerminalAddressMap) -> Self {
+        Self {
+            terminal_addresses,
+            ..Self::default()
+        }
+    }
+
     pub fn next_event_seq(&mut self, hint_seq: Option<u64>) -> u64 {
         let base = self.last_event_seq.max(hint_seq.unwrap_or(0));
         let next = if hint_seq.is_some_and(|s| s > self.last_event_seq) {
@@ -286,6 +298,40 @@ fn resolve_file_path(raw_path: &str, cwd: Option<String>) -> String {
             .join(&expanded_path)
             .to_string_lossy()
             .into_owned()
+    }
+}
+
+fn rewrite_legacy_layout_addresses(value: &mut Value, addresses: &HerdrTerminalAddressMap) {
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object {
+                match child {
+                    Value::String(address)
+                        if ["address", "parent", "terminal", "from", "removed"]
+                            .contains(&key.as_str()) =>
+                    {
+                        *address = publicize_legacy_terminal_address(address, addresses);
+                    }
+                    _ => rewrite_legacy_layout_addresses(child, addresses),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_legacy_layout_addresses(item, addresses);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn publicize_legacy_terminal_address(address: &str, addresses: &HerdrTerminalAddressMap) -> String {
+    match address.split_once('/') {
+        Some((machine, local)) if !machine.is_empty() && local.starts_with("term_") => {
+            format!("{machine}/{}", addresses.address_for(local))
+        }
+        None if address.starts_with("term_") => addresses.address_for(address),
+        _ => address.to_string(),
     }
 }
 
@@ -396,6 +442,13 @@ fn forward_typed<P: Serialize>(
     }
 }
 
+fn public_herdr_address(address: &str, addresses: Option<&HerdrTerminalAddressMap>) -> String {
+    addresses.map_or_else(
+        || HerdrTerminalAddressMap::default().public_address_for(address),
+        |map| map.public_address_for(address),
+    )
+}
+
 fn terminal_status_str(st: TerminalStatus) -> &'static str {
     match st {
         TerminalStatus::Idle => "idle",
@@ -408,7 +461,18 @@ fn terminal_status_str(st: TerminalStatus) -> &'static str {
 
 /// Converts a native `TerminalRecord` into a strongly-typed `HerdrTerminal`.
 pub fn terminal_record_to_herdr(rec: TerminalRecord) -> HerdrTerminal {
+    terminal_record_to_herdr_with_addresses(rec, None)
+}
+
+fn terminal_record_to_herdr_with_addresses(
+    rec: TerminalRecord,
+    addresses: Option<&HerdrTerminalAddressMap>,
+) -> HerdrTerminal {
     let tid = rec.terminal_id;
+    let address = addresses.map_or_else(
+        || HerdrTerminalAddressMap::default().address_for(&tid),
+        |map| map.address_for(&tid),
+    );
     let cwd = rec
         .cwd
         .filter(|s| !s.is_empty())
@@ -427,9 +491,8 @@ pub fn terminal_record_to_herdr(rec: TerminalRecord) -> HerdrTerminal {
         argv: fg.argv,
         cwd: fg.cwd,
     });
-
     HerdrTerminal {
-        address: tid.clone(),
+        address,
         terminal_id: tid.clone(),
         id: tid,
         name: None,
@@ -467,8 +530,15 @@ pub fn terminal_record_to_herdr(rec: TerminalRecord) -> HerdrTerminal {
 /// Converts a raw JSON `TerminalRecord` value into a strongly-typed `HerdrTerminal`
 /// (with graceful fallback for partial stub records).
 pub fn to_herdr_terminal(val: Value) -> HerdrTerminal {
+    to_herdr_terminal_with_addresses(val, None)
+}
+
+fn to_herdr_terminal_with_addresses(
+    val: Value,
+    addresses: Option<&HerdrTerminalAddressMap>,
+) -> HerdrTerminal {
     if let Ok(rec) = serde_json::from_value::<TerminalRecord>(val.clone()) {
-        return terminal_record_to_herdr(rec);
+        return terminal_record_to_herdr_with_addresses(rec, addresses);
     }
     let tid = val
         .get("terminal_id")
@@ -476,10 +546,14 @@ pub fn to_herdr_terminal(val: Value) -> HerdrTerminal {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let address = addresses.map_or_else(
+        || HerdrTerminalAddressMap::default().address_for(&tid),
+        |map| map.address_for(&tid),
+    );
     let cols = val.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
     let rows = val.get("rows").and_then(Value::as_u64).unwrap_or(40) as u16;
     HerdrTerminal {
-        address: tid.clone(),
+        address,
         terminal_id: tid.clone(),
         id: tid,
         name: None,
@@ -575,6 +649,28 @@ fn machine_record_to_herdr(rec: MachineRecord) -> HerdrMachineRecord {
 /// (or a local response / upload action).
 pub fn translate_request(req: RpcRequest, is_framed: bool) -> TranslatedRequest {
     translate_request_with_shell(req, is_framed, None)
+}
+
+/// Translates a `herdr-core` request and rewrites known public terminal addresses to native IDs.
+pub fn translate_request_with_shell_and_addresses(
+    mut req: RpcRequest,
+    is_framed: bool,
+    default_shell: Option<&[String]>,
+    addresses: &HerdrTerminalAddressMap,
+) -> TranslatedRequest {
+    if req.method.starts_with("terminal.") {
+        if let Some(params) = req.params.as_object_mut() {
+            for key in ["terminal", "terminal_id", "id", "target"] {
+                if let Some(address) = params.get(key).and_then(Value::as_str) {
+                    let native = addresses.address_for_request(address);
+                    if native != address {
+                        params.insert(key.to_string(), Value::String(native));
+                    }
+                }
+            }
+        }
+    }
+    translate_request_with_shell(req, is_framed, default_shell)
 }
 
 /// Translates an inbound `herdr-core` JSON-RPC request with an optional configured `[herdr].default_shell`.
@@ -1226,6 +1322,7 @@ pub fn translate_request_with_shell(
                     "doc.get requires non-empty `name`",
                 ));
             }
+            let name = p.name.clone();
             forward_typed(
                 id,
                 "store.get",
@@ -1234,7 +1331,7 @@ pub fn translate_request_with_shell(
                     key: p.name,
                     msg_id: None,
                 },
-                PendingRpcKind::DocGet,
+                PendingRpcKind::DocGet { name },
             )
         }
         "doc.set" => {
@@ -1532,11 +1629,30 @@ pub fn translate_response(
     core_id: &str,
     core_name: &str,
 ) -> Value {
+    let addresses = conn_state.map(|state| state.lock().unwrap().terminal_addresses.clone());
+    translate_response_with_addresses(
+        resp,
+        kind,
+        conn_state,
+        core_id,
+        core_name,
+        addresses.as_ref(),
+    )
+}
+
+pub(super) fn translate_response_with_addresses(
+    resp: RpcResponse,
+    kind: PendingRpcKind,
+    conn_state: Option<&Arc<Mutex<HerdrConnectionState>>>,
+    core_id: &str,
+    core_name: &str,
+    addresses: Option<&HerdrTerminalAddressMap>,
+) -> Value {
     let id = resp.id.clone();
 
     if let Some(err) = resp.error {
         // Special case: `doc.get` on an unwritten key MUST return `{ value: null, version: 0 }`
-        if matches!(kind, PendingRpcKind::DocGet) && err.kind() == ErrorKind::NotFound {
+        if matches!(kind, PendingRpcKind::DocGet { .. }) && err.kind() == ErrorKind::NotFound {
             return ok_envelope(
                 id,
                 HerdrDocGetResult {
@@ -1551,7 +1667,7 @@ pub fn translate_response(
                 return ok_envelope(
                     id,
                     HerdrTerminalRmResult {
-                        removed: terminal_id.clone(),
+                        removed: public_herdr_address(terminal_id, addresses),
                     },
                 );
             }
@@ -1632,14 +1748,14 @@ pub fn translate_response(
         PendingRpcKind::TerminalRun
         | PendingRpcKind::TerminalRecord
         | PendingRpcKind::TerminalLabel => {
-            let t = to_herdr_terminal(result);
+            let t = to_herdr_terminal_with_addresses(result, addresses);
             if let Some(st) = conn_state {
                 st.lock().unwrap().cache_terminal(&t);
             }
             serde_json::to_value(t).unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalKeep { keep } => {
-            let mut t = to_herdr_terminal(result);
+            let mut t = to_herdr_terminal_with_addresses(result, addresses);
             t.keep = keep;
             if let Some(st) = conn_state {
                 st.lock().unwrap().cache_terminal(&t);
@@ -1649,17 +1765,18 @@ pub fn translate_response(
         PendingRpcKind::TerminalList => {
             let list: TerminalListResult =
                 serde_json::from_value(result).unwrap_or(TerminalListResult { items: Vec::new() });
-            let items: Vec<HerdrTerminal> = list
-                .items
+            let mut records = list.items;
+            records.sort_by(|a, b| a.terminal_id.cmp(&b.terminal_id));
+            let items: Vec<HerdrTerminal> = records
                 .into_iter()
-                .map(|rec| {
-                    let t = terminal_record_to_herdr(rec);
-                    if let Some(st) = conn_state {
-                        st.lock().unwrap().cache_terminal(&t);
-                    }
-                    t
-                })
+                .map(|rec| terminal_record_to_herdr_with_addresses(rec, addresses))
                 .collect();
+            if let Some(st) = conn_state {
+                let mut st = st.lock().unwrap();
+                for term in &items {
+                    st.cache_terminal(term);
+                }
+            }
             let out = HerdrTerminalListResult {
                 terminals: items.clone(),
                 hidden_finished: 0,
@@ -1681,15 +1798,19 @@ pub fn translate_response(
                     st.lock()
                         .unwrap()
                         .known_terminals
-                        .get(&terminal_id)
+                        .values()
+                        .find(|term| term.terminal_id == terminal_id)
                         .cloned()
                 })
                 .unwrap_or_else(|| {
-                    to_herdr_terminal(json!({
-                        "terminal_id": terminal_id,
-                        "cols": cols.unwrap_or(120),
-                        "rows": rows.unwrap_or(40),
-                    }))
+                    to_herdr_terminal_with_addresses(
+                        json!({
+                            "terminal_id": terminal_id,
+                            "cols": cols.unwrap_or(120),
+                            "rows": rows.unwrap_or(40),
+                        }),
+                        addresses,
+                    )
                 });
             if let Some(c) = cols {
                 term.cols = c;
@@ -1748,7 +1869,10 @@ pub fn translate_response(
                     timed_out: true,
                 });
             let out = HerdrTerminalWaitResult {
-                terminal: terminal_id,
+                terminal: addresses.map_or_else(
+                    || HerdrTerminalAddressMap::default().public_address_for(&terminal_id),
+                    |map| map.public_address_for(&terminal_id),
+                ),
                 ended: !w.timed_out,
                 reason: if w.timed_out { "timeout" } else { "status" }.to_string(),
                 turn: w.turn,
@@ -1760,9 +1884,13 @@ pub fn translate_response(
             serde_json::to_value(out).unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalKill { terminal_id } => {
+            let public_address = addresses.map_or_else(
+                || HerdrTerminalAddressMap::default().public_address_for(&terminal_id),
+                |map| map.public_address_for(&terminal_id),
+            );
             let mut t = conn_state
-                .and_then(|st| st.lock().unwrap().known_terminals.remove(&terminal_id))
-                .unwrap_or_else(|| minimal_finished_terminal(&terminal_id, "killed", Some(9)));
+                .and_then(|st| st.lock().unwrap().known_terminals.remove(&public_address))
+                .unwrap_or_else(|| minimal_finished_terminal(&public_address, "killed", Some(9)));
             t.state = "finished".to_string();
             t.reason = Some("killed".to_string());
             t.signal = Some(9);
@@ -1772,11 +1900,15 @@ pub fn translate_response(
             serde_json::to_value(t).unwrap_or(Value::Null)
         }
         PendingRpcKind::TerminalRm { terminal_id } => {
+            let public_address = addresses.map_or_else(
+                || HerdrTerminalAddressMap::default().public_address_for(&terminal_id),
+                |map| map.public_address_for(&terminal_id),
+            );
             if let Some(st) = conn_state {
-                st.lock().unwrap().known_terminals.remove(&terminal_id);
+                st.lock().unwrap().known_terminals.remove(&public_address);
             }
             serde_json::to_value(HerdrTerminalRmResult {
-                removed: terminal_id,
+                removed: public_address,
             })
             .unwrap_or(Value::Null)
         }
@@ -1844,7 +1976,7 @@ pub fn translate_response(
             };
             serde_json::to_value(out).unwrap_or(Value::Null)
         }
-        PendingRpcKind::DocGet => {
+        PendingRpcKind::DocGet { name } => {
             let got: Option<StoreGetResult> = serde_json::from_value(result).ok();
             let (version, raw_str) = match got {
                 Some(g) => {
@@ -1855,7 +1987,12 @@ pub fn translate_response(
                 }
                 None => (0, String::new()),
             };
-            let value: Value = serde_json::from_str(&raw_str).unwrap_or(Value::String(raw_str));
+            let mut value: Value = serde_json::from_str(&raw_str).unwrap_or(Value::String(raw_str));
+            if name == "herdr-app" {
+                if let Some(addresses) = addresses {
+                    rewrite_legacy_layout_addresses(&mut value, addresses);
+                }
+            }
             serde_json::to_value(HerdrDocGetResult { value, version }).unwrap_or(Value::Null)
         }
         PendingRpcKind::DocSet => {
@@ -1921,7 +2058,11 @@ pub fn translate_response(
             let polled: Option<EventsPollResult> = serde_json::from_value(result.clone()).ok();
             match polled {
                 Some(p) => {
-                    let events: Vec<Value> = p.events.iter().map(translate_event_payload).collect();
+                    let events: Vec<Value> = p
+                        .events
+                        .iter()
+                        .map(|env| translate_event_payload_with_addresses(env, addresses))
+                        .collect();
                     serde_json::to_value(HerdrEventsPollResult {
                         events,
                         next_cursor: p.next_cursor,
@@ -2081,6 +2222,14 @@ fn parse_signal_num(sig: Option<&str>) -> Option<i32> {
 
 /// Converts a `sheepcote` `EventEnvelope` into a strongly-typed `HerdrEvent` (when representable).
 pub fn translate_event_to_herdr(env: &EventEnvelope, seq: u64) -> Option<HerdrEvent> {
+    translate_event_to_herdr_with_addresses(env, seq, None)
+}
+
+fn translate_event_to_herdr_with_addresses(
+    env: &EventEnvelope,
+    seq: u64,
+    addresses: Option<&HerdrTerminalAddressMap>,
+) -> Option<HerdrEvent> {
     use sheepcote_proto::methods::EventPayload;
     match &env.payload {
         EventPayload::StoreUpdated {
@@ -2107,7 +2256,7 @@ pub fn translate_event_to_herdr(env: &EventEnvelope, seq: u64) -> Option<HerdrEv
             ..
         } => Some(HerdrEvent::Status {
             seq,
-            terminal: terminal_id.clone(),
+            terminal: public_herdr_address(terminal_id, addresses),
             data: HerdrStatusEventData {
                 status: HerdrTerminalStatus {
                     state: terminal_status_str(*status).to_string(),
@@ -2122,7 +2271,7 @@ pub fn translate_event_to_herdr(env: &EventEnvelope, seq: u64) -> Option<HerdrEv
             ..
         } => Some(HerdrEvent::Foreground {
             seq,
-            terminal: terminal_id.clone(),
+            terminal: public_herdr_address(terminal_id, addresses),
             data: foreground.as_ref().map(|fg| HerdrTerminalForeground {
                 pid: fg.pid,
                 name: fg.name.clone(),
@@ -2144,7 +2293,7 @@ pub fn translate_event_to_herdr(env: &EventEnvelope, seq: u64) -> Option<HerdrEv
             };
             Some(HerdrEvent::Finished {
                 seq,
-                terminal: terminal_id.clone(),
+                terminal: public_herdr_address(terminal_id, addresses),
                 data: HerdrFinishedEventData {
                     exit_code: *exit_code,
                     finished_ms: env.timestamp_ms,
@@ -2165,7 +2314,14 @@ pub fn translate_event_to_herdr(env: &EventEnvelope, seq: u64) -> Option<HerdrEv
 
 /// Converts a `sheepcote` `EventEnvelope` into a `herdr-core` event payload JSON value (used by `events.poll`).
 pub fn translate_event_payload(env: &EventEnvelope) -> Value {
-    if let Some(ev) = translate_event_to_herdr(env, env.seq) {
+    translate_event_payload_with_addresses(env, None)
+}
+
+fn translate_event_payload_with_addresses(
+    env: &EventEnvelope,
+    addresses: Option<&HerdrTerminalAddressMap>,
+) -> Value {
+    if let Some(ev) = translate_event_to_herdr_with_addresses(env, env.seq, addresses) {
         return serde_json::to_value(ev).unwrap_or(Value::Null);
     }
     json!({
@@ -2188,7 +2344,15 @@ pub fn format_herdr_event_line(event: HerdrEvent) -> Option<Vec<u8>> {
 /// Translates a `sheepcote` `EventEnvelope` into a `herdr-core` `Ch >= 1` event JSON line.
 /// Returns `None` for non-herdr internal Hub events (e.g. `AgentPresenceChanged`, `Inbox*`).
 pub fn translate_event_to_herdr_line(env: &EventEnvelope, seq: u64) -> Option<Vec<u8>> {
-    translate_event_to_herdr(env, seq).and_then(format_herdr_event_line)
+    translate_event_to_herdr_line_with_addresses(env, seq, None)
+}
+
+fn translate_event_to_herdr_line_with_addresses(
+    env: &EventEnvelope,
+    seq: u64,
+    addresses: Option<&HerdrTerminalAddressMap>,
+) -> Option<Vec<u8>> {
+    translate_event_to_herdr_with_addresses(env, seq, addresses).and_then(format_herdr_event_line)
 }
 
 // ============================================================================
@@ -2255,7 +2419,9 @@ where
         let (read_half, write_half) = tokio::io::split(self.inner);
         let (synthetic_rx_tx, synthetic_rx_rx) = mpsc::unbounded_channel::<Frame>();
         let (wire_out_tx, mut wire_out_rx) = mpsc::unbounded_channel::<WireOutCmd>();
-        let state = Arc::new(Mutex::new(HerdrConnectionState::default()));
+        let state = Arc::new(Mutex::new(HerdrConnectionState::with_terminal_addresses(
+            self.cfg.terminal_addresses.clone(),
+        )));
 
         // Dedicated socket writer pump so both HerdrFrameWriter (Hub -> client) and
         // HerdrFrameReader (direct local replies like `not_supported` / `put_chunk` ack)
@@ -2335,7 +2501,14 @@ impl<R> HerdrFrameReader<R> {
 
         match parsed {
             RpcMessage::Request(req) => {
-                match translate_request_with_shell(req, true, self.default_shell.as_deref()) {
+                let addresses = self.state.lock().unwrap().terminal_addresses.clone();
+                let translated = translate_request_with_shell_and_addresses(
+                    req,
+                    true,
+                    self.default_shell.as_deref(),
+                    &addresses,
+                );
+                match translated {
                     TranslatedRequest::Forward { req: fwd, kind } => {
                         self.state
                             .lock()
@@ -2577,15 +2750,18 @@ impl HerdrFrameWriter {
             .result
             .and_then(|r| serde_json::from_value(r).ok())
             .unwrap_or(TerminalListResult { items: Vec::new() });
-        let mut st = self.state.lock().unwrap();
-        list.items
+        let mut records = list.items;
+        records.sort_by(|a, b| a.terminal_id.cmp(&b.terminal_id));
+        let addresses = self.state.lock().unwrap().terminal_addresses.clone();
+        let terminals: Vec<HerdrTerminal> = records
             .into_iter()
-            .map(|rec| {
-                let t = terminal_record_to_herdr(rec);
-                st.cache_terminal(&t);
-                t
-            })
-            .collect()
+            .map(|rec| terminal_record_to_herdr_with_addresses(rec, Some(&addresses)))
+            .collect();
+        let mut st = self.state.lock().unwrap();
+        for terminal in &terminals {
+            st.cache_terminal(terminal);
+        }
+        terminals
     }
 
     async fn fetch_terminal_record(
@@ -2610,7 +2786,9 @@ impl HerdrFrameWriter {
         if resp.error.is_some() {
             return None;
         }
-        let t = to_herdr_terminal(resp.result.unwrap_or(Value::Null));
+        let addresses = self.state.lock().unwrap().terminal_addresses.clone();
+        let t =
+            to_herdr_terminal_with_addresses(resp.result.unwrap_or(Value::Null), Some(&addresses));
         self.state.lock().unwrap().cache_terminal(&t);
         Some(t)
     }
@@ -2745,10 +2923,13 @@ impl FrameWriter for HerdrFrameWriter {
                                         }
                                     }
                                     PendingRpcKind::TerminalKill { terminal_id } => {
+                                        let addresses =
+                                            self.state.lock().unwrap().terminal_addresses.clone();
                                         let _ = self.emit_herdr_event_to_channels(|seq| {
                                             HerdrEvent::Finished {
                                                 seq,
-                                                terminal: terminal_id,
+                                                terminal: addresses
+                                                    .public_address_for(&terminal_id),
                                                 data: HerdrFinishedEventData {
                                                     exit_code: None,
                                                     finished_ms: now_unix_ms(),
@@ -2759,10 +2940,13 @@ impl FrameWriter for HerdrFrameWriter {
                                         });
                                     }
                                     PendingRpcKind::TerminalRm { terminal_id } => {
+                                        let addresses =
+                                            self.state.lock().unwrap().terminal_addresses.clone();
                                         let _ = self.emit_herdr_event_to_channels(|seq| {
                                             HerdrEvent::Removed {
                                                 seq,
-                                                terminal: terminal_id,
+                                                terminal: addresses
+                                                    .public_address_for(&terminal_id),
                                                 data: HerdrEmptyObject {},
                                             }
                                         });
@@ -2794,7 +2978,24 @@ impl FrameWriter for HerdrFrameWriter {
                     let orig_len = frame.payload.len() as u32;
                     if let Ok(env) = serde_json::from_slice::<EventEnvelope>(&frame.payload) {
                         let seq = self.state.lock().unwrap().next_event_seq(Some(env.seq));
-                        if let Some(line_bytes) = translate_event_to_herdr_line(&env, seq) {
+                        let line_bytes = if matches!(
+                            &env.payload,
+                            sheepcote_proto::methods::EventPayload::ResyncRequired { .. }
+                        ) {
+                            let terminals = self.fetch_live_terminals().await;
+                            format_herdr_event_line(HerdrEvent::Missed {
+                                seq,
+                                data: HerdrMissedEventData { terminals },
+                            })
+                        } else {
+                            let addresses = self.state.lock().unwrap().terminal_addresses.clone();
+                            translate_event_to_herdr_line_with_addresses(
+                                &env,
+                                seq,
+                                Some(&addresses),
+                            )
+                        };
+                        if let Some(line_bytes) = line_bytes {
                             self.send_wire(Frame::data(frame.channel, line_bytes))?;
                         }
                     }

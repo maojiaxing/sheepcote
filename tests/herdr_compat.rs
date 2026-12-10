@@ -123,6 +123,183 @@ async fn plain_rpc(
     serde_json::from_str(line.trim()).expect("valid JSON-RPC response")
 }
 
+async fn framed_rpc<R, W>(
+    reader: &mut FramedRead<R, sheepcote_proto::frame::FrameCodec>,
+    writer: &mut FramedWrite<W, sheepcote_proto::frame::FrameCodec>,
+    id: i64,
+    method: &str,
+    params: Value,
+) -> Value
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    writer
+        .send(Frame::data(0, serde_json::to_vec(&request).unwrap()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = reader.next().await.unwrap().unwrap();
+            if frame.channel == 0 && frame.kind == FrameKind::Data {
+                let response: Value = serde_json::from_slice(&frame.payload).unwrap();
+                if response.get("id").and_then(Value::as_i64) == Some(id) {
+                    return response;
+                }
+            }
+        }
+    })
+    .await
+    .expect("framed RPC response")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_reopen_lists_and_attaches_existing_terminal_with_legacy_layout() {
+    let (_dir, sock_path, _work_root, hub, shutdown_tx, server_task) =
+        start_standalone_hub_with_herdr().await;
+
+    let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+    let hello = plain_rpc(
+        &mut write_half,
+        &mut reader,
+        1,
+        "hello",
+        json!({ "framed": true }),
+    )
+    .await;
+    assert_eq!(hello["result"]["framed"], true);
+    let mut frame_reader = FramedRead::new(reader, herdr_wire_codec());
+    let mut frame_writer = FramedWrite::new(write_half, herdr_wire_codec());
+
+    let started = framed_rpc(
+        &mut frame_reader,
+        &mut frame_writer,
+        2,
+        "terminal.run",
+        json!({ "argv": ["sh", "-c", "exec sleep 60"], "keep": true }),
+    )
+    .await;
+    assert!(started.get("error").is_none(), "terminal.run: {started}");
+    let internal_id = started["result"]["terminal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let legacy_layout = json!({
+        "spaces": [{
+            "id": "space-1",
+            "tabs": [{
+                "id": "tab-1",
+                "root": {
+                    "id": "pane-1",
+                    "type": "block",
+                    "content": { "terminal": internal_id }
+                }
+            }]
+        }]
+    });
+    let written = framed_rpc(
+        &mut frame_reader,
+        &mut frame_writer,
+        3,
+        "doc.set",
+        json!({ "name": "herdr-app", "value": legacy_layout, "version": 0 }),
+    )
+    .await;
+    assert!(
+        written.get("error").is_none(),
+        "legacy layout save: {written}"
+    );
+
+    // Closing the app's session must not kill its running PTY.
+    drop(frame_writer);
+    drop(frame_reader);
+
+    let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+    let hello = plain_rpc(
+        &mut write_half,
+        &mut reader,
+        1,
+        "hello",
+        json!({ "framed": true }),
+    )
+    .await;
+    assert_eq!(hello["result"]["framed"], true);
+    let mut frame_reader = FramedRead::new(reader, herdr_wire_codec());
+    let mut frame_writer = FramedWrite::new(write_half, herdr_wire_codec());
+
+    let subscription = framed_rpc(
+        &mut frame_reader,
+        &mut frame_writer,
+        2,
+        "events.subscribe",
+        json!({}),
+    )
+    .await;
+    assert!(
+        subscription.get("error").is_none(),
+        "subscribe: {subscription}"
+    );
+    let address = subscription["result"]["terminals"][0]["address"]
+        .as_str()
+        .expect("live terminal address")
+        .to_owned();
+    assert!(address.starts_with('t'));
+    assert_ne!(address, internal_id);
+
+    let document = framed_rpc(
+        &mut frame_reader,
+        &mut frame_writer,
+        3,
+        "doc.get",
+        json!({ "name": "herdr-app" }),
+    )
+    .await;
+    assert_eq!(
+        document["result"]["value"]["spaces"][0]["tabs"][0]["root"]["content"]["terminal"],
+        address
+    );
+
+    let attach = framed_rpc(
+        &mut frame_reader,
+        &mut frame_writer,
+        4,
+        "terminal.attach",
+        json!({ "terminal": address, "cols": 80, "rows": 24 }),
+    )
+    .await;
+    assert!(attach.get("error").is_none(), "reattach: {attach}");
+    assert_eq!(attach["result"]["terminal"]["address"], address);
+    assert_eq!(attach["result"]["terminal"]["terminal_id"], internal_id);
+    assert!(attach["result"]["channel"].as_u64().is_some());
+
+    let killed = framed_rpc(
+        &mut frame_reader,
+        &mut frame_writer,
+        5,
+        "terminal.kill",
+        json!({ "terminal": address }),
+    )
+    .await;
+    assert!(killed.get("error").is_none(), "cleanup terminal: {killed}");
+
+    drop(frame_writer);
+    drop(frame_reader);
+    let _ = shutdown_tx.send(true);
+    hub.shutdown();
+    let _ = server_task.await;
+}
+
 #[tokio::test]
 async fn plain_mode_status_docs_cas_exec_file_and_schema() {
     let (_dir, sock_path, work_root, hub, shutdown_tx, server_task) =
@@ -495,7 +672,11 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
     };
     assert!(run_resp.get("error").is_none(), "terminal.run: {run_resp}");
     let tid = run_resp["result"]["address"].as_str().unwrap().to_string();
-    assert_eq!(run_resp["result"]["terminal_id"], tid);
+    assert!(tid.starts_with('t'));
+    assert!(run_resp["result"]["terminal_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("term_"));
     assert_eq!(run_resp["result"]["state"], "live");
 
     // Attach to PTY using `local/<tid>` composite address with initial cols/rows resize!

@@ -1,7 +1,8 @@
 //! Plain NDJSON loop and lossless `hello { framed: true }` -> `HerdrFramedTransport` upgrade.
 
 use crate::herdr::adapter::{
-    translate_request_with_shell, translate_response, PendingRpcKind, TranslatedRequest,
+    translate_request_with_shell_and_addresses, translate_response_with_addresses, PendingRpcKind,
+    TranslatedRequest,
 };
 use crate::herdr::errors::invalid_state_response;
 use crate::herdr::{HerdrConfig, HerdrFramedTransport};
@@ -51,7 +52,12 @@ where
 
             match msg {
                 RpcMessage::Request(req) => {
-                    match translate_request_with_shell(req, false, cfg.default_shell.as_deref()) {
+                    match translate_request_with_shell_and_addresses(
+                        req,
+                        false,
+                        cfg.default_shell.as_deref(),
+                        &cfg.terminal_addresses,
+                    ) {
                         TranslatedRequest::LocalResponse(val) => {
                             write_ndjson(&mut stream, &val).await?;
                         }
@@ -76,12 +82,13 @@ where
 
                             let hub_resp = dispatcher.dispatch(&ctx, fwd).await;
                             let ok = hub_resp.error.is_none();
-                            let out_val = translate_response(
+                            let out_val = translate_response_with_addresses(
                                 hub_resp,
                                 kind,
                                 None,
                                 &cfg.core_id,
                                 &cfg.core_name,
+                                Some(&cfg.terminal_addresses),
                             );
                             write_ndjson(&mut stream, &out_val).await?;
 
