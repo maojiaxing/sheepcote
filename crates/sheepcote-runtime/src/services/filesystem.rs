@@ -26,6 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 struct ActiveFsUpload {
+    conn_id: u64,
     tmp_path: PathBuf,
     dest_path: PathBuf,
     channel: u32,
@@ -78,6 +79,36 @@ impl FilesystemService {
             .join("terminals")
             .join(terminal_id);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Cleans up any unfinished uploads and active downloads owned by a disconnected session.
+    pub fn cleanup_session(&self, conn_id: u64) {
+        let orphan_tmps: Vec<PathBuf> = {
+            let mut map = self.uploads.lock().unwrap();
+            let ids: Vec<String> = map
+                .iter()
+                .filter(|(_, u)| u.conn_id == conn_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| map.remove(&id).map(|u| u.tmp_path))
+                .collect()
+        };
+        for tmp in orphan_tmps {
+            let _ = std::fs::remove_file(tmp);
+        }
+
+        let mut dls = self.downloads.lock().unwrap();
+        let keys: Vec<(u64, u32)> = dls
+            .keys()
+            .copied()
+            .filter(|(cid, _)| *cid == conn_id)
+            .collect();
+        for key in keys {
+            if let Some(cancel) = dls.remove(&key) {
+                let _ = cancel.send(());
+            }
+        }
     }
 
     pub async fn read(
@@ -256,6 +287,8 @@ impl FilesystemService {
         let computed_c = Arc::clone(&computed);
         let sess = session.clone();
         let tmp_c = tmp_path.clone();
+        let uploads_bg = Arc::clone(&self.uploads);
+        let upload_id_bg = upload_id.clone();
 
         tokio::spawn(async move {
             let mut file = match tokio::fs::File::create(&tmp_c).await {
@@ -308,13 +341,25 @@ impl FilesystemService {
                 }
             }
             drop(file);
+            let session_gone = sess.is_closed();
             let _ = barrier_tx.send(res);
             sess.unregister_channel(ch);
+            if session_gone {
+                let orphan_tmp = uploads_bg
+                    .lock()
+                    .unwrap()
+                    .remove(&upload_id_bg)
+                    .map(|o| o.tmp_path);
+                if let Some(tmp_path) = orphan_tmp {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                }
+            }
         });
 
         self.uploads.lock().unwrap().insert(
             upload_id.clone(),
             ActiveFsUpload {
+                conn_id: session.conn_id(),
                 tmp_path,
                 dest_path,
                 channel: ch,
@@ -566,8 +611,17 @@ fn move_file_with_retry(tmp: &Path, dest: &Path) -> std::io::Result<()> {
             Err(e) if attempt < 7 => {
                 // Handle cross-device move or Windows sharing violation
                 if e.raw_os_error() == Some(18) {
-                    // EXDEV
-                    std::fs::copy(tmp, dest)?;
+                    // EXDEV: stage into dest's directory first, then rename atomically so we never
+                    // follow a symlink at `dest` or leave a partial file on crash.
+                    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+                    let staged = parent.join(format!(".sheepcote-exdev-{}.tmp", ulid::Ulid::new()));
+                    let copy_res =
+                        std::fs::copy(tmp, &staged).and_then(|_| std::fs::rename(&staged, dest));
+                    if let Err(ce) = copy_res {
+                        let _ = std::fs::remove_file(&staged);
+                        let _ = std::fs::remove_file(tmp);
+                        return Err(ce);
+                    }
                     let _ = std::fs::remove_file(tmp);
                     return Ok(());
                 }

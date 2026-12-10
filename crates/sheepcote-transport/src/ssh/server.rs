@@ -20,8 +20,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+
+/// Maximum byte length of a single-line SSH enrollment JSON payload (anti-OOM).
+const MAX_SSH_ENROLL_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct SshEnrollRequest {
@@ -189,6 +192,15 @@ impl Handler for SshServerHandler {
         Ok(true)
     }
 
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> std::result::Result<(), Self::Error> {
+        self.channels.remove(&channel);
+        Ok(())
+    }
+
     async fn subsystem_request(
         &mut self,
         channel_id: ChannelId,
@@ -230,7 +242,7 @@ impl Handler for SshServerHandler {
                 tokio::spawn(async move {
                     let stream = channel.into_stream();
                     let (r, mut w) = tokio::io::split(stream);
-                    let mut reader = BufReader::new(r);
+                    let mut reader = BufReader::new(r.take((MAX_SSH_ENROLL_LINE_BYTES + 1) as u64));
                     let mut line = String::new();
                     let resp = match reader.read_line(&mut line).await {
                         Ok(0) => SshEnrollResponse {
@@ -238,6 +250,12 @@ impl Handler for SshServerHandler {
                             principal_id: None,
                             bearer_token: None,
                             error: Some("empty enrollment request".into()),
+                        },
+                        Ok(_) if line.len() > MAX_SSH_ENROLL_LINE_BYTES => SshEnrollResponse {
+                            ok: false,
+                            principal_id: None,
+                            bearer_token: None,
+                            error: Some("enrollment request exceeded 64 KiB limit".into()),
                         },
                         Ok(_) => match serde_json::from_str::<SshEnrollRequest>(line.trim()) {
                             Ok(req) => match auth

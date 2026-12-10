@@ -731,6 +731,7 @@ impl TerminalService {
                 signal,
             } => {
                 self.freeze_and_mark_exited(&terminal_id).await;
+                let _ = self.holder.kill(terminal_id.clone()).await;
                 self.filesystem.cleanup_terminal_staging(&terminal_id);
                 self.emit_worker_event(WorkerEvent::TerminalExited {
                     terminal_id,

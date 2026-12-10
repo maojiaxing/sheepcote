@@ -21,12 +21,15 @@ use sheepcote_storage::{
     UploadTargetStore,
 };
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
 struct ActiveStreamUpload {
+    conn_id: u64,
+    tmp_path: PathBuf,
     barrier_rx: oneshot::Receiver<Result<Option<ClosePayload>, RpcError>>,
     channel: u32,
 }
@@ -77,6 +80,36 @@ impl StoreService {
             .store(total_quota, Ordering::Relaxed);
         self.tombstone_ttl_ms
             .store(tombstone_days.saturating_mul(86_400_000), Ordering::Relaxed);
+    }
+
+    /// Cleans up in-memory upload/download state and staging files owned by a disconnected session.
+    pub fn cleanup_session(&self, conn_id: u64) {
+        let orphan_tmps: Vec<PathBuf> = {
+            let mut map = self.active_uploads.lock().unwrap();
+            let ids: Vec<String> = map
+                .iter()
+                .filter(|(_, u)| u.conn_id == conn_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| map.remove(&id).map(|u| u.tmp_path))
+                .collect()
+        };
+        for tmp in orphan_tmps {
+            let _ = std::fs::remove_file(tmp);
+        }
+
+        let mut dls = self.active_downloads.lock().unwrap();
+        let keys: Vec<(u64, u32)> = dls
+            .keys()
+            .copied()
+            .filter(|(cid, _)| *cid == conn_id)
+            .collect();
+        for key in keys {
+            if let Some(cancel) = dls.remove(&key) {
+                let _ = cancel.send(());
+            }
+        }
     }
 
     pub fn list(
@@ -435,6 +468,8 @@ impl StoreService {
         let (barrier_tx, barrier_rx) = oneshot::channel();
         let sess_c = session.clone();
         let tmp_c = tmp_path.clone();
+        let uploads_bg = Arc::clone(&self.active_uploads);
+        let upload_id_bg = upload_id.clone();
 
         tokio::spawn(async move {
             let mut file = match tokio::fs::File::create(&tmp_c).await {
@@ -484,13 +519,26 @@ impl StoreService {
                 }
             }
             drop(file);
+            let session_gone = sess_c.is_closed();
             let _ = barrier_tx.send(result);
             sess_c.unregister_channel(ch);
+            if session_gone {
+                let orphan_tmp = uploads_bg
+                    .lock()
+                    .unwrap()
+                    .remove(&upload_id_bg)
+                    .map(|o| o.tmp_path);
+                if let Some(tmp_path) = orphan_tmp {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                }
+            }
         });
 
         self.active_uploads.lock().unwrap().insert(
             upload_id.clone(),
             ActiveStreamUpload {
+                conn_id: session.conn_id(),
+                tmp_path,
                 barrier_rx,
                 channel: ch,
             },

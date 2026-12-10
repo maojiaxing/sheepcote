@@ -6,9 +6,11 @@ use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use futures::stream::Stream;
 use serde::Deserialize;
 use sheepcote_proto::methods::{EventCursor, EventScope};
+use sheepcote_proto::rpc::{ErrorKind, RpcError, RpcResponse};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -52,6 +54,15 @@ pub async fn handle_sse_events(
     {
         Ok(rx) => rx,
         Err(e) => {
+            if let Some(rpc_err) = e.downcast_ref::<RpcError>() {
+                let status = match rpc_err.kind() {
+                    ErrorKind::Unauthorized => StatusCode::UNAUTHORIZED,
+                    ErrorKind::Forbidden => StatusCode::FORBIDDEN,
+                    ErrorKind::InvalidParams => StatusCode::BAD_REQUEST,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                return (status, Json(RpcResponse::err(None, rpc_err.clone()))).into_response();
+            }
             return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
         }
     };

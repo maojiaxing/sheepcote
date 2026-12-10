@@ -491,6 +491,12 @@ impl WorkerLocalSandbox {
                 )
             })?
         } else if allow_nonexistent_leaf {
+            if std::fs::symlink_metadata(&input).is_ok() {
+                return Err(RpcError::from_kind(
+                    ErrorKind::Forbidden,
+                    format!("dangling symlink `{raw_path}` is prohibited"),
+                ));
+            }
             resolve_nonexistent_path(&input)?
         } else {
             return Err(RpcError::from_kind(
@@ -634,7 +640,7 @@ impl WorkerLocalSandbox {
         }
         if let Some(ext) = extra {
             for (k, v) in ext {
-                if !self.is_env_stripped(k) {
+                if !self.is_env_stripped(k) && !is_dangerous_caller_env(k) {
                     out.insert(k.clone(), v.clone());
                 }
             }
@@ -648,6 +654,36 @@ impl WorkerLocalSandbox {
             .iter()
             .any(|p| key.starts_with(p.as_str()) || upper.starts_with(&p.to_ascii_uppercase()))
     }
+}
+
+/// Environment variables that caller-supplied `extra` MUST NEVER override, because doing so
+/// allows bypassing `allowed_exec_prefixes` via PATH hijacking, dynamic-linker injection, or
+/// shell/git/interpreter startup hooks.
+fn is_dangerous_caller_env(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "BASH_ENV"
+            | "ENV"
+            | "IFS"
+            | "SHELLOPTS"
+            | "BASHOPTS"
+            | "CDPATH"
+            | "PS4"
+            | "PROMPT_COMMAND"
+            | "GIT_SSH_COMMAND"
+            | "GIT_EXEC_PATH"
+            | "GIT_EXTERNAL_DIFF"
+            | "PYTHONSTARTUP"
+            | "PYTHONPATH"
+            | "NODE_OPTIONS"
+            | "PERL5OPT"
+            | "RUBYOPT"
+            | "JAVA_TOOL_OPTIONS"
+    ) || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("BASH_FUNC_")
 }
 
 fn exec_program_matches(allowed: &str, requested: &str) -> bool {
@@ -699,6 +735,12 @@ fn resolve_nonexistent_path(path: &Path) -> Result<PathBuf, RpcError> {
     let mut existing = abs.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while !existing.exists() {
+        if std::fs::symlink_metadata(existing).is_ok() {
+            return Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                "dangling symlink component is prohibited",
+            ));
+        }
         let Some(name) = existing.file_name() else {
             return Err(RpcError::from_kind(
                 ErrorKind::InvalidParams,
@@ -950,13 +992,43 @@ mod tests {
         assert!(env.get("SHELL").is_some_and(|v| !v.is_empty()));
         assert!(!env.contains_key("SHEEPCOTE_SECRET"));
 
-        // Explicit caller extra overrides backfilled HOME
-        let extra = BTreeMap::from([("HOME".into(), "/custom/home".into())]);
-        let env_override =
-            sb.build_child_env_from_base(Vec::<(String, String)>::new(), Some(&extra));
+        // Explicit caller extra overrides backfilled HOME, but dangerous loader/PATH vars are blocked
+        let extra = BTreeMap::from([
+            ("HOME".into(), "/custom/home".into()),
+            ("PATH".into(), "/tmp/evil".into()),
+            ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
+            ("DYLD_INSERT_LIBRARIES".into(), "/tmp/evil.dylib".into()),
+            ("BASH_ENV".into(), "/tmp/evil.sh".into()),
+            ("GIT_SSH_COMMAND".into(), "sh -c evil".into()),
+        ]);
+        let env_override = sb
+            .build_child_env_from_base(vec![("PATH".into(), "/usr/bin:/bin".into())], Some(&extra));
         assert_eq!(
             env_override.get("HOME").map(String::as_str),
             Some("/custom/home")
         );
+        assert_eq!(
+            env_override.get("PATH").map(String::as_str),
+            Some("/usr/bin:/bin")
+        );
+        assert!(!env_override.contains_key("LD_PRELOAD"));
+        assert!(!env_override.contains_key("DYLD_INSERT_LIBRARIES"));
+        assert!(!env_override.contains_key("BASH_ENV"));
+        assert!(!env_override.contains_key("GIT_SSH_COMMAND"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_path_rejects_dangling_symlink() {
+        let base = tempfile::tempdir().unwrap();
+        let allowed = base.path().join("allowed");
+        std::fs::create_dir_all(&allowed).unwrap();
+        let outside_target = base.path().join("outside_nonexistent.txt");
+        let link = allowed.join("dangling");
+        std::os::unix::fs::symlink(&outside_target, &link).unwrap();
+
+        let sb = WorkerLocalSandbox::new(vec![allowed], vec![], vec![]);
+        let err = sb.validate_path(link.to_str().unwrap(), true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Forbidden);
     }
 }

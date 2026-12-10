@@ -176,8 +176,13 @@ pub fn spawn_via_machine_supervisor(
                                 >(&frame.payload)
                                 {
                                     if let Some(worker_ev) = payload_to_worker_event(env.payload) {
-                                        ev.apply_worker_event(&ag, mid.clone(), worker_ev, env.trace_id)
-                                            .await;
+                                        ev.apply_worker_event(
+                                            &ag,
+                                            mid.clone(),
+                                            worker_ev,
+                                            env.trace_id,
+                                        )
+                                        .await;
                                     }
                                 }
                                 sess.send_credit(ch as u32, frame.payload.len() as u32);

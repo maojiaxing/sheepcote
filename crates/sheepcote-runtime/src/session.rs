@@ -28,6 +28,10 @@ pub const STREAM_BARRIER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// Default dead-peer timeout (3 keepalive windows = 45s).
 pub const KEEPALIVE_DEAD_TIMEOUT: Duration = Duration::from_secs(45);
+/// Maximum distinct unbound channels allowed in `EarlyBuffer` per session.
+const MAX_EARLY_BUFFER_CHANNELS: usize = 16;
+/// Maximum combined bytes buffered across all unbound `EarlyBuffer` channels per session.
+const MAX_EARLY_BUFFER_TOTAL_BYTES: usize = 1024 * 1024;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -75,8 +79,21 @@ pub trait SessionHandler: Send + Sync + 'static {
     async fn on_session_closed(&self, _conn_id: u64, _principal_id: &str) {}
 }
 
+#[derive(Default)]
+struct BoundOverflow {
+    frames: VecDeque<Frame>,
+    bytes: usize,
+    draining: bool,
+}
+
+#[derive(Clone)]
+struct BoundChannelSink {
+    tx: mpsc::Sender<Frame>,
+    overflow: Arc<Mutex<BoundOverflow>>,
+}
+
 enum ChannelSink {
-    Bound(mpsc::Sender<Frame>),
+    Bound(BoundChannelSink),
     EarlyBuffer {
         frames: VecDeque<Frame>,
         buffered_bytes: usize,
@@ -286,7 +303,13 @@ impl SessionHandle {
         for f in early {
             let _ = tx.try_send(f);
         }
-        sinks.insert(channel, ChannelSink::Bound(tx));
+        sinks.insert(
+            channel,
+            ChannelSink::Bound(BoundChannelSink {
+                tx,
+                overflow: Arc::new(Mutex::new(BoundOverflow::default())),
+            }),
+        );
         rx
     }
 
@@ -309,16 +332,27 @@ impl SessionHandle {
 
     fn deliver_inbound_channel_frame(&self, frame: Frame) {
         let ch = frame.channel;
-        let bound_tx = {
+        let bound_sink = {
             let mut sinks = self.inner.channel_sinks.lock().unwrap();
+            let (early_channels, early_total_bytes) =
+                sinks.values().fold((0usize, 0usize), |acc, s| {
+                    if let ChannelSink::EarlyBuffer { buffered_bytes, .. } = s {
+                        (acc.0 + 1, acc.1 + *buffered_bytes)
+                    } else {
+                        acc
+                    }
+                });
+
             match sinks.get_mut(&ch) {
-                Some(ChannelSink::Bound(tx)) => Some((tx.clone(), frame)),
+                Some(ChannelSink::Bound(sink)) => Some((sink.clone(), frame)),
                 Some(ChannelSink::EarlyBuffer {
                     frames,
                     buffered_bytes,
                 }) => {
                     let add = frame.payload.len();
-                    if *buffered_bytes + add <= INITIAL_CHANNEL_CREDIT as usize {
+                    if *buffered_bytes + add <= INITIAL_CHANNEL_CREDIT as usize
+                        && early_total_bytes + add <= MAX_EARLY_BUFFER_TOTAL_BYTES
+                    {
                         *buffered_bytes += add;
                         frames.push_back(frame);
                     }
@@ -326,28 +360,88 @@ impl SessionHandle {
                 }
                 None => {
                     let add = frame.payload.len();
-                    let mut q = VecDeque::new();
-                    if add <= INITIAL_CHANNEL_CREDIT as usize {
+                    if early_channels < MAX_EARLY_BUFFER_CHANNELS
+                        && add <= INITIAL_CHANNEL_CREDIT as usize
+                        && early_total_bytes + add <= MAX_EARLY_BUFFER_TOTAL_BYTES
+                    {
+                        let mut q = VecDeque::new();
                         q.push_back(frame);
+                        sinks.insert(
+                            ch,
+                            ChannelSink::EarlyBuffer {
+                                frames: q,
+                                buffered_bytes: add,
+                            },
+                        );
+                    } else {
+                        tracing::warn!(
+                            conn_id = self.inner.conn_id,
+                            channel = ch,
+                            early_channels,
+                            early_total_bytes,
+                            "dropping frame for unbound channel: EarlyBuffer session cap reached"
+                        );
                     }
-                    sinks.insert(
-                        ch,
-                        ChannelSink::EarlyBuffer {
-                            frames: q,
-                            buffered_bytes: add.min(INITIAL_CHANNEL_CREDIT as usize),
-                        },
-                    );
                     None
                 }
             }
         };
 
-        if let Some((tx, frame)) = bound_tx {
-            // Try non-blocking first; if channel receiver is slow, spawn so Ch 0 reader never stalls.
-            if let Err(mpsc::error::TrySendError::Full(f)) = tx.try_send(frame) {
-                tokio::spawn(async move {
-                    let _ = tx.send(f).await;
-                });
+        if let Some((sink, frame)) = bound_sink {
+            let add = frame.payload.len();
+            let mut ov = sink.overflow.lock().unwrap();
+            if !ov.frames.is_empty() || ov.draining {
+                if ov.bytes + add <= INITIAL_CHANNEL_CREDIT as usize {
+                    ov.bytes += add;
+                    ov.frames.push_back(frame);
+                } else {
+                    tracing::warn!(
+                        conn_id = self.inner.conn_id,
+                        channel = ch,
+                        "dropping inbound frame: bound channel overflow exceeded credit cap"
+                    );
+                }
+                return;
+            }
+            match sink.tx.try_send(frame) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(f)) => {
+                    if ov.bytes + add <= INITIAL_CHANNEL_CREDIT as usize {
+                        ov.bytes += add;
+                        ov.frames.push_back(f);
+                        ov.draining = true;
+                        let tx = sink.tx.clone();
+                        let overflow = Arc::clone(&sink.overflow);
+                        tokio::spawn(async move {
+                            loop {
+                                let next = {
+                                    let mut g = overflow.lock().unwrap();
+                                    match g.frames.pop_front() {
+                                        Some(fr) => {
+                                            g.bytes = g.bytes.saturating_sub(fr.payload.len());
+                                            Some(fr)
+                                        }
+                                        None => {
+                                            g.draining = false;
+                                            None
+                                        }
+                                    }
+                                };
+                                let Some(fr) = next else {
+                                    break;
+                                };
+                                if tx.send(fr).await.is_err() {
+                                    let mut g = overflow.lock().unwrap();
+                                    g.frames.clear();
+                                    g.bytes = 0;
+                                    g.draining = false;
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
         }
     }
@@ -659,5 +753,73 @@ pub async fn await_stream_barrier(
             ErrorKind::Unavailable,
             "stream completion barrier timed out waiting for Ch >= 1 Close frame",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session_handle() -> SessionHandle {
+        SessionHandle {
+            inner: Arc::new(SessionInner {
+                conn_id: 1,
+                principal: PrincipalRecord {
+                    id: "u1".into(),
+                    roles: vec!["member".into()],
+                    pubkey_fingerprints: vec![],
+                    cert_sha256_fingerprints: vec![],
+                    token_hashes: vec![],
+                    allowed_methods: vec!["*".into()],
+                    allowed_namespaces: Default::default(),
+                    allowed_machines: vec!["*".into()],
+                    allowed_agent_profiles: None,
+                },
+                transport_kind: TransportKind::LocalIpc,
+                scheduler: OutboundScheduler::new(),
+                channel_alloc: ChannelAllocator::new(false),
+                next_rpc_id: AtomicU64::new(1),
+                pending_rpcs: Mutex::new(HashMap::new()),
+                channel_sinks: Mutex::new(HashMap::new()),
+                negotiated_features: Mutex::new(vec![]),
+                closed: AtomicBool::new(false),
+                close_signal: tokio::sync::Notify::new(),
+                last_rx_instant: Mutex::new(Instant::now()),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn bound_channel_overflow_preserves_strict_fifo_order() {
+        let sess = test_session_handle();
+        let mut rx = sess.register_channel(2, 1);
+
+        // Deliver more frames than mpsc capacity (32) while consumer hasn't started reading.
+        let total = 80u32;
+        for i in 0..total {
+            sess.deliver_inbound_channel_frame(Frame::data(2, i.to_le_bytes().to_vec()));
+        }
+
+        let mut received = Vec::with_capacity(total as usize);
+        while received.len() < total as usize {
+            let f = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("timed out waiting for frame")
+                .expect("channel closed early");
+            let val = u32::from_le_bytes(f.payload.as_ref().try_into().unwrap());
+            received.push(val);
+        }
+        let expected: Vec<u32> = (0..total).collect();
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn early_buffer_enforces_max_channel_cap() {
+        let sess = test_session_handle();
+        for ch in 1..=(MAX_EARLY_BUFFER_CHANNELS as u32 + 10) {
+            sess.deliver_inbound_channel_frame(Frame::data(ch, b"hi".as_slice()));
+        }
+        let sinks = sess.inner.channel_sinks.lock().unwrap();
+        assert_eq!(sinks.len(), MAX_EARLY_BUFFER_CHANNELS);
     }
 }

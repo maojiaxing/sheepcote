@@ -4,7 +4,7 @@
 use crate::security::HubPolicyEngine;
 use crate::services::agent::{labels_match, AgentService};
 use crate::services::events::EventBus;
-use crate::services::paginate_sorted;
+use crate::services::{paginate_sorted, SlidingWindowRateLimiter};
 use sheepcote_core::config::HubConfig;
 use sheepcote_core::ports::{CallContext, PrincipalRecord};
 use sheepcote_proto::methods::{
@@ -16,7 +16,7 @@ use sheepcote_proto::methods::{
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use sheepcote_storage::{CommandResult, IdempotencyCommit, StorageCommand, StorageHandle};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -56,32 +56,6 @@ impl From<&HubConfig> for InboxPolicyConfig {
     }
 }
 
-/// Sliding 60-second window rate limiter.
-#[derive(Default)]
-struct RateBuckets {
-    windows: HashMap<String, VecDeque<Instant>>,
-}
-
-impl RateBuckets {
-    fn check_and_record(&mut self, key: &str, limit_per_min: u32) -> Result<(), u64> {
-        let now = Instant::now();
-        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
-        let q = self.windows.entry(key.to_string()).or_default();
-        while q.front().is_some_and(|&t| t <= cutoff) {
-            q.pop_front();
-        }
-        if q.len() as u32 >= limit_per_min {
-            let oldest = q.front().copied().unwrap_or(now);
-            let wait = Duration::from_secs(60)
-                .saturating_sub(now.saturating_duration_since(oldest))
-                .as_millis() as u64;
-            return Err(wait.max(100));
-        }
-        q.push_back(now);
-        Ok(())
-    }
-}
-
 /// Hub-authoritative 6-state leased inbox service.
 #[derive(Clone)]
 pub struct InboxService {
@@ -91,8 +65,8 @@ pub struct InboxService {
     policy: HubPolicyEngine,
     cfg: Arc<RwLock<InboxPolicyConfig>>,
     agent_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
-    agent_rate: Arc<Mutex<RateBuckets>>,
-    principal_rate: Arc<Mutex<RateBuckets>>,
+    agent_rate: Arc<Mutex<SlidingWindowRateLimiter>>,
+    principal_rate: Arc<Mutex<SlidingWindowRateLimiter>>,
 }
 
 impl InboxService {
@@ -109,8 +83,8 @@ impl InboxService {
             policy: HubPolicyEngine::new(),
             cfg: Arc::new(RwLock::new(InboxPolicyConfig::from(hub_cfg))),
             agent_notifiers: Arc::new(Mutex::new(HashMap::new())),
-            agent_rate: Arc::new(Mutex::new(RateBuckets::default())),
-            principal_rate: Arc::new(Mutex::new(RateBuckets::default())),
+            agent_rate: Arc::new(Mutex::new(SlidingWindowRateLimiter::default())),
+            principal_rate: Arc::new(Mutex::new(SlidingWindowRateLimiter::default())),
         }
     }
 

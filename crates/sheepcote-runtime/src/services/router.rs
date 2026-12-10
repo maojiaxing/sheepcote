@@ -29,6 +29,7 @@ use crate::services::system::{
     handle_token_create,
 };
 use crate::services::terminal::TerminalService;
+use crate::services::SlidingWindowRateLimiter;
 use crate::session::{
     spawn_framed_session, SessionConfig, SessionHandle, SessionHandler, SessionRegistry,
 };
@@ -54,7 +55,7 @@ use sheepcote_storage::{
     sha256_hex, ActiveTerminalOwnership, BlobManager, CommandResult, IdempotencyCommit,
     StorageCommand, StorageHandle, DEFAULT_GC_GRACE_MS,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -98,33 +99,8 @@ impl Drop for InProgressIdemGuard {
     }
 }
 
-#[derive(Default)]
-struct RpcRateLimiter {
-    windows: HashMap<String, VecDeque<Instant>>,
-}
-
-impl RpcRateLimiter {
-    fn check(&mut self, principal_id: &str, limit_per_min: u32) -> Result<(), u64> {
-        if limit_per_min == 0 {
-            return Ok(());
-        }
-        let now = Instant::now();
-        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
-        let q = self.windows.entry(principal_id.to_string()).or_default();
-        while q.front().is_some_and(|&t| t <= cutoff) {
-            q.pop_front();
-        }
-        if q.len() as u32 >= limit_per_min {
-            let oldest = q.front().copied().unwrap_or(now);
-            let wait = Duration::from_secs(60)
-                .saturating_sub(now.saturating_duration_since(oldest))
-                .as_millis() as u64;
-            return Err(wait.max(100));
-        }
-        q.push_back(now);
-        Ok(())
-    }
-}
+/// Maximum number of recent forwarded RPC latency samples retained in memory.
+const MAX_FORWARD_LATENCIES: usize = 4096;
 
 // ============================================================================
 // HubRuntime
@@ -208,9 +184,9 @@ pub struct HubRuntime {
     dialer: Arc<RwLock<Option<Arc<dyn TransportDialer>>>>,
     reloader: Arc<RwLock<Option<Arc<dyn ConfigReloader>>>>,
     in_progress_idem: Arc<Mutex<HashSet<(String, String, String)>>>,
-    rpc_rate: Arc<Mutex<RpcRateLimiter>>,
+    rpc_rate: Arc<Mutex<SlidingWindowRateLimiter>>,
     started_at: Instant,
-    forward_latencies_us: Arc<Mutex<Vec<u64>>>,
+    forward_latencies_us: Arc<Mutex<VecDeque<u64>>>,
     self_weak: Arc<RwLock<Weak<HubRuntime>>>,
     lifecycle: Arc<HubLifecycleGuard>,
 }
@@ -279,9 +255,9 @@ impl HubRuntime {
             dialer: Arc::new(RwLock::new(dialer.clone())),
             reloader: Arc::new(RwLock::new(reloader)),
             in_progress_idem: Arc::new(Mutex::new(HashSet::new())),
-            rpc_rate: Arc::new(Mutex::new(RpcRateLimiter::default())),
+            rpc_rate: Arc::new(Mutex::new(SlidingWindowRateLimiter::default())),
             started_at: Instant::now(),
-            forward_latencies_us: Arc::new(Mutex::new(Vec::new())),
+            forward_latencies_us: Arc::new(Mutex::new(VecDeque::new())),
             self_weak: Arc::new(RwLock::new(Weak::new())),
             lifecycle,
         });
@@ -330,7 +306,20 @@ impl HubRuntime {
     }
 
     pub fn forward_latencies_us(&self) -> Vec<u64> {
-        self.forward_latencies_us.lock().unwrap().clone()
+        self.forward_latencies_us
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    fn record_forward_latency(&self, dur: Duration) {
+        let mut q = self.forward_latencies_us.lock().unwrap();
+        if q.len() >= MAX_FORWARD_LATENCIES {
+            q.pop_front();
+        }
+        q.push_back(dur.as_micros() as u64);
     }
 
     /// Applies hot-reloaded Hub quotas/parameters (never overwrites `redb::principals`).
@@ -556,7 +545,7 @@ impl HubRuntime {
                 .rpc_rate
                 .lock()
                 .unwrap()
-                .check(&ctx.principal.id, limit)
+                .check_and_record(&ctx.principal.id, limit)
             {
                 let err = RpcError::from_kind(
                     ErrorKind::RateLimited,
@@ -922,21 +911,25 @@ impl HubRuntime {
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
             "agent.turn_start" => match parse_params::<AgentTurnStartParams>(&req.params) {
-                Ok(p) => self.handle_agent_turn_start(ctx, req.id, p, idem_commit).await,
+                Ok(p) => {
+                    self.handle_agent_turn_start(ctx, req.id, p, idem_commit)
+                        .await
+                }
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
-            "agent.turn_attach" => match (session, parse_params::<AgentTurnAttachParams>(&req.params))
-            {
-                (Some(s), Ok(p)) => self.handle_agent_turn_attach(s, ctx, req.id, p).await,
-                (None, _) => RpcResponse::err(
-                    Some(req.id),
-                    RpcError::from_kind(
-                        ErrorKind::UnsupportedMode,
-                        "streaming method `agent.turn_attach` requires a framed connection",
+            "agent.turn_attach" => {
+                match (session, parse_params::<AgentTurnAttachParams>(&req.params)) {
+                    (Some(s), Ok(p)) => self.handle_agent_turn_attach(s, ctx, req.id, p).await,
+                    (None, _) => RpcResponse::err(
+                        Some(req.id),
+                        RpcError::from_kind(
+                            ErrorKind::UnsupportedMode,
+                            "streaming method `agent.turn_attach` requires a framed connection",
+                        ),
                     ),
-                ),
-                (_, Err(e)) => RpcResponse::err(Some(req.id), e),
-            },
+                    (_, Err(e)) => RpcResponse::err(Some(req.id), e),
+                }
+            }
             "agent.turn_cancel" => match parse_params::<AgentTurnCancelParams>(&req.params) {
                 Ok(p) => self.handle_agent_turn_cancel(ctx, req.id, p).await,
                 Err(e) => RpcResponse::err(Some(req.id), e),
@@ -1223,10 +1216,7 @@ impl HubRuntime {
             .map(ToString::to_string);
 
         let (mut resp, dur) = self.relay.forward_rpc(session, &machine_id, req).await;
-        self.forward_latencies_us
-            .lock()
-            .unwrap()
-            .push(dur.as_micros() as u64);
+        self.record_forward_latency(dur);
 
         // Post-forward response hooks syncing Hub `redb::terminals_active` & multi-user filtering!
         if resp.error.is_none() {
@@ -1546,7 +1536,10 @@ impl HubRuntime {
                     Some(req_id),
                     RpcError::from_kind(
                         ErrorKind::NotFound,
-                        format!("source agent session `{}` not found", params.from_session_id),
+                        format!(
+                            "source agent session `{}` not found",
+                            params.from_session_id
+                        ),
                     ),
                 );
             }
@@ -1622,9 +1615,7 @@ impl HubRuntime {
         }
         let fork_res: ForkSessionResult = match resp
             .result
-            .ok_or_else(|| {
-                RpcError::from_kind(ErrorKind::Internal, "missing worker fork response")
-            })
+            .ok_or_else(|| RpcError::from_kind(ErrorKind::Internal, "missing worker fork response"))
             .and_then(|v| {
                 serde_json::from_value(v).map_err(|e| {
                     RpcError::from_kind(ErrorKind::Internal, format!("decode fork result: {e}"))
@@ -1818,10 +1809,7 @@ impl HubRuntime {
             .relay
             .forward_rpc(None, &sess_rec.machine_id, worker_req)
             .await;
-        self.forward_latencies_us
-            .lock()
-            .unwrap()
-            .push(dur.as_micros() as u64);
+        self.record_forward_latency(dur);
 
         if resp.error.is_some() {
             return resp;
@@ -1909,10 +1897,7 @@ impl HubRuntime {
             .relay
             .forward_rpc(Some(session), &sess_rec.machine_id, worker_req)
             .await;
-        self.forward_latencies_us
-            .lock()
-            .unwrap()
-            .push(dur.as_micros() as u64);
+        self.record_forward_latency(dur);
         resp
     }
 
@@ -2018,7 +2003,13 @@ impl SessionHandler for HubRuntime {
             if let Ok(params) = parse_params::<EventsEmitParams>(&notif.params) {
                 if let Err(e) = self
                     .events
-                    .handle_emit(&session, &self.relay, &self.agents, params, trace_id.clone())
+                    .handle_emit(
+                        &session,
+                        &self.relay,
+                        &self.agents,
+                        params,
+                        trace_id.clone(),
+                    )
                     .await
                 {
                     self.audit.record(
@@ -2044,6 +2035,7 @@ impl SessionHandler for HubRuntime {
     }
 
     async fn on_session_closed(&self, conn_id: u64, _principal_id: &str) {
+        self.store.cleanup_session(conn_id);
         self.agents.on_session_closed(conn_id);
         if let Some(mid) = self.relay.on_session_closed(conn_id) {
             self.events.publish(
@@ -2148,6 +2140,9 @@ impl EventStreamSource for HubRuntime {
         cursor: Option<EventCursor>,
         scopes: Vec<EventScope>,
     ) -> Result<EventReceiver> {
+        self.policy
+            .check_method_allowed(principal, "events.subscribe")
+            .map_err(anyhow::Error::new)?;
         Ok(self.events.subscribe(principal.clone(), cursor, scopes))
     }
 }
@@ -2249,6 +2244,12 @@ impl SessionHandler for WeakWorkerSessionHandler {
                 Some(req.id),
                 RpcError::from_kind(ErrorKind::Unavailable, "worker shutting down"),
             ),
+        }
+    }
+
+    async fn on_session_closed(&self, conn_id: u64, _principal_id: &str) {
+        if let Some(w) = self.0.upgrade() {
+            w.filesystem.cleanup_session(conn_id);
         }
     }
 }
@@ -2433,7 +2434,9 @@ impl WorkerRuntime {
                     payload,
                 });
             });
-        worker.terminals.set_event_callback(Arc::clone(&unified_event_cb));
+        worker
+            .terminals
+            .set_event_callback(Arc::clone(&unified_event_cb));
         worker.harness.set_event_callback(unified_event_cb);
 
         Ok(worker)
@@ -2954,7 +2957,6 @@ impl WorkerRuntime {
         );
         resp
     }
-
 }
 
 #[async_trait]

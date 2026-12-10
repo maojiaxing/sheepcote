@@ -7,9 +7,9 @@ use sheepcote_core::ports::PrincipalRecord;
 use sheepcote_proto::methods::{
     AgentAccessLevel, AgentGetParams, AgentHeartbeatParams, AgentHeartbeatResult, AgentListParams,
     AgentListResult, AgentPresence, AgentProfileInfo, AgentRecord, AgentRegisterParams,
-    AgentSessionCloseParams, AgentSessionGetParams, AgentSessionListParams,
-    AgentSessionListResult, AgentSessionOpenParams, AgentSessionRecord, AgentSessionState,
-    AgentTurnState, AgentUnregisterParams, AgentUnregisterResult, EventPayload,
+    AgentSessionCloseParams, AgentSessionGetParams, AgentSessionListParams, AgentSessionListResult,
+    AgentSessionOpenParams, AgentSessionRecord, AgentSessionState, AgentTurnState,
+    AgentUnregisterParams, AgentUnregisterResult, EventPayload,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use sheepcote_storage::{
@@ -615,7 +615,12 @@ impl AgentService {
             ));
         };
 
-        if let Some(ov) = self.session_turns.lock().unwrap().get_mut(&closed.session_id) {
+        if let Some(ov) = self
+            .session_turns
+            .lock()
+            .unwrap()
+            .get_mut(&closed.session_id)
+        {
             ov.active_turn_id = None;
             ov.active_turn_state = None;
         }

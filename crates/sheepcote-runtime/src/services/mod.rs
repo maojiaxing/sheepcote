@@ -11,6 +11,39 @@ pub mod system;
 pub mod terminal;
 
 use base64::Engine;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+/// Shared 60-second sliding-window rate limiter used by Hub RPC and Inbox services.
+#[derive(Default)]
+pub struct SlidingWindowRateLimiter {
+    windows: HashMap<String, VecDeque<Instant>>,
+}
+
+impl SlidingWindowRateLimiter {
+    /// Records one event for `key` if under `limit_per_min` (`0` = unlimited),
+    /// otherwise returns `Err(retry_after_ms)`.
+    pub fn check_and_record(&mut self, key: &str, limit_per_min: u32) -> Result<(), u64> {
+        if limit_per_min == 0 {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        let q = self.windows.entry(key.to_string()).or_default();
+        while q.front().is_some_and(|&t| t <= cutoff) {
+            q.pop_front();
+        }
+        if q.len() as u32 >= limit_per_min {
+            let oldest = q.front().copied().unwrap_or(now);
+            let wait = Duration::from_secs(60)
+                .saturating_sub(now.saturating_duration_since(oldest))
+                .as_millis() as u64;
+            return Err(wait.max(100));
+        }
+        q.push_back(now);
+        Ok(())
+    }
+}
 
 /// Encodes a simple pagination cursor (last returned ID) as URL-safe base64.
 pub fn encode_cursor(last_key: &str) -> String {
@@ -51,4 +84,18 @@ where
         None
     };
     (filtered, next_cursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sliding_window_rate_limiter_enforces_limit_and_zero_unlimited() {
+        let mut rl = SlidingWindowRateLimiter::default();
+        assert!(rl.check_and_record("k", 0).is_ok());
+        assert!(rl.check_and_record("k", 2).is_ok());
+        assert!(rl.check_and_record("k", 2).is_ok());
+        assert!(rl.check_and_record("k", 2).is_err());
+    }
 }
