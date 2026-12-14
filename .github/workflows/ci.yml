@@ -3,8 +3,20 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE*'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE*'
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,32 +24,8 @@ env:
   ZIG_VERSION: "0.15.2"
 
 jobs:
-  lint-and-schema:
-    name: Format, Clippy & OpenRPC Schema Guard
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
-      - uses: actions/cache@v5
-        with:
-          path: ${{ runner.temp }}/zig-global-cache
-          key: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
-      - env:
-          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo check --package sheepcote-proto --no-default-features
-      - run: cargo test --package sheepcote-proto --test schema_guard
-
   test-matrix:
-    name: Build, Audit & Test (${{ matrix.os }})
+    name: Build, Lint, Audit & Test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -46,15 +34,19 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: ${{ matrix.os == 'ubuntu-latest' && 'rustfmt, clippy' || '' }}
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
       - uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/zig-global-cache
-          key: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-
+          key: ci-${{ matrix.os }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ci-${{ matrix.os }}-zig-${{ env.ZIG_VERSION }}-
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-test-${{ matrix.os }}
 
       - name: Enable Git longpaths on Windows
         if: runner.os == 'Windows'
@@ -64,28 +56,40 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Release Build
+      - name: Format, Clippy & OpenRPC Schema Guard (Linux)
+        if: matrix.os == 'ubuntu-latest'
         env:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
-        run: cargo build --workspace --release
+        run: |
+          cargo fmt --all -- --check
+          cargo check --package sheepcote-proto --no-default-features --locked
+          cargo test --package sheepcote-proto --test schema_guard --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build Binary (reused by audit & integration tests)
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+        run: cargo build --bin sheepcote --locked
 
       - name: Dynamic Link Audit (Linux)
         if: runner.os == 'Linux'
         run: |
-          ldd target/release/sheepcote
-          ! ldd target/release/sheepcote | grep -vE 'linux-vdso|libc\.so|libm\.so|libgcc_s\.so|ld-linux|libdl\.so|libpthread\.so|librt\.so|statically linked'
+          ldd target/debug/sheepcote
+          ! ldd target/debug/sheepcote | grep -vE 'linux-vdso|libc\.so|libm\.so|libgcc_s\.so|ld-linux|libdl\.so|libpthread\.so|librt\.so|statically linked'
 
       - name: Dynamic Link Audit (macOS)
         if: runner.os == 'macOS'
         run: |
-          otool -L target/release/sheepcote
-          ! otool -L target/release/sheepcote | tail -n +2 | grep -vE '/usr/lib/libSystem|/System/Library/Frameworks|/usr/lib/libobjc|/usr/lib/libiconv'
+          otool -L target/debug/sheepcote
+          ! otool -L target/debug/sheepcote | tail -n +2 | grep -vE '/usr/lib/libSystem|/System/Library/Frameworks|/usr/lib/libobjc|/usr/lib/libiconv'
 
       - name: Dynamic Link Audit (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $deps = dumpbin /dependents target\release\sheepcote.exe
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $deps = dumpbin /dependents target\debug\sheepcote.exe
           $deps
           if ($deps -match '(?i)(ghostty-vt\.dll|libgcc|libstdc\+\+|libwinpthread|zig)') {
             Write-Error "Unexpected third-party runtime DLL dependency detected!"
@@ -97,26 +101,21 @@ jobs:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: cargo test --workspace --lib
+        run: cargo test --workspace --lib --locked
 
-      - name: Storage Resilience & Stage 1 Benchmark
+      - name: Storage Resilience Tests
         env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: |
-          cargo test --package sheepcote-storage --test storage_resilience
-          cargo bench --package sheepcote-storage --bench group_commit
+        run: cargo test --package sheepcote-storage --test storage_resilience --locked
 
       - name: Stage 2 & 3 Integration Tests
         env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: |
-          cargo test --test parity_stage2_stub -- --nocapture
-          cargo test --test parity_suite -- --nocapture
-          cargo test --test herdr_compat
-          cargo test --test backpressure_relay
-          cargo test --test holder_recovery
+        run: cargo test --locked --test parity_stage2_stub --test parity_suite --test herdr_compat --test backpressure_relay --test holder_recovery
 
   musl-static-audit:
     name: Linux musl Static Build Audit
@@ -134,14 +133,18 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/zig-global-cache
-          key: ${{ runner.os }}-musl-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-musl-zig-${{ env.ZIG_VERSION }}-
+          key: ci-musl-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ci-musl-zig-${{ env.ZIG_VERSION }}-
       - uses: Swatinem/rust-cache@v2
-      - name: Build static musl binary
+        with:
+          key: ci-musl
+      - name: Build static musl binary (fast non-LTO audit)
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
-        run: cargo build --release --target x86_64-unknown-linux-musl
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo build --release --locked --bin sheepcote --target x86_64-unknown-linux-musl
       - name: Assert no NEEDED dynamic entries
         run: |
           file target/x86_64-unknown-linux-musl/release/sheepcote
@@ -149,6 +152,7 @@ jobs:
 
   coverage:
     name: Coverage Report (>= 60% lines)
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -162,9 +166,11 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/zig-global-cache
-          key: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-
+          key: ci-coverage-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ci-coverage-zig-${{ env.ZIG_VERSION }}-
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-coverage
       - env:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
         run: |
