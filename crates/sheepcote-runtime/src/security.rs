@@ -440,7 +440,11 @@ impl WorkerLocalSandbox {
 
     pub(crate) fn default_cwd_with_home(&self, home: Option<&Path>) -> Option<PathBuf> {
         if let Some(home_dir) = home {
-            if let Some(home_str) = home_dir.to_str().filter(|s| !s.is_empty()) {
+            // Canonicalize before validate_path so Windows 8.3 short aliases in USERPROFILE/TEMP
+            // (e.g. `C:\Users\RUNNER~1`) resolve to their real long path before validation.
+            let home_canon =
+                dunce::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
+            if let Some(home_str) = home_canon.to_str().filter(|s| !s.is_empty()) {
                 if let Ok(resolved) = self.validate_path(home_str, false) {
                     if resolved.is_dir() {
                         return Some(resolved);

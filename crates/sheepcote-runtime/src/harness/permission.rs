@@ -453,8 +453,9 @@ mod tests {
     #[tokio::test]
     async fn sandbox_guard_denies_out_of_root_and_readonly_writes() {
         let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let sb = Arc::new(RwLock::new(WorkerLocalSandbox::new(
-            vec![dir.path().to_path_buf()],
+            vec![root.clone()],
             vec![],
             vec![],
         )));
@@ -505,7 +506,7 @@ mod tests {
             refused.clone(),
             None,
         );
-        let inside = dir.path().join("file.txt");
+        let inside = root.join("file.txt");
         let dec2 = ro_broker
             .decide(
                 PermissionPrompt {
@@ -530,11 +531,12 @@ mod tests {
     async fn hybrid_auto_allows_only_narrow_read_search_and_interactive_supports_option_id_and_remember(
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let inside = dir.path().join("hello.rs");
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let inside = root.join("hello.rs");
         std::fs::write(&inside, "fn main() {}").unwrap();
 
         let sb = Arc::new(RwLock::new(WorkerLocalSandbox::new(
-            vec![dir.path().to_path_buf()],
+            vec![root],
             vec![],
             vec![],
         )));

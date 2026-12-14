@@ -95,14 +95,22 @@ jobs:
       - name: Unit Tests
         env:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo test --workspace --lib
 
       - name: Storage Resilience & Stage 1 Benchmark
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           cargo test --package sheepcote-storage --test storage_resilience
           cargo bench --package sheepcote-storage --bench group_commit
 
       - name: Stage 2 & 3 Integration Tests
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           cargo test --test parity_stage2_stub -- --nocapture
           cargo test --test parity_suite -- --nocapture
