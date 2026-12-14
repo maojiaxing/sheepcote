@@ -51,6 +51,12 @@ struct SendHandle(HANDLE);
 unsafe impl Send for SendHandle {}
 unsafe impl Sync for SendHandle {}
 
+impl SendHandle {
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
 struct SendHpcon(HPCON);
 unsafe impl Send for SendHpcon {}
 unsafe impl Sync for SendHpcon {}
@@ -247,7 +253,7 @@ impl WindowsPtySession {
                     let mut read_bytes: u32 = 0;
                     let ok = unsafe {
                         ReadFile(
-                            out_h.0,
+                            out_h.raw(),
                             buf.as_mut_ptr(),
                             buf.len() as u32,
                             &mut read_bytes,
@@ -267,7 +273,7 @@ impl WindowsPtySession {
                     });
                 }
                 unsafe {
-                    CloseHandle(out_h.0);
+                    CloseHandle(out_h.raw());
                 }
             })?;
 
@@ -279,12 +285,12 @@ impl WindowsPtySession {
             .name(format!("conpty-wait-{tid_w}"))
             .spawn(move || {
                 unsafe {
-                    WaitForSingleObject(proc_h.0, INFINITE);
+                    WaitForSingleObject(proc_h.raw(), INFINITE);
                 }
                 let mut code: u32 = 0;
-                let ok = unsafe { GetExitCodeProcess(proc_h.0, &mut code) };
+                let ok = unsafe { GetExitCodeProcess(proc_h.raw(), &mut code) };
                 unsafe {
-                    CloseHandle(proc_h.0);
+                    CloseHandle(proc_h.raw());
                 }
                 exited_w.store(true, Ordering::Release);
                 let _ = event_tx.send(PtyEvent::Exited {
