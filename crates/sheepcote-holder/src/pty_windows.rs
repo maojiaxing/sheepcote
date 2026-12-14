@@ -32,7 +32,7 @@ use windows_sys::Win32::System::Threading::{
     InitializeProcThreadAttributeList, ResumeThread, UpdateProcThreadAttribute,
     WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 #[derive(Debug, Clone)]
@@ -166,6 +166,12 @@ impl WindowsPtySession {
 
         let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        // Prevent the ConPTY child from inheriting the daemonized holder's redirected NUL stdio
+        // handles (which would cause shells like `cmd.exe` to read immediate EOF and exit).
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+        si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+        si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
         si.lpAttributeList = attr_list;
 
         let cmdline = quote_windows_cmdline(argv);
@@ -489,19 +495,21 @@ fn build_windows_env_block(
     extra: &BTreeMap<String, String>,
     strip_prefixes: &[String],
 ) -> Vec<u16> {
-    let mut merged = BTreeMap::new();
+    // Windows environment variable names are case-insensitive and `CreateProcessW` expects
+    // deduplicated, case-insensitively sorted entries.
+    let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (k, v) in std::env::vars() {
         if !is_stripped(&k, strip_prefixes) {
-            merged.insert(k, v);
+            merged.insert(k.to_ascii_uppercase(), (k, v));
         }
     }
     for (k, v) in extra {
         if !is_stripped(k, strip_prefixes) {
-            merged.insert(k.clone(), v.clone());
+            merged.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
         }
     }
     let mut wide = Vec::new();
-    for (k, v) in merged {
+    for (_upper, (k, v)) in merged {
         let entry = format!("{k}={v}");
         wide.extend(entry.encode_utf16());
         wide.push(0);
