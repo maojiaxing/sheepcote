@@ -1,6 +1,8 @@
 //! Stage 3 PTY holder survival, StreamGap redraw, Hub restart ownership preservation,
 //! and complete process-tree termination tests (`holder_recovery`).
 
+#![cfg(unix)]
+
 mod common;
 
 use serde_json::json;

@@ -97,6 +97,7 @@ pub struct AcpConn {
     closed: Arc<AtomicBool>,
     child_pid: Option<u32>,
     #[cfg(windows)]
+    #[allow(dead_code)]
     job_handle: Option<WindowsJobGuard>,
     child: Arc<tokio::sync::Mutex<Option<Child>>>,
 }

@@ -1,6 +1,8 @@
 //! End-to-end integration tests for the `herdr-core` compatible transport layer
 //! backed by a real `HubRuntime` (Standalone local worker) + `serve_herdr`.
 
+#![cfg(unix)]
+
 use base64::Engine;
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};

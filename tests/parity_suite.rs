@@ -331,7 +331,12 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         WorkerConfig {
             state_dir: worker_ssh_dir.path().to_path_buf(),
             machine_allowed_roots: vec![work_root.path().to_path_buf()],
-            allowed_exec_prefixes: vec![vec!["echo".into()], vec!["sh".into()], vec!["cat".into()]],
+            allowed_exec_prefixes: vec![
+                vec!["echo".into()],
+                vec!["sh".into()],
+                vec!["cat".into()],
+                vec!["cmd.exe".into()],
+            ],
             strip_env_prefixes: vec!["SHEEPCOTE_".into()],
             ..WorkerConfig::default()
         },
@@ -415,7 +420,12 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         WorkerConfig {
             state_dir: worker_ws_dir.path().to_path_buf(),
             machine_allowed_roots: vec![work_root.path().to_path_buf()],
-            allowed_exec_prefixes: vec![vec!["echo".into()], vec!["sh".into()], vec!["cat".into()]],
+            allowed_exec_prefixes: vec![
+                vec!["echo".into()],
+                vec!["sh".into()],
+                vec!["cat".into()],
+                vec!["cmd.exe".into()],
+            ],
             strip_env_prefixes: vec!["SHEEPCOTE_".into()],
             ..WorkerConfig::default()
         },
@@ -1046,10 +1056,14 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     assert!(ok_edit.error.is_none());
 
     // Terminal multi-user ownership isolation & human/blocked conflict avoidance
+    #[cfg(windows)]
+    let interactive_argv = json!(["cmd.exe"]);
+    #[cfg(not(windows))]
+    let interactive_argv = json!(["cat"]);
     let t_run = user_a_ssh
         .call_rpc(
             "terminal.run",
-            json!({ "machine": "worker-ssh", "argv": ["cat"] }),
+            json!({ "machine": "worker-ssh", "argv": interactive_argv }),
         )
         .await
         .unwrap();
