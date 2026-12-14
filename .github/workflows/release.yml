@@ -1,0 +1,305 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag label for dry-run build artifacts (leave empty for dev-<sha>)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  ZIG_VERSION: "0.15.2"
+  ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+
+jobs:
+  verify:
+    name: Verify Tag, Format & Schema
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_tag_push: ${{ steps.meta.outputs.is_tag_push }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release metadata & verify Cargo version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VER=$(grep -m1 '^version = "' Cargo.toml | sed -E 's/^version = "([^"]+)"/\1/')
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            IS_TAG="true"
+            EXPECTED_TAG="v${CARGO_VER}"
+            if [[ "${TAG}" != "${EXPECTED_TAG}" ]]; then
+              echo "::error::Git tag '${TAG}' does not match Cargo.toml workspace version '${CARGO_VER}' (expected '${EXPECTED_TAG}')."
+              exit 1
+            fi
+          else
+            IS_TAG="false"
+            if [[ -n "${{ inputs.tag }}" ]]; then
+              TAG="${{ inputs.tag }}"
+            else
+              TAG="dev-${GITHUB_SHA::7}"
+            fi
+          fi
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRE="true"
+          else
+            IS_PRE="false"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "is_tag_push=${IS_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=${TAG}, cargo_version=${CARGO_VER}, prerelease=${IS_PRE}, is_tag_push=${IS_TAG}"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-verify
+      - run: cargo fmt --all -- --check
+      - run: cargo check --package sheepcote-proto --no-default-features --locked
+      - run: cargo test --package sheepcote-proto --test schema_guard --locked
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            musl: true
+            cc_env: CC_x86_64_unknown_linux_musl
+            export_schema: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            musl: true
+            cc_env: CC_aarch64_unknown_linux_musl
+            export_schema: false
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            musl: false
+            cc_env: ''
+            export_schema: false
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            musl: false
+            cc_env: ''
+            export_schema: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            musl: false
+            cc_env: ''
+            export_schema: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}
+          key: release-${{ matrix.target }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-${{ matrix.target }}-zig-${{ env.ZIG_VERSION }}-
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install musl-tools (Linux static musl)
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Configure MSVC on Windows
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build release binary (Linux musl)
+        if: matrix.musl
+        shell: bash
+        run: |
+          set -euo pipefail
+          export "${{ matrix.cc_env }}=musl-gcc"
+          cargo build --release --locked --bin sheepcote --target "${{ matrix.target }}"
+
+      - name: Build release binary (macOS / Windows)
+        if: ${{ !matrix.musl }}
+        run: cargo build --release --locked --bin sheepcote --target "${{ matrix.target }}"
+
+      - name: Static Link Audit (Linux musl)
+        if: matrix.musl
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/sheepcote"
+          file "$BIN"
+          ! readelf -d "$BIN" 2>/dev/null | grep '(NEEDED)'
+
+      - name: Dynamic Link Audit (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/sheepcote"
+          otool -L "$BIN"
+          ! otool -L "$BIN" | tail -n +2 | grep -vE '/usr/lib/libSystem|/System/Library/Frameworks|/usr/lib/libobjc|/usr/lib/libiconv'
+
+      - name: Dynamic Link Audit (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $bin = "target\${{ matrix.target }}\release\sheepcote.exe"
+          $deps = dumpbin /dependents $bin
+          $deps
+          if ($deps -match '(?i)(ghostty-vt\.dll|libgcc|libstdc\+\+|libwinpthread|zig)') {
+            Write-Error "Unexpected third-party runtime DLL dependency detected!"
+            exit 1
+          }
+
+      - name: Smoke Test Binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/sheepcote"
+          "$BIN" --version
+          "$BIN" --help >/dev/null
+          "$BIN" schema --namespace system | grep -q '"system.hello"'
+
+      - name: Smoke Test Binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $bin = "target\${{ matrix.target }}\release\sheepcote.exe"
+          & $bin --version
+          & $bin --help | Out-Null
+          $schema = & $bin schema --namespace system
+          if ($schema -notmatch '"system\.hello"') {
+            Write-Error "Schema smoke test failed!"
+            exit 1
+          }
+
+      - name: Package Archive (Unix tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.verify.outputs.tag }}"
+          STAGE="dist/sheepcote-${TAG}-${{ matrix.target }}"
+          ARCHIVE="sheepcote-${TAG}-${{ matrix.target }}.tar.gz"
+          mkdir -p "$STAGE" dist/out
+          cp "target/${{ matrix.target }}/release/sheepcote" "$STAGE/"
+          chmod +x "$STAGE/sheepcote"
+          cp sheepcote.example.toml "$STAGE/"
+          for doc in README.md LICENSE LICENSE-MIT LICENSE-APACHE; do
+            if [[ -f "$doc" ]]; then cp "$doc" "$STAGE/"; fi
+          done
+          tar -C dist -czf "dist/out/${ARCHIVE}" "sheepcote-${TAG}-${{ matrix.target }}"
+          if [[ "${{ matrix.export_schema }}" == "true" ]]; then
+            "target/${{ matrix.target }}/release/sheepcote" schema > "dist/out/sheepcote-${TAG}-openrpc.json"
+            cp schema/herdr.openrpc.json "dist/out/sheepcote-${TAG}-herdr.openrpc.json"
+          fi
+          (cd dist/out && if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          else
+            shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          fi)
+          ls -lh dist/out
+
+      - name: Package Archive (Windows zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.verify.outputs.tag }}"
+          $dirName = "sheepcote-$tag-${{ matrix.target }}"
+          $stage = "dist\$dirName"
+          $archive = "$dirName.zip"
+          New-Item -ItemType Directory -Force -Path $stage, "dist\out" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\sheepcote.exe" "$stage\"
+          Copy-Item "sheepcote.example.toml" "$stage\"
+          foreach ($doc in @("README.md", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE")) {
+            if (Test-Path $doc) { Copy-Item $doc "$stage\" }
+          }
+          Compress-Archive -Path $stage -DestinationPath "dist\out\$archive"
+          $hash = (Get-FileHash "dist\out\$archive" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive" | Out-File -Encoding ascii -NoNewline "dist\out\$archive.sha256"
+          "`n" | Out-File -Encoding ascii -Append -NoNewline "dist\out\$archive.sha256"
+          Get-ChildItem dist\out
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/out/*
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    if: needs.verify.outputs.is_tag_push == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name '*.sha256' ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+            | LC_ALL=C sort \
+            | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: sheepcote ${{ needs.verify.outputs.tag }}
+          draft: false
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/*

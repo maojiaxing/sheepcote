@@ -140,3 +140,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 [profile.dev.package.libghostty-vt-sys]
 opt-level = 3
 debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
