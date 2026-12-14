@@ -1234,7 +1234,10 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     );
     let dump_str = String::from_utf8(dump_out.stdout).unwrap();
     let dump_json: serde_json::Value = serde_json::from_str(&dump_str).unwrap();
-    assert_eq!(dump_json["schema_version"], 1);
+    assert_eq!(
+        dump_json["schema_version"],
+        sheepcote_storage::CURRENT_SCHEMA_VERSION
+    );
     assert!(
         !dump_str.contains(&sha256_hex(admin_token.as_bytes())),
         "offline db-dump leaked token_hash!"
