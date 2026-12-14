@@ -4,9 +4,7 @@
 use crate::harness::acp::codec::AcpConn;
 use crate::harness::acp::mapper::NegotiatedAgentInfo;
 use sha2::{Digest, Sha256};
-use sheepcote_proto::methods::{
-    AgentConfigOption, AgentModeState, AgentModelState, McpServerSpec,
-};
+use sheepcote_proto::methods::{AgentConfigOption, AgentModeState, AgentModelState, McpServerSpec};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -37,11 +35,7 @@ pub fn compute_launch_key(
     feed(&mut h, "profile_id", profile_id.as_bytes());
     feed(&mut h, "program", program.as_bytes());
     feed(&mut h, "binary_fp", binary_fp.as_bytes());
-    feed(
-        &mut h,
-        "cwd",
-        canonical_cwd.to_string_lossy().as_bytes(),
-    );
+    feed(&mut h, "cwd", canonical_cwd.to_string_lossy().as_bytes());
     for arg in resolved_args {
         feed(&mut h, "arg", arg.as_bytes());
     }
@@ -190,12 +184,7 @@ impl AcpPool {
     }
 
     /// Returns a healthy entry back to the idle pool or terminates it if tainted/retired.
-    pub async fn release(
-        &self,
-        entry: PooledAcpEntry,
-        checkout_generation: u64,
-        tainted: bool,
-    ) {
+    pub async fn release(&self, entry: PooledAcpEntry, checkout_generation: u64, tainted: bool) {
         let to_terminate = {
             let mut st = self.inner.lock().await;
             st.active_conns.remove(&entry.session_id);
@@ -240,8 +229,7 @@ impl AcpPool {
             let mut st = self.inner.lock().await;
             match st.idle_by_session.get(session_id) {
                 Some(e)
-                    if e.launch_key == launch_key
-                        && e.last_used.elapsed() >= self.idle_timeout =>
+                    if e.launch_key == launch_key && e.last_used.elapsed() >= self.idle_timeout =>
                 {
                     st.idle_by_session.remove(session_id)
                 }

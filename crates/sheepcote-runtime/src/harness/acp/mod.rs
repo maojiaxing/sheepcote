@@ -28,8 +28,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sheepcote_core::config::{AgentModelStrategy, AgentProfileConfig};
 use sheepcote_proto::methods::{
-    AgentHarnessCapabilities, AgentProfileInfo, AgentTurnPhase, AgentTurnStreamEvent,
-    McpServerSpec,
+    AgentHarnessCapabilities, AgentProfileInfo, AgentTurnPhase, AgentTurnStreamEvent, McpServerSpec,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -65,7 +64,10 @@ impl AcpHarness {
         cancel_grace_s: u64,
         max_image_bytes: usize,
     ) -> Self {
-        let idle_s = profile.idle_timeout_s.unwrap_or(default_idle_timeout_s).max(1);
+        let idle_s = profile
+            .idle_timeout_s
+            .unwrap_or(default_idle_timeout_s)
+            .max(1);
         Self {
             profile_id,
             profile,
@@ -100,7 +102,10 @@ impl AcpHarness {
         });
     }
 
-    async fn initialize_conn(&self, conn: &Arc<AcpConn>) -> Result<NegotiatedAgentInfo, HarnessError> {
+    async fn initialize_conn(
+        &self,
+        conn: &Arc<AcpConn>,
+    ) -> Result<NegotiatedAgentInfo, HarnessError> {
         let init_params = json!({
             "protocolVersion": 1,
             "clientCapabilities": {},
@@ -209,8 +214,8 @@ impl AcpHarness {
                             Ok(meta) if meta.len() as usize <= self.max_image_bytes => {
                                 match tokio::fs::read(path).await {
                                     Ok(bytes) => {
-                                        let b64 =
-                                            base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                        let b64 = base64::engine::general_purpose::STANDARD
+                                            .encode(&bytes);
                                         out.push(json!({
                                             "type": "image",
                                             "mimeType": inferred_mime,
@@ -423,7 +428,11 @@ impl AcpHarness {
 
         // 4) Arbitrary config_overrides
         for (k, v) in requested_overrides {
-            if entry.applied_options.config_overrides.get(k).map(String::as_str)
+            if entry
+                .applied_options
+                .config_overrides
+                .get(k)
+                .map(String::as_str)
                 == Some(v.as_str())
             {
                 continue;
@@ -460,10 +469,7 @@ impl AcpHarness {
 
 fn refresh_meta_from_config_response(entry: &mut PooledAcpEntry, res: &Value) {
     if let Some(arr) = res.get("configOptions").and_then(Value::as_array) {
-        let parsed: Vec<_> = arr
-            .iter()
-            .filter_map(mapper::parse_config_option)
-            .collect();
+        let parsed: Vec<_> = arr.iter().filter_map(mapper::parse_config_option).collect();
         if !parsed.is_empty() {
             entry.config_options = parsed;
         }
@@ -701,8 +707,7 @@ impl Harness for AcpHarness {
         };
 
         let meta = parse_session_meta(&val, None);
-        if meta.native_session_id.is_empty()
-            || meta.native_session_id == req.from_native_session_id
+        if meta.native_session_id.is_empty() || meta.native_session_id == req.from_native_session_id
         {
             self.pool.release(entry, gen, true).await;
             return Err(HarnessError::Protocol(
@@ -1029,7 +1034,9 @@ impl Harness for AcpHarness {
             entry.conn.clear_handlers();
             let _ = tokio::time::timeout(Duration::from_secs(1), ev_forwarder).await;
             self.pool.release(entry, gen, false).await;
-            return Err(HarnessError::Cancelled("turn cancelled before prompt dispatch".into()));
+            return Err(HarnessError::Cancelled(
+                "turn cancelled before prompt dispatch".into(),
+            ));
         }
 
         // Enable turn capture and enqueue `session/prompt` BEFORE entering `tokio::select!`

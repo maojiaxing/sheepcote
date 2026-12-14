@@ -21,8 +21,9 @@ use sheepcote_core::config::{AgentProfileConfig, WorkerConfig};
 use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind};
 use sheepcote_proto::methods::{
     AgentAccessLevel, AgentProfileListResult, AgentPromptBlock, AgentSessionCloseResult,
-    AgentTurnAttachResult, AgentTurnCancelResult, AgentTurnClientFrame, AgentTurnStartResult, AgentTurnState, AgentTurnStreamEnvelope, AgentTurnStreamEvent,
-    ApprovalMode, McpServerSpec, WorkerEvent,
+    AgentTurnAttachResult, AgentTurnCancelResult, AgentTurnClientFrame, AgentTurnStartResult,
+    AgentTurnState, AgentTurnStreamEnvelope, AgentTurnStreamEvent, ApprovalMode, McpServerSpec,
+    WorkerEvent,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use std::collections::{BTreeMap, HashMap};
@@ -250,14 +251,8 @@ impl HarnessManager {
     /// Synchronous shutdown invoked by `WorkerLifecycleGuard::shutdown_all`.
     pub fn shutdown_sync(&self) {
         // Cancel all active turns
-        let turns: Vec<Arc<ManagedTurn>> = self
-            .inner
-            .turns
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
+        let turns: Vec<Arc<ManagedTurn>> =
+            self.inner.turns.lock().unwrap().values().cloned().collect();
         for t in turns {
             t.cancel.cancel();
         }
@@ -272,14 +267,8 @@ impl HarnessManager {
 
     /// Async graceful shutdown for tests and controlled worker stop.
     pub async fn shutdown(&self) {
-        let turns: Vec<Arc<ManagedTurn>> = self
-            .inner
-            .turns
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
+        let turns: Vec<Arc<ManagedTurn>> =
+            self.inner.turns.lock().unwrap().values().cloned().collect();
         for t in turns {
             t.cancel.cancel();
         }
@@ -348,7 +337,10 @@ impl HarnessManager {
             .collect()
     }
 
-    fn get_profile(&self, profile_id: &str) -> Result<(AgentProfileConfig, Arc<AcpHarness>), RpcError> {
+    fn get_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<(AgentProfileConfig, Arc<AcpHarness>), RpcError> {
         let profiles = self.inner.profiles.read().unwrap();
         let Some(p) = profiles.get(profile_id) else {
             return Err(RpcError::from_kind(
@@ -917,7 +909,10 @@ impl HarnessManager {
         .ok_or_else(|| {
             RpcError::from_kind(
                 ErrorKind::NotFound,
-                format!("turn `{}` not found on worker (may have expired)", params.turn_id),
+                format!(
+                    "turn `{}` not found on worker (may have expired)",
+                    params.turn_id
+                ),
             )
         })?;
 
@@ -1025,8 +1020,9 @@ impl HarnessManager {
                 if !sent_pending_repush {
                     sent_pending_repush = true;
                     for pending_ev in turn_clone.pending_perms.pending_events() {
-                        if let AgentTurnStreamEvent::PermissionRequested { ref request_id, .. } =
-                            pending_ev
+                        if let AgentTurnStreamEvent::PermissionRequested {
+                            ref request_id, ..
+                        } = pending_ev
                         {
                             if !replayed_perm_ids.contains(request_id) {
                                 let env = AgentTurnStreamEnvelope {
@@ -1034,13 +1030,8 @@ impl HarnessManager {
                                     timestamp_ms: now_unix_ms(),
                                     event: pending_ev,
                                 };
-                                if !send_envelope_with_stall_timeout(
-                                    &sess,
-                                    ch,
-                                    &env,
-                                    stall_timeout,
-                                )
-                                .await
+                                if !send_envelope_with_stall_timeout(&sess, ch, &env, stall_timeout)
+                                    .await
                                 {
                                     stalled = true;
                                     break;
@@ -1191,22 +1182,16 @@ impl HarnessManager {
     ) -> Result<TurnOutcome, RpcError> {
         let (profile, harness) = self.get_profile(profile_id)?;
         let (resolved_cwd, extra_dirs, resolved_prompt, effective_access, env, mcp_servers) = self
-            .validate_and_resolve_context(
-                &profile,
-                cwd,
-                &[],
-                &prompt,
-                profile.max_access,
-                &[],
-            )?;
+            .validate_and_resolve_context(&profile, cwd, &[], &prompt, profile.max_access, &[])?;
 
         let sess_lock = self.session_lock(&session_id);
         let _sess_guard = sess_lock.lock_owned().await;
 
         let sem = Arc::clone(&self.inner.concurrency_sem.read().unwrap());
-        let _sem_permit = sem.acquire_owned().await.map_err(|_| {
-            RpcError::from_kind(ErrorKind::Unavailable, "worker shutting down")
-        })?;
+        let _sem_permit = sem
+            .acquire_owned()
+            .await
+            .map_err(|_| RpcError::from_kind(ErrorKind::Unavailable, "worker shutting down"))?;
 
         let log = TurnEventLog::new(256 * 1024, 512, None);
         let sink = TurnEventLogSink::new(log, None);
@@ -1255,12 +1240,11 @@ impl HarnessManager {
             self.enforce_global_buffer_budget();
         } else if delta < 0 {
             let sub = (-delta) as usize;
-            let _ = self
-                .inner
-                .total_buffer_bytes
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(sub))
-                });
+            let _ = self.inner.total_buffer_bytes.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |cur| Some(cur.saturating_sub(sub)),
+            );
         }
     }
 
@@ -1282,7 +1266,9 @@ impl HarnessManager {
             map.values()
                 .filter_map(|t| {
                     let done_at = *t.completed_at.lock().unwrap();
-                    done_at.filter(|_| t.log.used_bytes() > 0).map(|at| (at, Arc::clone(t)))
+                    done_at
+                        .filter(|_| t.log.used_bytes() > 0)
+                        .map(|at| (at, Arc::clone(t)))
                 })
                 .collect()
         };
@@ -1297,7 +1283,8 @@ impl HarnessManager {
     }
 
     fn sweep_retained(&self) {
-        let retention = Duration::from_secs(self.inner.limits.read().unwrap().agent_turn_retention_s);
+        let retention =
+            Duration::from_secs(self.inner.limits.read().unwrap().agent_turn_retention_s);
         let now = Instant::now();
 
         {

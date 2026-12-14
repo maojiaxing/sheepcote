@@ -590,7 +590,10 @@ impl StorageHandle {
             .unwrap_or_default()
     }
 
-    pub fn get_agent_session(&self, session_id: &str) -> Result<Option<AgentSessionRecord>, RpcError> {
+    pub fn get_agent_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<AgentSessionRecord>, RpcError> {
         let tx = self.begin_read()?;
         let table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
         let Some(v) = table.get(session_id).map_err(map_redb)? else {

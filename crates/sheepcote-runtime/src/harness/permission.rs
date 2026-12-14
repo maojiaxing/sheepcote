@@ -241,12 +241,15 @@ impl CompositePermissionBroker {
     }
 
     fn record_refused(&self, prompt: &PermissionPrompt, reason: String) {
-        self.refused_actions.lock().unwrap().push(AgentRefusedAction {
-            tool_call_id: prompt.tool_call_id.clone(),
-            title: prompt.title.clone(),
-            kind: prompt.kind.clone(),
-            reason,
-        });
+        self.refused_actions
+            .lock()
+            .unwrap()
+            .push(AgentRefusedAction {
+                tool_call_id: prompt.tool_call_id.clone(),
+                title: prompt.title.clone(),
+                kind: prompt.kind.clone(),
+                reason,
+            });
     }
 
     fn reject_decision(
@@ -342,11 +345,9 @@ impl CompositePermissionBroker {
         req_event: AgentTurnStreamEvent,
         cancel: CancellationToken,
     ) -> PermissionDecision {
-        let rx = self.pending.register(
-            prompt.request_id.clone(),
-            req_event,
-            prompt.options.clone(),
-        );
+        let rx =
+            self.pending
+                .register(prompt.request_id.clone(), req_event, prompt.options.clone());
         if let Some(ref cb) = self.on_state_change {
             cb(true);
         }
@@ -526,7 +527,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hybrid_auto_allows_only_narrow_read_search_and_interactive_supports_option_id_and_remember() {
+    async fn hybrid_auto_allows_only_narrow_read_search_and_interactive_supports_option_id_and_remember(
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let inside = dir.path().join("hello.rs");
         std::fs::write(&inside, "fn main() {}").unwrap();

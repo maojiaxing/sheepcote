@@ -192,10 +192,7 @@ impl InboxBridge {
             .call_rpc("events.subscribe", json!({ "scopes": ["inbox"] }))
             .await
             .ok()?;
-        let ch = sub_resp
-            .result?
-            .get("channel")?
-            .as_u64()? as u32;
+        let ch = sub_resp.result?.get("channel")?.as_u64()? as u32;
 
         let mut rx = self.upstream.register_channel(ch, 64);
         let sess = self.upstream.clone();
@@ -311,7 +308,9 @@ impl InboxBridge {
         let exec_result = match prompt_result {
             Ok(prompt_blocks) => {
                 let (session_id, native_sid) = self.resolve_thread_binding(&msg.thread_id).await;
-                let cwd_str = resolved_cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
+                let cwd_str = resolved_cwd
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
                 self.harness
                     .run_turn_direct(
                         &self.profile_id,
@@ -407,9 +406,7 @@ impl InboxBridge {
                 "cannot stage inbox attachments: no valid default_cwd in machine_allowed_roots"
                     .to_string()
             })?;
-            let staging_dir = base
-                .join(".sheepcote-inbox-staging")
-                .join(&msg.msg_id);
+            let staging_dir = base.join(".sheepcote-inbox-staging").join(&msg.msg_id);
             tokio::fs::create_dir_all(&staging_dir)
                 .await
                 .map_err(|e| format!("failed creating attachment staging dir: {e}"))?;

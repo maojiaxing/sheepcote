@@ -170,7 +170,8 @@ pub trait HarnessFilesystemBridge: Send + Sync {
 /// Phase 4 extension point for ACP `terminal/*` Host callbacks (MVP defaults to `None`).
 #[async_trait]
 pub trait HarnessTerminalBridge: Send + Sync {
-    async fn create_terminal(&self, command: &str, args: &[String]) -> Result<String, HarnessError>;
+    async fn create_terminal(&self, command: &str, args: &[String])
+        -> Result<String, HarnessError>;
     async fn kill_terminal(&self, terminal_id: &str) -> Result<(), HarnessError>;
 }
 

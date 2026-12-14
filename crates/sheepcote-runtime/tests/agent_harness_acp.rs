@@ -609,7 +609,10 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
         .find(|s| s.starts_with("pid="))
         .unwrap()
         .to_string();
-    assert_eq!(pid1, pid2, "ACP runtime model/effort/mode switch must reuse warm PID");
+    assert_eq!(
+        pid1, pid2,
+        "ACP runtime model/effort/mode switch must reuse warm PID"
+    );
     assert!(out2.final_text.contains("model=mock/model-b"));
     assert!(out2.final_text.contains("thought=high"));
     assert!(out2.final_text.contains("mode=fast"));
@@ -655,7 +658,10 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
         .unwrap();
     assert_eq!(out3.final_text.len(), 45_000);
     assert_eq!(out3.usage.as_ref().and_then(|u| u.context_used), Some(1234));
-    assert_eq!(out3.usage.as_ref().and_then(|u| u.context_size), Some(128_000));
+    assert_eq!(
+        out3.usage.as_ref().and_then(|u| u.context_size),
+        Some(128_000)
+    );
 
     let (_, evs3, _) = log3.read_after(0);
     let text_deltas: Vec<&str> = evs3
@@ -665,7 +671,10 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
             _ => None,
         })
         .collect();
-    assert!(text_deltas.len() >= 2, "45KB UTF-8 text must split into >= 2 frames");
+    assert!(
+        text_deltas.len() >= 2,
+        "45KB UTF-8 text must split into >= 2 frames"
+    );
     for td in &text_deltas {
         assert!(td.len() <= MAX_DELTA_CHUNK_BYTES);
     }
@@ -1022,15 +1031,26 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert_eq!(r.error.unwrap().kind(), ErrorKind::Forbidden);
 
     // `role = "node"` MUST be blocked from `agent.profile_list`, `agent.session_open`, `agent.turn_start`
-    for m in ["agent.profile_list", "agent.session_open", "agent.turn_start"] {
+    for m in [
+        "agent.profile_list",
+        "agent.session_open",
+        "agent.turn_start",
+    ] {
         let r = hub
             .dispatch(&node_ctx, RpcRequest::new(RpcId::Number(2), m, json!({})))
             .await;
-        assert_eq!(r.error.unwrap().kind(), ErrorKind::Forbidden, "node must be denied `{m}`");
+        assert_eq!(
+            r.error.unwrap().kind(),
+            ErrorKind::Forbidden,
+            "node must be denied `{m}`"
+        );
     }
     // But `role = "node"` IS allowed `agent.list`
     let r_node_list = hub
-        .dispatch(&node_ctx, RpcRequest::new(RpcId::Number(3), "agent.list", json!({})))
+        .dispatch(
+            &node_ctx,
+            RpcRequest::new(RpcId::Number(3), "agent.list", json!({})),
+        )
         .await;
     assert!(r_node_list.error.is_none());
 
@@ -1113,7 +1133,11 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
             ),
         )
         .await;
-    assert!(r_open.error.is_none(), "session_open failed: {:?}", r_open.error);
+    assert!(
+        r_open.error.is_none(),
+        "session_open failed: {:?}",
+        r_open.error
+    );
     let sess_rec: AgentSessionRecord = serde_json::from_value(r_open.result.unwrap()).unwrap();
     assert_eq!(sess_rec.machine_id, "local");
     assert_eq!(sess_rec.access, AgentAccessLevel::Workspace);
@@ -1161,7 +1185,10 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
             ),
         )
         .await;
-    assert_eq!(r_http_attach.error.unwrap().kind(), ErrorKind::UnsupportedMode);
+    assert_eq!(
+        r_http_attach.error.unwrap().kind(),
+        ErrorKind::UnsupportedMode
+    );
 
     // 3) Now attach local Worker with `mock` profile referencing `mcp_refs = ["ctx7"]`
     let mut profile = make_mock_profile(&script);
@@ -1185,7 +1212,10 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
 
     // 4) `agent.profile_list` returns `mock` for Alice, empty for Bob (`allowed_agent_profiles: Some([])`)
     let r_plist_alice = hub
-        .dispatch(&alice_ctx, RpcRequest::new(RpcId::Number(12), "agent.profile_list", json!({})))
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(RpcId::Number(12), "agent.profile_list", json!({})),
+        )
         .await;
     let plist_alice: AgentProfileListResult =
         serde_json::from_value(r_plist_alice.result.unwrap()).unwrap();
@@ -1194,7 +1224,10 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert_eq!(plist_alice.items[0].mcp_refs, vec!["ctx7"]);
 
     let r_plist_bob = hub
-        .dispatch(&bob_ctx, RpcRequest::new(RpcId::Number(13), "agent.profile_list", json!({})))
+        .dispatch(
+            &bob_ctx,
+            RpcRequest::new(RpcId::Number(13), "agent.profile_list", json!({})),
+        )
         .await;
     let plist_bob: AgentProfileListResult =
         serde_json::from_value(r_plist_bob.result.unwrap()).unwrap();
@@ -1217,7 +1250,11 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         )
         .await
         .unwrap();
-    assert!(start_resp.error.is_none(), "turn_start failed: {:?}", start_resp.error);
+    assert!(
+        start_resp.error.is_none(),
+        "turn_start failed: {:?}",
+        start_resp.error
+    );
     let started: AgentTurnStartResult = serde_json::from_value(start_resp.result.unwrap()).unwrap();
     assert_eq!(started.state, AgentTurnState::Running);
 
@@ -1257,14 +1294,20 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     // Refresh discovery via `agent.session_get` exposes `active_turn_id`!
     let got_active: AgentSessionRecord = serde_json::from_value(
         client1
-            .call_rpc("agent.session_get", json!({ "session_id": sess_rec.session_id }))
+            .call_rpc(
+                "agent.session_get",
+                json!({ "session_id": sess_rec.session_id }),
+            )
             .await
             .unwrap()
             .result
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(got_active.active_turn_id.as_deref(), Some(started.turn_id.as_str()));
+    assert_eq!(
+        got_active.active_turn_id.as_deref(),
+        Some(started.turn_id.as_str())
+    );
 
     // Attach client1 and wait for `PermissionRequested`
     let att1: AgentTurnAttachResult = serde_json::from_value(
@@ -1386,8 +1429,14 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
             break;
         }
     }
-    assert!(saw_warning, "malformed client frame must emit Warning without killing turn");
-    assert!(completed_text.contains("perm_result:opt_yes"), "got: {completed_text}");
+    assert!(
+        saw_warning,
+        "malformed client frame must emit Warning without killing turn"
+    );
+    assert!(
+        completed_text.contains("perm_result:opt_yes"),
+        "got: {completed_text}"
+    );
 
     // Wait briefly for Hub metadata write-back & relay teardown
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1400,7 +1449,10 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     // Verify Hub persisted `native_session_id` AND backfilled `cwd` from Worker `default_cwd()`!
     let updated_sess: AgentSessionRecord = serde_json::from_value(
         client1
-            .call_rpc("agent.session_get", json!({ "session_id": sess_rec.session_id }))
+            .call_rpc(
+                "agent.session_get",
+                json!({ "session_id": sess_rec.session_id }),
+            )
             .await
             .unwrap()
             .result
@@ -1410,7 +1462,10 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert!(updated_sess.native_session_id.is_some());
     assert!(updated_sess.cwd.is_some());
     assert!(updated_sess.active_turn_id.is_none());
-    assert_eq!(updated_sess.last_turn_id.as_deref(), Some(started.turn_id.as_str()));
+    assert_eq!(
+        updated_sess.last_turn_id.as_deref(),
+        Some(started.turn_id.as_str())
+    );
 
     // Verify Alice saw AgentSessionChanged/AgentTurnStateChanged, while Bob saw ZERO of Alice's events!
     let mut alice_saw_agent_ev = false;
@@ -1422,7 +1477,10 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
             alice_saw_agent_ev = true;
         }
     }
-    assert!(alice_saw_agent_ev, "owner Alice must receive AgentSession/Turn events");
+    assert!(
+        alice_saw_agent_ev,
+        "owner Alice must receive AgentSession/Turn events"
+    );
     let mut bob_saw_alice_ev = false;
     while let Ok(ev) = bob_events.try_recv() {
         if matches!(
@@ -1432,7 +1490,10 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
             bob_saw_alice_ev = true;
         }
     }
-    assert!(!bob_saw_alice_ev, "non-owner Bob must NOT receive Alice's agent events");
+    assert!(
+        !bob_saw_alice_ev,
+        "non-owner Bob must NOT receive Alice's agent events"
+    );
 
     // 6) `agent.session_fork` end-to-end with idempotency
     let fork_r = client1
@@ -1445,18 +1506,27 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         )
         .await
         .unwrap();
-    assert!(fork_r.error.is_none(), "session_fork failed: {:?}", fork_r.error);
+    assert!(
+        fork_r.error.is_none(),
+        "session_fork failed: {:?}",
+        fork_r.error
+    );
     let forked_sess: AgentSessionRecord = serde_json::from_value(fork_r.result.unwrap()).unwrap();
     assert_ne!(forked_sess.session_id, sess_rec.session_id);
     assert_eq!(
         forked_sess.forked_from_session_id.as_deref(),
         Some(sess_rec.session_id.as_str())
     );
-    assert_ne!(forked_sess.native_session_id, updated_sess.native_session_id);
+    assert_ne!(
+        forked_sess.native_session_id,
+        updated_sess.native_session_id
+    );
 
     // 7) Worker reconnect reconciliation: brief disconnect preserves live turn, restart clears stale turn
-    hub.agents.record_turn_started("local", &sess_rec.session_id, "agt_live");
-    hub.agents.reconcile_machine_active_turns("local", &["agt_live".into()]);
+    hub.agents
+        .record_turn_started("local", &sess_rec.session_id, "agt_live");
+    hub.agents
+        .reconcile_machine_active_turns("local", &["agt_live".into()]);
     let check_live = hub
         .agents
         .session_get(
@@ -1582,7 +1652,10 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     for _ in 0..40 {
         let cur: AgentSessionRecord = serde_json::from_value(
             client1
-                .call_rpc("agent.session_get", json!({ "session_id": via_open.session_id }))
+                .call_rpc(
+                    "agent.session_get",
+                    json!({ "session_id": via_open.session_id }),
+                )
                 .await
                 .unwrap()
                 .result
@@ -1596,11 +1669,17 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(via_synced, "--via event bridge must write back native_session_id, cwd, and terminal turn state");
+    assert!(
+        via_synced,
+        "--via event bridge must write back native_session_id, cwd, and terminal turn state"
+    );
 
     // 9) Close session cleans up both Hub state and Worker pool
     let close_r = client1
-        .call_rpc("agent.session_close", json!({ "session_id": sess_rec.session_id }))
+        .call_rpc(
+            "agent.session_close",
+            json!({ "session_id": sess_rec.session_id }),
+        )
         .await
         .unwrap();
     assert!(close_r.error.is_none());
@@ -1721,7 +1800,11 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
             ),
         )
         .await;
-    assert!(send_r.error.is_none(), "inbox.send failed: {:?}", send_r.error);
+    assert!(
+        send_r.error.is_none(),
+        "inbox.send failed: {:?}",
+        send_r.error
+    );
     let send_val = send_r.result.unwrap();
     let msg_id = send_val["deliveries"][0]["msg_id"]
         .as_str()
@@ -1749,7 +1832,10 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
         .as_str()
         .unwrap();
     assert!(reply_text.contains("review attachment"));
-    assert!(reply_text.contains("spec.txt"), "attachment must be staged and passed: {reply_text}");
+    assert!(
+        reply_text.contains("spec.txt"),
+        "attachment must be staged and passed: {reply_text}"
+    );
     let first_nsid = done.reply_payload.as_ref().unwrap()["native_session_id"]
         .as_str()
         .unwrap()
@@ -1772,7 +1858,10 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
         .await
         .result
         .unwrap();
-    let msg2_id = send2["deliveries"][0]["msg_id"].as_str().unwrap().to_string();
+    let msg2_id = send2["deliveries"][0]["msg_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let mut done2: Option<InboxMessage> = None;
     for _ in 0..60 {
         let g = hub
@@ -1811,7 +1900,10 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
         .await
         .result
         .unwrap();
-    let msg3_id = send3["deliveries"][0]["msg_id"].as_str().unwrap().to_string();
+    let msg3_id = send3["deliveries"][0]["msg_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Wait until InboxBridge acks `msg3_id`
     for _ in 0..40 {
@@ -1856,7 +1948,10 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(terminated, "mid-turn inbox.cancel must terminate active ACP turn");
+    assert!(
+        terminated,
+        "mid-turn inbox.cancel must terminate active ACP turn"
+    );
 
     hub.shutdown();
 }
@@ -1897,7 +1992,10 @@ async fn real_pi_acp_process_integration() {
 
     // 1) Lightweight probe without `--version` reports available=true
     let p0 = harness.probe().await;
-    assert!(p0.available, "pi-acp binary should be detected as available");
+    assert!(
+        p0.available,
+        "pi-acp binary should be detected as available"
+    );
     assert_eq!(p0.preset.as_deref(), Some("pi"));
 
     // 2) Call `fork_session` directly -> triggers real `initialize` handshake with `pi-acp`,
@@ -1927,9 +2025,18 @@ async fn real_pi_acp_process_integration() {
         "real pi-acp version must be backfilled after initialize"
     );
     assert!(p1.capabilities.supports_load, "pi-acp supports loadSession");
-    assert!(!p1.capabilities.supports_fork, "pi-acp@0.0.35 does not declare fork");
-    assert!(p1.capabilities.supports_image_prompt, "pi-acp supports image prompts");
-    assert!(!p1.capabilities.supports_http_mcp, "pi-acp does not declare http MCP");
+    assert!(
+        !p1.capabilities.supports_fork,
+        "pi-acp@0.0.35 does not declare fork"
+    );
+    assert!(
+        p1.capabilities.supports_image_prompt,
+        "pi-acp supports image prompts"
+    );
+    assert!(
+        !p1.capabilities.supports_http_mcp,
+        "pi-acp does not declare http MCP"
+    );
 
     // 3) Shutdown cleanly reaps process group with zero leaked processes
     harness.shutdown().await;
@@ -1938,7 +2045,7 @@ async fn real_pi_acp_process_integration() {
 
 #[tokio::test]
 async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
-    use sheepcote_runtime::harness::{WorkerTurnStartParams};
+    use sheepcote_runtime::harness::WorkerTurnStartParams;
     use sheepcote_runtime::HarnessManager;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2035,7 +2142,9 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             native_session_id: None,
             cwd: Some(workdir.to_string_lossy().into_owned()),
             extra_dirs: vec![],
-            prompt: vec![AgentPromptBlock::Text { text: "CMD:SLOW".into() }],
+            prompt: vec![AgentPromptBlock::Text {
+                text: "CMD:SLOW".into(),
+            }],
             model: None,
             effort: None,
             mode: None,
@@ -2066,7 +2175,9 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             native_session_id: None,
             cwd: Some(workdir.to_string_lossy().into_owned()),
             extra_dirs: vec![],
-            prompt: vec![AgentPromptBlock::Text { text: "CMD:SLOW".into() }],
+            prompt: vec![AgentPromptBlock::Text {
+                text: "CMD:SLOW".into(),
+            }],
             model: None,
             effort: None,
             mode: None,
@@ -2101,7 +2212,9 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             native_session_id: None,
             cwd: Some(workdir.to_string_lossy().into_owned()),
             extra_dirs: vec![],
-            prompt: vec![AgentPromptBlock::Text { text: "CMD:HUGE".into() }],
+            prompt: vec![AgentPromptBlock::Text {
+                text: "CMD:HUGE".into(),
+            }],
             model: None,
             effort: None,
             mode: None,

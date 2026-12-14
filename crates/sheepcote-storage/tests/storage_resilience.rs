@@ -454,9 +454,10 @@ async fn migration_backup_downgrade_refusal_compact_and_redacted_readonly_dump()
         let new_v = validate_and_migrate(&mut db, &db_path, CURRENT_SCHEMA_VERSION + 1).unwrap();
         assert_eq!(new_v, CURRENT_SCHEMA_VERSION + 1);
     }
-    let bak = dir
-        .path()
-        .join(format!("state.redb.pre-v{}.bak", CURRENT_SCHEMA_VERSION + 1));
+    let bak = dir.path().join(format!(
+        "state.redb.pre-v{}.bak",
+        CURRENT_SCHEMA_VERSION + 1
+    ));
     assert!(bak.exists(), "pre-migration backup must be created");
 
     // Offline dump works directly on the `.bak` cold snapshot too

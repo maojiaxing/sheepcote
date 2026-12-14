@@ -436,7 +436,11 @@ impl AcpEventMapper {
                         }
                     }
                     // Also check `_meta.piAcp.startupInfo` directly on the update object
-                    if update.get("_meta").and_then(|m| m.pointer("/piAcp/startupInfo")).is_some() {
+                    if update
+                        .get("_meta")
+                        .and_then(|m| m.pointer("/piAcp/startupInfo"))
+                        .is_some()
+                    {
                         self.banner_suppressed = true;
                         return Vec::new();
                     }
@@ -531,7 +535,8 @@ impl AcpEventMapper {
                         arr.iter()
                             .filter_map(|e| {
                                 let obj = e.as_object()?;
-                                let content = obj.get("content").and_then(Value::as_str)?.to_string();
+                                let content =
+                                    obj.get("content").and_then(Value::as_str)?.to_string();
                                 let priority = obj
                                     .get("priority")
                                     .and_then(Value::as_str)
@@ -598,7 +603,9 @@ impl AcpEventMapper {
     }
 
     fn merge_usage(&mut self, incoming: &AgentUsageInfo) {
-        let cur = self.latest_usage.get_or_insert_with(AgentUsageInfo::default);
+        let cur = self
+            .latest_usage
+            .get_or_insert_with(AgentUsageInfo::default);
         if incoming.input_tokens.is_some() {
             cur.input_tokens = incoming.input_tokens;
         }

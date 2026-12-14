@@ -1,9 +1,7 @@
 //! Shared `sheepcote.toml` configuration structures, defaults, and byte-size parser.
 
 use serde::{Deserialize, Deserializer, Serialize};
-use sheepcote_proto::methods::{
-    AgentAccessLevel, McpServerSpec, NamespaceAccess, PrincipalRecord,
-};
+use sheepcote_proto::methods::{AgentAccessLevel, McpServerSpec, NamespaceAccess, PrincipalRecord};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Once;
@@ -478,10 +476,7 @@ impl AgentProfileConfig {
                     )));
                 }
             };
-            let has_binary = self
-                .binary
-                .as_deref()
-                .is_some_and(|b| !b.trim().is_empty());
+            let has_binary = self.binary.as_deref().is_some_and(|b| !b.trim().is_empty());
             if (!known_preset || self.preset.as_deref() == Some("acp")) && !has_binary {
                 return Err(ConfigError::Validation(format!(
                     "worker.agent_profiles.{profile_id} requires `binary` when preset is unset or `acp`"
@@ -953,10 +948,10 @@ allow_from = ["role:admin", "role:member"]
             "[worker.agent_profiles.bad]\nkind = \"unknown\"\n"
         )
         .is_err());
-        assert!(SheepcoteConfig::from_toml_str(
-            "[worker.agent_profiles.no_bin]\nkind = \"acp\"\n"
-        )
-        .is_err());
+        assert!(
+            SheepcoteConfig::from_toml_str("[worker.agent_profiles.no_bin]\nkind = \"acp\"\n")
+                .is_err()
+        );
         assert!(SheepcoteConfig::from_toml_str(
             "[worker.agent_profiles.generic_no_bin]\nkind = \"acp\"\npreset = \"acp\"\n"
         )
@@ -969,10 +964,10 @@ allow_from = ["role:admin", "role:member"]
             "[worker]\nagent_turn_event_buffer = \"2MiB\"\nagent_total_event_buffer = \"1MiB\"\n"
         )
         .is_err());
-        assert!(SheepcoteConfig::from_toml_str(
-            "[worker]\nagent_turn_event_buffer = \"1KiB\"\n"
-        )
-        .is_err());
+        assert!(
+            SheepcoteConfig::from_toml_str("[worker]\nagent_turn_event_buffer = \"1KiB\"\n")
+                .is_err()
+        );
         assert!(SheepcoteConfig::from_toml_str(
             "[worker.agent_profiles.pi]\nkind = \"acp\"\npreset = \"pi\"\n[worker.agent_profiles.pi.inbox_bridge]\nenabled = true\n"
         )

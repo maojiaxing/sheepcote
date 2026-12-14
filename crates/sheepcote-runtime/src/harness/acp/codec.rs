@@ -37,8 +37,9 @@ pub type NotificationHandler = Arc<dyn Fn(InboundAgentNotification) + Send + Syn
 pub type RequestHandler = Arc<
     dyn Fn(
             InboundAgentRequest,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, (i32, String)>> + Send>>
-        + Send
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Value, (i32, String)>> + Send>,
+        > + Send
         + Sync,
 >;
 
@@ -55,10 +56,7 @@ struct StderrRing {
 
 impl StderrRing {
     fn new(secrets: Vec<String>) -> Self {
-        let filtered: Vec<String> = secrets
-            .into_iter()
-            .filter(|s| s.len() >= 6)
-            .collect();
+        let filtered: Vec<String> = secrets.into_iter().filter(|s| s.len() >= 6).collect();
         Self {
             buf: VecDeque::with_capacity(4096),
             secrets: filtered,
@@ -156,9 +154,10 @@ impl AcpConn {
         #[cfg(windows)]
         let job_handle = attach_windows_kill_on_close_job(&child);
 
-        let mut stdin = child.stdin.take().ok_or_else(|| {
-            HarnessError::Internal("spawned ACP child missing stdin pipe".into())
-        })?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| HarnessError::Internal("spawned ACP child missing stdin pipe".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| {
             HarnessError::Internal("spawned ACP child missing stdout pipe".into())
         })?;
@@ -399,11 +398,7 @@ impl AcpConn {
     }
 
     /// Sends a JSON-RPC 2.0 request and awaits the matching response.
-    pub async fn request(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, (i32, String)> {
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, (i32, String)> {
         let rx = self.send_request(method, params).await?;
         match rx.await {
             Ok(res) => res,
@@ -425,10 +420,9 @@ impl AcpConn {
         });
         let encoded =
             serde_json::to_string(&msg).map_err(|e| HarnessError::Internal(e.to_string()))?;
-        self.write_tx
-            .send(encoded)
-            .await
-            .map_err(|_| HarnessError::Unavailable("failed writing notification to ACP stdin".into()))
+        self.write_tx.send(encoded).await.map_err(|_| {
+            HarnessError::Unavailable("failed writing notification to ACP stdin".into())
+        })
     }
 
     /// Terminates the ACP process tree cleanly:

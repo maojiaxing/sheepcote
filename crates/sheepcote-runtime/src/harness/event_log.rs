@@ -247,8 +247,7 @@ impl TurnEventLog {
                 let approx = estimate_event_bytes(&ev);
 
                 // Under buffer pressure (> 75% bytes or > 75% entries), coalesce adjacent text/thought deltas at tail.
-                let under_pressure = st.used_bytes.saturating_add(approx)
-                    > (st.max_bytes * 3) / 4
+                let under_pressure = st.used_bytes.saturating_add(approx) > (st.max_bytes * 3) / 4
                     || st.entries.len() + 1 > (st.max_entries * 3) / 4;
 
                 if under_pressure {
@@ -404,10 +403,7 @@ pub struct TurnEventLogSink {
 }
 
 impl TurnEventLogSink {
-    pub fn new(
-        log: Arc<TurnEventLog>,
-        on_bound: Option<SessionBoundCallback>,
-    ) -> Arc<Self> {
+    pub fn new(log: Arc<TurnEventLog>, on_bound: Option<SessionBoundCallback>) -> Arc<Self> {
         Arc::new(Self { log, on_bound })
     }
 }
@@ -467,7 +463,10 @@ mod tests {
         }
 
         let (truncated, events, _) = log.read_after(0);
-        assert!(truncated.is_some(), "overflow must report dropped_before_seq");
+        assert!(
+            truncated.is_some(),
+            "overflow must report dropped_before_seq"
+        );
         assert!(
             events
                 .iter()
