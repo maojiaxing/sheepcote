@@ -168,12 +168,12 @@ jobs:
       - env:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
         run: |
-          cargo llvm-cov --no-report \
+          cargo llvm-cov \
             --package sheepcote-proto \
             --package sheepcote-storage \
-            --package sheepcote-runtime
-          cargo llvm-cov report --lcov --output-path lcov.info
-          cargo llvm-cov report --summary-only --fail-under-lines 60
+            --package sheepcote-runtime \
+            --summary-only \
+            --fail-under-lines 60
 
   cross-os-matrix:
     name: Cross-OS Parity (Windows Hub <-> Linux Worker)
