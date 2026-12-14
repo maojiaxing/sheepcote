@@ -28,7 +28,7 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       is_tag_push: ${{ steps.meta.outputs.is_tag_push }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Resolve release metadata & verify Cargo version
         id: meta
@@ -104,7 +104,7 @@ jobs:
             musl: false
             cc_env: ''
             export_schema: false
-          - os: windows-latest
+          - os: windows-2022
             target: x86_64-pc-windows-msvc
             archive: zip
             musl: false
@@ -112,7 +112,7 @@ jobs:
             export_schema: false
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -122,7 +122,7 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/zig-global-cache
           key: release-${{ matrix.os }}-${{ matrix.target }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
@@ -267,7 +267,7 @@ jobs:
           Get-ChildItem dist\out
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: release-${{ matrix.target }}
           path: dist/out/*
@@ -283,7 +283,7 @@ jobs:
       contents: write
     steps:
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: release-assets
           merge-multiple: true
