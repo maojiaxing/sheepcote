@@ -56,6 +56,10 @@ jobs:
           restore-keys: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-
       - uses: Swatinem/rust-cache@v2
 
+      - name: Enable Git longpaths on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+
       - name: Configure MSVC on Windows
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1

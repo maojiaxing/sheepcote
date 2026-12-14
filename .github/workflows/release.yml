@@ -138,6 +138,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
 
+      - name: Enable Git longpaths on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+
       - name: Configure MSVC on Windows
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -209,7 +213,7 @@ jobs:
           $bin = "target\${{ matrix.target }}\release\sheepcote.exe"
           & $bin --version
           & $bin --help | Out-Null
-          $schema = & $bin schema --namespace system
+          $schema = (& $bin schema --namespace system) -join "`n"
           if ($schema -notmatch '"system\.hello"') {
             Write-Error "Schema smoke test failed!"
             exit 1
