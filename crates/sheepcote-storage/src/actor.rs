@@ -386,9 +386,9 @@ impl StorageHandle {
         std::fs::create_dir_all(state_dir.join("staging"))?;
 
         let db_path = state_dir.join("state.redb");
-        let mut db = Database::create(&db_path)
+        let db = Database::create(&db_path)
             .with_context(|| format!("failed to open redb at {}", db_path.display()))?;
-        validate_and_migrate_default(&mut db, &db_path)?;
+        let (db, _version) = validate_and_migrate_default(db, &db_path)?;
 
         let db = Arc::new(db);
         let hot = Arc::new(RwLock::new(load_hot_indexes(&db)?));

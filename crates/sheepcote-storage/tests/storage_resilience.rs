@@ -450,8 +450,8 @@ async fn migration_backup_downgrade_refusal_compact_and_redacted_readonly_dump()
 
     // Forward migration creates `state.redb.pre-v{N+1}.bak`
     {
-        let mut db = redb::Database::open(&db_path).unwrap();
-        let new_v = validate_and_migrate(&mut db, &db_path, CURRENT_SCHEMA_VERSION + 1).unwrap();
+        let db = redb::Database::open(&db_path).unwrap();
+        let (_db, new_v) = validate_and_migrate(db, &db_path, CURRENT_SCHEMA_VERSION + 1).unwrap();
         assert_eq!(new_v, CURRENT_SCHEMA_VERSION + 1);
     }
     let bak = dir.path().join(format!(
@@ -494,8 +494,8 @@ async fn agent_sessions_v1_to_v2_migration_crud_guards_and_retention_purge() {
 
     // Simulate an existing v1 database before upgrading to v2.
     {
-        let mut db = redb::Database::create(&db_path).unwrap();
-        let v = validate_and_migrate(&mut db, &db_path, 1).unwrap();
+        let db = redb::Database::create(&db_path).unwrap();
+        let (_db, v) = validate_and_migrate(db, &db_path, 1).unwrap();
         assert_eq!(v, 1);
     }
 

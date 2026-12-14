@@ -58,15 +58,16 @@ impl From<redb::CommitError> for MigrationError {
 
 /// Validates and migrates `db` at `db_path` up to `target_version` (normally `CURRENT_SCHEMA_VERSION`).
 ///
-/// - Fresh DB: initializes all 18 tables and writes `target_version`.
+/// - Fresh DB: initializes all 19 tables and writes `target_version`.
 /// - `db_version > target_version`: refuses startup with `IncompatibleDowngrade`.
-/// - `db_version < target_version`: copies `db_path` to `<db_path>.pre-v{N+1}.bak` before migrating.
+/// - `db_version < target_version`: closes `db`, copies `db_path` to `<db_path>.pre-v{N+1}.bak`,
+///   and reopens `db` before migrating (releasing Windows mandatory file locks and quiescing state).
 pub fn validate_and_migrate(
-    db: &mut Database,
+    mut db: Database,
     db_path: &Path,
     target_version: u32,
-) -> Result<u32, MigrationError> {
-    let existing_version = read_schema_version(db)?;
+) -> Result<(Database, u32), MigrationError> {
+    let existing_version = read_schema_version(&db)?;
 
     match existing_version {
         None => {
@@ -77,13 +78,13 @@ pub fn validate_and_migrate(
                 meta.insert(SCHEMA_VERSION_KEY, target_version)?;
             }
             tx.commit()?;
-            Ok(target_version)
+            Ok((db, target_version))
         }
         Some(v) if v == target_version => {
             let tx = db.begin_write()?;
             ensure_all_tables(&tx)?;
             tx.commit()?;
-            Ok(v)
+            Ok((db, v))
         }
         Some(v) if v > target_version => Err(MigrationError::IncompatibleDowngrade {
             db_version: v,
@@ -103,12 +104,17 @@ pub fn validate_and_migrate(
                     .parent()
                     .unwrap_or_else(|| Path::new("."))
                     .join(&backup_name);
+                // Close the redb handle before copying so the file is quiesced and
+                // Windows mandatory file locks (ERROR_LOCK_VIOLATION / os error 33) are released.
+                drop(db);
                 std::fs::copy(db_path, &backup_path).map_err(|source| {
                     MigrationError::BackupFailed {
                         backup: backup_path.display().to_string(),
                         source,
                     }
                 })?;
+                db = Database::open(db_path)
+                    .map_err(|e| MigrationError::Redb(Box::new(redb::Error::from(e))))?;
 
                 let tx = db.begin_write()?;
                 ensure_all_tables(&tx)?;
@@ -120,15 +126,15 @@ pub fn validate_and_migrate(
                 tx.commit()?;
                 current = next;
             }
-            Ok(current)
+            Ok((db, current))
         }
     }
 }
 
 pub fn validate_and_migrate_default(
-    db: &mut Database,
+    db: Database,
     db_path: &Path,
-) -> Result<u32, MigrationError> {
+) -> Result<(Database, u32), MigrationError> {
     validate_and_migrate(db, db_path, CURRENT_SCHEMA_VERSION)
 }
 
