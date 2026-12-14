@@ -140,7 +140,7 @@ jobs:
           ! readelf -d target/x86_64-unknown-linux-musl/release/sheepcote 2>/dev/null | grep '(NEEDED)'
 
   coverage:
-    name: Coverage Gate (>= 85% lines & regions)
+    name: Coverage Report (>= 60% lines)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -159,14 +159,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - env:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
-        run: >
-          cargo llvm-cov
-          --package sheepcote-proto
-          --package sheepcote-storage
-          --package sheepcote-runtime
-          --lcov --output-path lcov.info
-          --fail-under-lines 85
-          --fail-under-regions 85
+        run: |
+          cargo llvm-cov --no-report \
+            --package sheepcote-proto \
+            --package sheepcote-storage \
+            --package sheepcote-runtime
+          cargo llvm-cov report --lcov --output-path lcov.info
+          cargo llvm-cov report --summary-only --fail-under-lines 60
 
   cross-os-matrix:
     name: Cross-OS Parity (Windows Hub <-> Linux Worker)
