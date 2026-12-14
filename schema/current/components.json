@@ -1,0 +1,5376 @@
+{
+  "errors": {
+    "blocked": {
+      "code": -32005,
+      "data": {
+        "retryable": false
+      },
+      "message": "blocked"
+    },
+    "busy": {
+      "code": -32006,
+      "data": {
+        "retryable": true
+      },
+      "message": "busy"
+    },
+    "conflict": {
+      "code": -32004,
+      "data": {
+        "retryable": false
+      },
+      "message": "conflict"
+    },
+    "forbidden": {
+      "code": -32003,
+      "data": {
+        "retryable": false
+      },
+      "message": "forbidden"
+    },
+    "internal": {
+      "code": -32603,
+      "data": {
+        "retryable": true
+      },
+      "message": "internal"
+    },
+    "invalid_params": {
+      "code": -32602,
+      "data": {
+        "retryable": false
+      },
+      "message": "invalid_params"
+    },
+    "not_found": {
+      "code": -32001,
+      "data": {
+        "retryable": false
+      },
+      "message": "not_found"
+    },
+    "quota_exceeded": {
+      "code": -32009,
+      "data": {
+        "retryable": false
+      },
+      "message": "quota_exceeded"
+    },
+    "rate_limited": {
+      "code": -32010,
+      "data": {
+        "retryable": true
+      },
+      "message": "rate_limited"
+    },
+    "unauthorized": {
+      "code": -32002,
+      "data": {
+        "retryable": false
+      },
+      "message": "unauthorized"
+    },
+    "unavailable": {
+      "code": -32007,
+      "data": {
+        "retryable": true
+      },
+      "message": "unavailable"
+    },
+    "unsupported_mode": {
+      "code": -32008,
+      "data": {
+        "retryable": false
+      },
+      "message": "unsupported_mode"
+    }
+  },
+  "schemas": {
+    "AgentAccessLevel": {
+      "description": "Access level for a managed agent session or turn (clamped by worker `profile.max_access`).",
+      "enum": [
+        "read_only",
+        "workspace",
+        "full"
+      ],
+      "type": "string"
+    },
+    "AgentConfigOption": {
+      "description": "ACP-negotiated config option (e.g. `model`, `thought_level`, `mode`).",
+      "properties": {
+        "category": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "current_value": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "options": {
+          "default": [],
+          "items": {
+            "$ref": "#/schemas/AgentConfigOptionValue"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "current_value",
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "AgentConfigOptionValue": {
+      "description": "ACP-negotiated config option value.",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "type": "object"
+    },
+    "AgentGetParams": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id"
+      ],
+      "type": "object"
+    },
+    "AgentHarnessCapabilities": {
+      "description": "Capabilities reported by a Harness backend / ACP agent.",
+      "properties": {
+        "supports_fork": {
+          "default": false,
+          "type": "boolean"
+        },
+        "supports_http_mcp": {
+          "default": false,
+          "type": "boolean"
+        },
+        "supports_image_prompt": {
+          "default": false,
+          "type": "boolean"
+        },
+        "supports_interactive_permission": {
+          "default": false,
+          "type": "boolean"
+        },
+        "supports_load": {
+          "default": false,
+          "type": "boolean"
+        },
+        "supports_resource_link": {
+          "default": false,
+          "type": "boolean"
+        },
+        "supports_resume": {
+          "default": false,
+          "type": "boolean"
+        },
+        "supports_sessions": {
+          "default": false,
+          "type": "boolean"
+        },
+        "supports_streaming_delta": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "AgentHeartbeatParams": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id"
+      ],
+      "type": "object"
+    },
+    "AgentHeartbeatResult": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "AgentListParams": {
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "machine_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "match_labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "online_only": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AgentListResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/schemas/AgentRecord"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "AgentModeOption": {
+      "description": "ACP-negotiated mode option metadata.",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "AgentModeState": {
+      "description": "ACP-negotiated mode state.",
+      "properties": {
+        "available_modes": {
+          "default": [],
+          "items": {
+            "$ref": "#/schemas/AgentModeOption"
+          },
+          "type": "array"
+        },
+        "current_mode_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "current_mode_id"
+      ],
+      "type": "object"
+    },
+    "AgentModelOption": {
+      "description": "ACP-negotiated model option metadata.",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model_id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "AgentModelState": {
+      "description": "ACP-negotiated model state.",
+      "properties": {
+        "available_models": {
+          "default": [],
+          "items": {
+            "$ref": "#/schemas/AgentModelOption"
+          },
+          "type": "array"
+        },
+        "current_model_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "current_model_id"
+      ],
+      "type": "object"
+    },
+    "AgentPermissionOption": {
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "option_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "option_id"
+      ],
+      "type": "object"
+    },
+    "AgentPlanEntry": {
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "priority": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "content",
+        "status"
+      ],
+      "type": "object"
+    },
+    "AgentPresence": {
+      "description": "In-memory presence state for a registered agent.",
+      "enum": [
+        "online",
+        "offline"
+      ],
+      "type": "string"
+    },
+    "AgentProfileInfo": {
+      "description": "Worker-reported Agent Profile metadata (never contains credentials or sensitive env).",
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "capabilities": {
+          "$ref": "#/schemas/AgentHarnessCapabilities"
+        },
+        "default_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "max_access": {
+          "$ref": "#/schemas/AgentAccessLevel"
+        },
+        "mcp_refs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "preset": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "available",
+        "capabilities",
+        "kind",
+        "max_access",
+        "profile_id"
+      ],
+      "type": "object"
+    },
+    "AgentProfileListParams": {
+      "properties": {
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AgentProfileListResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/schemas/AgentProfileInfo"
+          },
+          "type": "array"
+        },
+        "machine_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "items",
+        "machine_id"
+      ],
+      "type": "object"
+    },
+    "AgentPromptBlock": {
+      "description": "Prompt content block for `agent.turn_start`.",
+      "oneOf": [
+        {
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "text"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "mime_type": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "local_file"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AgentRecord": {
+      "description": "Logical participant record.",
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "allow_from": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "allowed_pollers": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "last_seen_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "machine_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner_principal_id": {
+          "type": "string"
+        },
+        "presence": {
+          "$ref": "#/schemas/AgentPresence",
+          "default": "offline"
+        }
+      },
+      "required": [
+        "agent_id",
+        "owner_principal_id"
+      ],
+      "type": "object"
+    },
+    "AgentRefusedAction": {
+      "properties": {
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "tool_call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "reason",
+        "title"
+      ],
+      "type": "object"
+    },
+    "AgentRegisterParams": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "allow_from": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "allowed_pollers": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "machine_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent_id"
+      ],
+      "type": "object"
+    },
+    "AgentSessionCloseParams": {
+      "properties": {
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "AgentSessionCloseResult": {
+      "properties": {
+        "closed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "closed"
+      ],
+      "type": "object"
+    },
+    "AgentSessionForkParams": {
+      "properties": {
+        "access": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/AgentAccessLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "from_session_id": {
+          "type": "string"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "from_session_id"
+      ],
+      "type": "object"
+    },
+    "AgentSessionGetParams": {
+      "properties": {
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "AgentSessionListParams": {
+      "properties": {
+        "bound_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "machine_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/AgentSessionState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AgentSessionListResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/schemas/AgentSessionRecord"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "AgentSessionOpenParams": {
+      "properties": {
+        "access": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/AgentAccessLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bound_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "extra_dirs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "native_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profile_id"
+      ],
+      "type": "object"
+    },
+    "AgentSessionRecord": {
+      "description": "Hub-persisted managed agent session record with transient in-memory turn overlay fields.",
+      "properties": {
+        "access": {
+          "$ref": "#/schemas/AgentAccessLevel"
+        },
+        "active_turn_id": {
+          "description": "In-memory Hub overlay fields (never persisted to redb).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "active_turn_state": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/AgentTurnState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bound_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "extra_dirs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "forked_from_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "last_turn_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "native_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner_principal_id": {
+          "type": "string"
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/schemas/AgentSessionState"
+        },
+        "updated_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "access",
+        "created_at_ms",
+        "machine_id",
+        "owner_principal_id",
+        "profile_id",
+        "session_id",
+        "state",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
+    "AgentSessionState": {
+      "description": "Managed agent session lifecycle state.",
+      "enum": [
+        "active",
+        "closed"
+      ],
+      "type": "string"
+    },
+    "AgentTarget": {
+      "description": "Target selector for `inbox.send` (1:1 by ID or label-based fanout).",
+      "oneOf": [
+        {
+          "properties": {
+            "agent_id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "id"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent_id",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "selector"
+              ],
+              "type": "string"
+            },
+            "machine": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "match_labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "online_only": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AgentToolCallLocation": {
+      "properties": {
+        "line": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "AgentTurnAttachParams": {
+      "properties": {
+        "after_seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "turn_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "turn_id"
+      ],
+      "type": "object"
+    },
+    "AgentTurnAttachResult": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/schemas/AgentTurnState"
+        },
+        "turn_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel",
+        "session_id",
+        "state",
+        "turn_id"
+      ],
+      "type": "object"
+    },
+    "AgentTurnCancelParams": {
+      "properties": {
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "turn_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "turn_id"
+      ],
+      "type": "object"
+    },
+    "AgentTurnCancelResult": {
+      "properties": {
+        "cancelled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cancelled"
+      ],
+      "type": "object"
+    },
+    "AgentTurnClientFrame": {
+      "description": "Uplink client control frame sent on `agent.turn_attach` `Ch >= 1`.",
+      "oneOf": [
+        {
+          "properties": {
+            "allow": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "option_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "remember": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "permission_response"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "request_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "cancel"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AgentTurnPhase": {
+      "enum": [
+        "spawning",
+        "initializing",
+        "resuming",
+        "connecting_tools",
+        "waiting"
+      ],
+      "type": "string"
+    },
+    "AgentTurnStartParams": {
+      "properties": {
+        "access": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/AgentAccessLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "approval_mode": {
+          "$ref": "#/schemas/ApprovalMode",
+          "default": "hybrid"
+        },
+        "config_overrides": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permission_timeout_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "prompt": {
+          "items": {
+            "$ref": "#/schemas/AgentPromptBlock"
+          },
+          "type": "array"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "prompt",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "AgentTurnStartResult": {
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/schemas/AgentTurnState"
+        },
+        "turn_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "state",
+        "turn_id"
+      ],
+      "type": "object"
+    },
+    "AgentTurnState": {
+      "description": "Managed agent turn lifecycle state.",
+      "enum": [
+        "running",
+        "waiting_permission",
+        "completed",
+        "cancelled",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "AgentTurnStreamEnvelope": {
+      "description": "Sequenced downlink envelope sent on `agent.turn_attach` `Ch >= 1`.",
+      "properties": {
+        "event": {
+          "$ref": "#/schemas/AgentTurnStreamEvent"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "timestamp_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "event",
+        "seq",
+        "timestamp_ms"
+      ],
+      "type": "object"
+    },
+    "AgentTurnStreamEvent": {
+      "description": "Downlink structured turn event carried 1-per-frame on `agent.turn_attach` `Ch >= 1`.",
+      "oneOf": [
+        {
+          "properties": {
+            "dropped_before_seq": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "events_truncated"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "dropped_before_seq",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "detail": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "phase": {
+              "$ref": "#/schemas/AgentTurnPhase"
+            },
+            "type": {
+              "enum": [
+                "phase_changed"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capabilities": {
+              "$ref": "#/schemas/AgentHarnessCapabilities"
+            },
+            "config_options": {
+              "default": [],
+              "items": {
+                "$ref": "#/schemas/AgentConfigOption"
+              },
+              "type": "array"
+            },
+            "models": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/AgentModelState"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "modes": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/AgentModeState"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "native_session_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "session_bound"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "capabilities",
+            "native_session_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "text_delta"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "thought_delta"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "diff": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "input_summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "locations": {
+              "default": [],
+              "items": {
+                "$ref": "#/schemas/AgentToolCallLocation"
+              },
+              "type": "array"
+            },
+            "original_bytes": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output_summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "tool_call_id": {
+              "type": "string"
+            },
+            "truncated": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "enum": [
+                "tool_call"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "title",
+            "tool_call_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/schemas/AgentPlanEntry"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "plan_updated"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "entries",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "locations": {
+              "default": [],
+              "items": {
+                "$ref": "#/schemas/AgentToolCallLocation"
+              },
+              "type": "array"
+            },
+            "options": {
+              "default": [],
+              "items": {
+                "$ref": "#/schemas/AgentPermissionOption"
+              },
+              "type": "array"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "tool_call_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "permission_requested"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "request_id",
+            "title",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "decided_by": {
+              "type": "string"
+            },
+            "decision": {
+              "type": "string"
+            },
+            "option_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "permission_resolved"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "decided_by",
+            "decision",
+            "request_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cache_read_tokens": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write_tokens": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "context_size": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "context_used": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cost_usd": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "input_tokens": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output_tokens": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "usage_reported"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "config_options": {
+              "default": [],
+              "items": {
+                "$ref": "#/schemas/AgentConfigOption"
+              },
+              "type": "array"
+            },
+            "models": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/AgentModelState"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "modes": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/AgentModeState"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "config_updated"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "warning"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "message",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "duration_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "final_text": {
+              "type": "string"
+            },
+            "final_text_truncated": {
+              "default": false,
+              "type": "boolean"
+            },
+            "native_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "refused_actions": {
+              "default": [],
+              "items": {
+                "$ref": "#/schemas/AgentRefusedAction"
+              },
+              "type": "array"
+            },
+            "stop_reason": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "turn_completed"
+              ],
+              "type": "string"
+            },
+            "usage": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/AgentUsageInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "duration_ms",
+            "final_text",
+            "stop_reason",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AgentUnregisterParams": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "force": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent_id"
+      ],
+      "type": "object"
+    },
+    "AgentUnregisterResult": {
+      "properties": {
+        "unregistered": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "unregistered"
+      ],
+      "type": "object"
+    },
+    "AgentUsageInfo": {
+      "properties": {
+        "cache_read_tokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_write_tokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_size": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_used": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost_usd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "input_tokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ApprovalMode": {
+      "description": "Permission approval mode for agent tool/action requests.",
+      "oneOf": [
+        {
+          "description": "Headless automatic policy decision based on `access` level.",
+          "enum": [
+            "policy"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Forward all permission prompts to the active `turn_attach` client (timeout denies).",
+          "enum": [
+            "interactive"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Default: SandboxGuard + auto-allow narrow read/search inside allowed roots, interactive otherwise.",
+          "enum": [
+            "hybrid"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ConflictMode": {
+      "description": "Human-vs-Agent input conflict policy for `terminal.send`.",
+      "enum": [
+        "respect_human",
+        "no_draft_wait",
+        "force"
+      ],
+      "type": "string"
+    },
+    "DeliveryItem": {
+      "description": "Per-target receipt item returned by `inbox.send`.",
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "msg_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/schemas/DeliveryStatus"
+        }
+      },
+      "required": [
+        "agent_id",
+        "status"
+      ],
+      "type": "object"
+    },
+    "DeliveryStatus": {
+      "description": "Delivery receipt status for an individual target in `inbox.send`.",
+      "enum": [
+        "delivered",
+        "rejected_allow_from"
+      ],
+      "type": "string"
+    },
+    "DiscoverParams": {
+      "description": "`rpc.discover` parameters.",
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Open semantic error kind (known values: invalid_params, internal, not_found, unauthorized, forbidden, conflict, blocked, busy, unavailable, unsupported_mode, quota_exceeded, rate_limited; forward-compatible with unknown strings).",
+      "type": "string"
+    },
+    "EventCursor": {
+      "description": "Event stream cursor bound to an in-memory Hub boot `epoch_id`.",
+      "properties": {
+        "epoch_id": {
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "epoch_id",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "EventEnvelope": {
+      "description": "Complete event envelope carried 1-per-frame on `Ch >= 1` and as SSE JSON data.",
+      "properties": {
+        "epoch_id": {
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/schemas/EventPayload"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "timestamp_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "trace_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "epoch_id",
+        "payload",
+        "seq",
+        "timestamp_ms"
+      ],
+      "type": "object"
+    },
+    "EventPayload": {
+      "description": "Complete 9-variant event payload delivered over Framed `Ch >= 1`, `events.poll`, and SSE.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "terminal_status_changed"
+              ],
+              "type": "string"
+            },
+            "machine_id": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/schemas/TerminalStatus"
+            },
+            "terminal_id": {
+              "type": "string"
+            },
+            "turn": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "machine_id",
+            "status",
+            "terminal_id",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "foreground": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/TerminalForeground"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "enum": [
+                "terminal_foreground_changed"
+              ],
+              "type": "string"
+            },
+            "machine_id": {
+              "type": "string"
+            },
+            "terminal_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "machine_id",
+            "terminal_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "exit_code": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "terminal_exited"
+              ],
+              "type": "string"
+            },
+            "machine_id": {
+              "type": "string"
+            },
+            "signal": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "machine_id",
+            "terminal_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "agent_id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "agent_presence_changed"
+              ],
+              "type": "string"
+            },
+            "machine_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "presence": {
+              "$ref": "#/schemas/AgentPresence"
+            }
+          },
+          "required": [
+            "agent_id",
+            "kind",
+            "presence"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "agent_session_changed"
+              ],
+              "type": "string"
+            },
+            "machine_id": {
+              "type": "string"
+            },
+            "native_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile_id": {
+              "type": "string"
+            },
+            "resolved_cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/schemas/AgentSessionState"
+            }
+          },
+          "required": [
+            "kind",
+            "machine_id",
+            "profile_id",
+            "session_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "agent_turn_state_changed"
+              ],
+              "type": "string"
+            },
+            "machine_id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/schemas/AgentTurnState"
+            },
+            "stop_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "turn_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "machine_id",
+            "session_id",
+            "state",
+            "turn_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "agent_id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "inbox_state_changed"
+              ],
+              "type": "string"
+            },
+            "msg_id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/schemas/InboxState"
+            },
+            "thread_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "agent_id",
+            "kind",
+            "msg_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "agent_id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "inbox_cancel_requested"
+              ],
+              "type": "string"
+            },
+            "msg_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent_id",
+            "kind",
+            "msg_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "store_updated"
+              ],
+              "type": "string"
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            },
+            "version": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "key",
+            "kind",
+            "namespace",
+            "sha256",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "store_deleted"
+              ],
+              "type": "string"
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "version": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "key",
+            "kind",
+            "namespace",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "machine_connection_changed"
+              ],
+              "type": "string"
+            },
+            "machine_id": {
+              "type": "string"
+            },
+            "online": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "machine_id",
+            "online"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "affected_scopes": {
+              "items": {
+                "$ref": "#/schemas/EventScope"
+              },
+              "type": "array"
+            },
+            "current_seq": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "dropped_count": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "kind": {
+              "enum": [
+                "resync_required"
+              ],
+              "type": "string"
+            },
+            "new_epoch_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "affected_scopes",
+            "current_seq",
+            "dropped_count",
+            "kind",
+            "new_epoch_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EventScope": {
+      "description": "Top-level event subscription scopes (at most 5).",
+      "enum": [
+        "terminal",
+        "agent",
+        "inbox",
+        "store",
+        "machine"
+      ],
+      "type": "string"
+    },
+    "EventsEmitParams": {
+      "properties": {
+        "event": {
+          "$ref": "#/schemas/WorkerEvent"
+        },
+        "machine_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "event",
+        "machine_id"
+      ],
+      "type": "object"
+    },
+    "EventsPollParams": {
+      "properties": {
+        "cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/EventCursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scopes": {
+          "items": {
+            "$ref": "#/schemas/EventScope"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "store_filter": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/StoreEventFilter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wait_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "EventsPollResult": {
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/schemas/EventEnvelope"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "$ref": "#/schemas/EventCursor"
+        }
+      },
+      "required": [
+        "events",
+        "next_cursor"
+      ],
+      "type": "object"
+    },
+    "EventsSubscribeParams": {
+      "properties": {
+        "cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/EventCursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scopes": {
+          "items": {
+            "$ref": "#/schemas/EventScope"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "store_filter": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/StoreEventFilter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "EventsSubscribeResult": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "FeatureFlag": {
+      "description": "Open feature flag (known: framed_binary, automatic_input, resize_notifications, long_poll, idempotency, reverse_tunnel, exec_stderr_frame).",
+      "type": "string"
+    },
+    "FilesystemAbortResult": {
+      "properties": {
+        "aborted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "aborted"
+      ],
+      "type": "object"
+    },
+    "FilesystemDownloadAbortParams": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "FilesystemDownloadBeginParams": {
+      "properties": {
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "FilesystemDownloadBeginResult": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "channel",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
+    "FilesystemEditParams": {
+      "properties": {
+        "edits": {
+          "items": {
+            "$ref": "#/schemas/TextEdit"
+          },
+          "type": "array"
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "edits",
+        "path"
+      ],
+      "type": "object"
+    },
+    "FilesystemEditResult": {
+      "properties": {
+        "edits_applied": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "edits_applied",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "FilesystemReadParams": {
+      "properties": {
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "FilesystemReadResult": {
+      "properties": {
+        "content_b64": {
+          "type": "string"
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "content_b64",
+        "size_bytes",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "FilesystemUploadAbortParams": {
+      "properties": {
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upload_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "upload_id"
+      ],
+      "type": "object"
+    },
+    "FilesystemUploadBeginParams": {
+      "properties": {
+        "expected_size_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "$ref": "#/schemas/FilesystemUploadTarget"
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "FilesystemUploadBeginResult": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "upload_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel",
+        "upload_id"
+      ],
+      "type": "object"
+    },
+    "FilesystemUploadFinishParams": {
+      "properties": {
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "upload_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sha256",
+        "upload_id"
+      ],
+      "type": "object"
+    },
+    "FilesystemUploadFinishResult": {
+      "properties": {
+        "bytes_written": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes_written",
+        "path",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "FilesystemUploadTarget": {
+      "description": "Upload destination for `filesystem.upload_begin`.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "path"
+              ],
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "filename": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "terminal_staging"
+              ],
+              "type": "string"
+            },
+            "terminal_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "filename",
+            "kind",
+            "terminal_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FilesystemWriteParams": {
+      "properties": {
+        "content_b64": {
+          "type": "string"
+        },
+        "create_parents": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "content_b64",
+        "path"
+      ],
+      "type": "object"
+    },
+    "FilesystemWriteResult": {
+      "properties": {
+        "bytes_written": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes_written",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "HelloParams": {
+      "description": "`system.hello` parameters.",
+      "properties": {
+        "client_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "features": {
+          "default": [],
+          "items": {
+            "$ref": "#/schemas/FeatureFlag"
+          },
+          "type": "array"
+        },
+        "protocol_generation": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HelloResult": {
+      "description": "`system.hello` response.",
+      "properties": {
+        "epoch_id": {
+          "type": "string"
+        },
+        "features": {
+          "items": {
+            "$ref": "#/schemas/FeatureFlag"
+          },
+          "type": "array"
+        },
+        "protocol_generation": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "server_version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "epoch_id",
+        "features",
+        "protocol_generation",
+        "server_version"
+      ],
+      "type": "object"
+    },
+    "InboxAckParams": {
+      "properties": {
+        "lease_id": {
+          "type": "string"
+        },
+        "msg_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "lease_id",
+        "msg_id"
+      ],
+      "type": "object"
+    },
+    "InboxCancelParams": {
+      "properties": {
+        "msg_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "msg_id"
+      ],
+      "type": "object"
+    },
+    "InboxCancelResult": {
+      "properties": {
+        "cancel_requested": {
+          "type": "boolean"
+        },
+        "state": {
+          "$ref": "#/schemas/InboxState"
+        }
+      },
+      "required": [
+        "cancel_requested",
+        "state"
+      ],
+      "type": "object"
+    },
+    "InboxFailParams": {
+      "properties": {
+        "lease_id": {
+          "type": "string"
+        },
+        "msg_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "lease_id",
+        "msg_id",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "InboxGetParams": {
+      "properties": {
+        "msg_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "msg_id"
+      ],
+      "type": "object"
+    },
+    "InboxHoldParams": {
+      "properties": {
+        "extend_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "lease_id": {
+          "type": "string"
+        },
+        "msg_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "extend_ms",
+        "lease_id",
+        "msg_id"
+      ],
+      "type": "object"
+    },
+    "InboxLeaseResult": {
+      "properties": {
+        "lease_expires_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/schemas/InboxState"
+        }
+      },
+      "required": [
+        "lease_expires_at_ms",
+        "state"
+      ],
+      "type": "object"
+    },
+    "InboxListParams": {
+      "properties": {
+        "agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "include_archived": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/InboxState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "thread_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trace_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "InboxListResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/schemas/InboxMessage"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "InboxMessage": {
+      "description": "Persisted inbox message record (active or archived).",
+      "properties": {
+        "attachments": {
+          "default": [],
+          "items": {
+            "$ref": "#/schemas/StoreRef"
+          },
+          "type": "array"
+        },
+        "cancel_requested": {
+          "type": "boolean"
+        },
+        "created_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "from_principal_id": {
+          "type": "string"
+        },
+        "hop_count": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "lease_expires_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "lease_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "msg_id": {
+          "type": "string"
+        },
+        "parent_msg_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload": true,
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "release_count": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "reply_attachments": {
+          "items": {
+            "$ref": "#/schemas/StoreRef"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "reply_payload": true,
+        "retry_count": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "sender_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/schemas/InboxState"
+        },
+        "thread_id": {
+          "type": "string"
+        },
+        "to_agent_id": {
+          "type": "string"
+        },
+        "trace_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "visible_after_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cancel_requested",
+        "created_at_ms",
+        "from_principal_id",
+        "hop_count",
+        "msg_id",
+        "payload",
+        "release_count",
+        "retry_count",
+        "state",
+        "thread_id",
+        "to_agent_id",
+        "updated_at_ms",
+        "visible_after_ms"
+      ],
+      "type": "object"
+    },
+    "InboxPollParams": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "wait_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent_id"
+      ],
+      "type": "object"
+    },
+    "InboxPollResult": {
+      "properties": {
+        "message": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/InboxMessage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "InboxReleaseParams": {
+      "properties": {
+        "lease_id": {
+          "type": "string"
+        },
+        "msg_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "lease_id",
+        "msg_id"
+      ],
+      "type": "object"
+    },
+    "InboxReleaseResult": {
+      "properties": {
+        "state": {
+          "$ref": "#/schemas/InboxState"
+        },
+        "visible_after_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "state",
+        "visible_after_ms"
+      ],
+      "type": "object"
+    },
+    "InboxReplyParams": {
+      "properties": {
+        "attachments": {
+          "items": {
+            "$ref": "#/schemas/StoreRef"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "lease_id": {
+          "type": "string"
+        },
+        "msg_id": {
+          "type": "string"
+        },
+        "payload": true
+      },
+      "required": [
+        "lease_id",
+        "msg_id",
+        "payload"
+      ],
+      "type": "object"
+    },
+    "InboxSendParams": {
+      "properties": {
+        "attachments": {
+          "items": {
+            "$ref": "#/schemas/StoreRef"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "parent_msg_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload": true,
+        "sender_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "$ref": "#/schemas/AgentTarget"
+        },
+        "thread_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "payload",
+        "target"
+      ],
+      "type": "object"
+    },
+    "InboxSendResult": {
+      "properties": {
+        "deliveries": {
+          "items": {
+            "$ref": "#/schemas/DeliveryItem"
+          },
+          "type": "array"
+        },
+        "matched": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "thread_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "deliveries",
+        "matched",
+        "thread_id"
+      ],
+      "type": "object"
+    },
+    "InboxState": {
+      "description": "6-state leased inbox message lifecycle (`#[repr(u8)]` persisted in `redb` index).",
+      "enum": [
+        "queued",
+        "delivered",
+        "acked",
+        "held",
+        "done",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "InboxStateResult": {
+      "properties": {
+        "state": {
+          "$ref": "#/schemas/InboxState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "InspectParams": {
+      "description": "`system.inspect` parameters.",
+      "type": "object"
+    },
+    "InspectResult": {
+      "description": "`system.inspect` response (typed operational snapshot without exposing raw `redb` tables).",
+      "properties": {
+        "active_sessions": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "blobs_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "credit_stalled_channels": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "gc_pending_count": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "held_leases_count": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "oldest_held_lease_age_s": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "relay_buffer_reserved_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "active_sessions",
+        "blobs_bytes",
+        "credit_stalled_channels",
+        "gc_pending_count",
+        "held_leases_count",
+        "oldest_held_lease_age_s",
+        "relay_buffer_reserved_bytes"
+      ],
+      "type": "object"
+    },
+    "MachineAddParams": {
+      "properties": {
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "via_args": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "via_command": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "machine_id",
+        "via_command"
+      ],
+      "type": "object"
+    },
+    "MachineExecParams": {
+      "properties": {
+        "argv": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "argv"
+      ],
+      "type": "object"
+    },
+    "MachineExecResult": {
+      "properties": {
+        "exit_code": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "stderr_b64": {
+          "type": "string"
+        },
+        "stdout_b64": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "exit_code",
+        "stderr_b64",
+        "stdout_b64",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "MachineExecStreamParams": {
+      "properties": {
+        "argv": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merge_stderr": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "argv"
+      ],
+      "type": "object"
+    },
+    "MachineExecStreamResult": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "MachineListParams": {
+      "type": "object"
+    },
+    "MachineListResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/schemas/MachineRecord"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "MachineRecord": {
+      "description": "Registered machine node record (persisted `--via` entry or live reverse tunnel view).",
+      "properties": {
+        "capabilities": {
+          "default": [],
+          "items": {
+            "$ref": "#/schemas/FeatureFlag"
+          },
+          "type": "array"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "online": {
+          "default": false,
+          "type": "boolean"
+        },
+        "os": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "via_args": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "via_command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "machine_id"
+      ],
+      "type": "object"
+    },
+    "MachineRegisterTunnelParams": {
+      "properties": {
+        "active_terminal_ids": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "active_turn_ids": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "capabilities": {
+          "default": [],
+          "items": {
+            "$ref": "#/schemas/FeatureFlag"
+          },
+          "type": "array"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "machine_id",
+        "os"
+      ],
+      "type": "object"
+    },
+    "MachineRegisterTunnelResult": {
+      "properties": {
+        "pruned_terminal_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "registered": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "pruned_terminal_ids",
+        "registered"
+      ],
+      "type": "object"
+    },
+    "MachineRemoveParams": {
+      "properties": {
+        "machine_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "machine_id"
+      ],
+      "type": "object"
+    },
+    "MachineRemoveResult": {
+      "properties": {
+        "removed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "removed"
+      ],
+      "type": "object"
+    },
+    "NamespaceAccess": {
+      "description": "Namespace access level for `store.*`.",
+      "enum": [
+        "read",
+        "write",
+        "read_write"
+      ],
+      "type": "string"
+    },
+    "PingParams": {
+      "description": "`system.ping` parameters.",
+      "type": "object"
+    },
+    "PingResult": {
+      "description": "`system.ping` response.",
+      "properties": {
+        "ts_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ts_ms"
+      ],
+      "type": "object"
+    },
+    "PrincipalListParams": {
+      "description": "`system.principal_list` parameters (`role = \"admin\"` only).",
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PrincipalListResult": {
+      "description": "`system.principal_list` response (redacted `token_hashes`).",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/schemas/PrincipalRecord"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "PrincipalRecord": {
+      "description": "Authoritative application-level principal record (roles: `admin`, `member`, `node`).",
+      "properties": {
+        "allowed_agent_profiles": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "allowed_machines": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "allowed_methods": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "allowed_namespaces": {
+          "additionalProperties": {
+            "$ref": "#/schemas/NamespaceAccess"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "cert_sha256_fingerprints": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "pubkey_fingerprints": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "roles": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "token_hashes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "PrincipalRevokeParams": {
+      "description": "`system.principal_revoke` parameters (`role = \"admin\"` only).",
+      "properties": {
+        "principal_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "principal_id"
+      ],
+      "type": "object"
+    },
+    "PrincipalRevokeResult": {
+      "description": "`system.principal_revoke` response.",
+      "properties": {
+        "evicted_sessions": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "evicted_sessions"
+      ],
+      "type": "object"
+    },
+    "PrincipalUpsertParams": {
+      "description": "`system.principal_upsert` parameters (`role = \"admin\"` only).",
+      "properties": {
+        "record": {
+          "$ref": "#/schemas/PrincipalRecord"
+        },
+        "token_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/TokenMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "record"
+      ],
+      "type": "object"
+    },
+    "PrincipalUpsertResult": {
+      "description": "`system.principal_upsert` response.",
+      "properties": {
+        "principal_id": {
+          "type": "string"
+        },
+        "raw_token": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "principal_id"
+      ],
+      "type": "object"
+    },
+    "ReloadParams": {
+      "description": "`system.reload` parameters.",
+      "type": "object"
+    },
+    "ReloadResult": {
+      "description": "`system.reload` response.",
+      "properties": {
+        "reloaded_keys": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "reloaded_keys"
+      ],
+      "type": "object"
+    },
+    "RequestMeta": {
+      "additionalProperties": true,
+      "description": "Optional metadata nested strictly inside `params._meta`.\n\nReserves arbitrary extension fields via `extra` for future v1.x+ features (e.g. end-to-end encryption / caller signing).",
+      "properties": {
+        "idempotency_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trace_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "traceparent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "StatusParams": {
+      "description": "`system.status` parameters.",
+      "type": "object"
+    },
+    "StatusResult": {
+      "description": "`system.status` response.",
+      "properties": {
+        "active_sessions": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "active_terminals": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "active_tunnels": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "role": {
+          "type": "string"
+        },
+        "uptime_s": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "active_sessions",
+        "active_terminals",
+        "active_tunnels",
+        "role",
+        "uptime_s"
+      ],
+      "type": "object"
+    },
+    "StoreAbortResult": {
+      "properties": {
+        "aborted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "aborted"
+      ],
+      "type": "object"
+    },
+    "StoreDeleteParams": {
+      "properties": {
+        "expected_version": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "namespace"
+      ],
+      "type": "object"
+    },
+    "StoreDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deleted"
+      ],
+      "type": "object"
+    },
+    "StoreEventFilter": {
+      "description": "Optional filter limiting `StoreUpdated` / `StoreDeleted` events to a specific `namespace` and optional key patterns (exact match or trailing `*` prefix wildcard).",
+      "properties": {
+        "key_prefixes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "namespace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "namespace"
+      ],
+      "type": "object"
+    },
+    "StoreGetParams": {
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "msg_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "namespace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "namespace"
+      ],
+      "type": "object"
+    },
+    "StoreGetResult": {
+      "properties": {
+        "content_b64": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_utf8": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "meta": {
+          "$ref": "#/schemas/StoreObjectMeta"
+        }
+      },
+      "required": [
+        "meta"
+      ],
+      "type": "object"
+    },
+    "StoreListParams": {
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "namespace"
+      ],
+      "type": "object"
+    },
+    "StoreListResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/schemas/StoreObjectMeta"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "StoreObjectMeta": {
+      "description": "Public wire metadata for a stored object (internal `storage_kind` and `tombstone` omitted).",
+      "properties": {
+        "content_encoding": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "ttl_expires_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "updated_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "version": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key",
+        "namespace",
+        "sha256",
+        "size_bytes",
+        "updated_at_ms",
+        "version"
+      ],
+      "type": "object"
+    },
+    "StorePutParams": {
+      "properties": {
+        "content_b64": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_encoding": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_utf8": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_version": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "ttl_seconds": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "namespace"
+      ],
+      "type": "object"
+    },
+    "StoreRef": {
+      "description": "Immutable content-addressed attachment reference shared with `inbox`.",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "version": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key",
+        "namespace",
+        "sha256",
+        "size_bytes",
+        "version"
+      ],
+      "type": "object"
+    },
+    "StoreStreamGetAbortParams": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "StoreStreamGetBeginParams": {
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "msg_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "namespace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "namespace"
+      ],
+      "type": "object"
+    },
+    "StoreStreamGetBeginResult": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "meta": {
+          "$ref": "#/schemas/StoreObjectMeta"
+        }
+      },
+      "required": [
+        "channel",
+        "meta"
+      ],
+      "type": "object"
+    },
+    "StoreStreamPutAbortParams": {
+      "properties": {
+        "upload_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "upload_id"
+      ],
+      "type": "object"
+    },
+    "StoreStreamPutBeginParams": {
+      "properties": {
+        "content_encoding": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_size_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expected_version": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "ttl_seconds": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "namespace"
+      ],
+      "type": "object"
+    },
+    "StoreStreamPutBeginResult": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "upload_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel",
+        "upload_id"
+      ],
+      "type": "object"
+    },
+    "StoreStreamPutFinishParams": {
+      "properties": {
+        "sha256": {
+          "type": "string"
+        },
+        "upload_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sha256",
+        "upload_id"
+      ],
+      "type": "object"
+    },
+    "TerminalAttachParams": {
+      "properties": {
+        "cols": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "readonly": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "rows": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "terminal_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "terminal_id"
+      ],
+      "type": "object"
+    },
+    "TerminalAttachResult": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "TerminalForeground": {
+      "description": "Live foreground process snapshot of a managed PTY terminal.",
+      "properties": {
+        "argv": {
+          "description": "Process argument vector reported by the OS.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cwd": {
+          "description": "Current working directory of the foreground process.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Process executable name reported by the OS (e.g. `zsh`, `vim`, `claude`).",
+          "type": "string"
+        },
+        "pid": {
+          "description": "Foreground process group leader PID.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "argv",
+        "cwd",
+        "name",
+        "pid"
+      ],
+      "type": "object"
+    },
+    "TerminalGetParams": {
+      "properties": {
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "terminal_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "terminal_id"
+      ],
+      "type": "object"
+    },
+    "TerminalIdParams": {
+      "properties": {
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "terminal_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "terminal_id"
+      ],
+      "type": "object"
+    },
+    "TerminalKeysParams": {
+      "properties": {
+        "keys": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "terminal_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "keys",
+        "terminal_id"
+      ],
+      "type": "object"
+    },
+    "TerminalKeysResult": {
+      "properties": {
+        "sent": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sent"
+      ],
+      "type": "object"
+    },
+    "TerminalLabelParams": {
+      "properties": {
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "terminal_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "labels",
+        "terminal_id"
+      ],
+      "type": "object"
+    },
+    "TerminalListParams": {
+      "properties": {
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TerminalListResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/schemas/TerminalRecord"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "TerminalOkResult": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "TerminalReadParams": {
+      "properties": {
+        "last_lines": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "terminal_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "terminal_id"
+      ],
+      "type": "object"
+    },
+    "TerminalReadResult": {
+      "properties": {
+        "status": {
+          "$ref": "#/schemas/TerminalStatus"
+        },
+        "text": {
+          "type": "string"
+        },
+        "turn": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "text",
+        "turn"
+      ],
+      "type": "object"
+    },
+    "TerminalRecord": {
+      "description": "Metadata record of a managed PTY terminal.",
+      "properties": {
+        "argv": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cols": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "created_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "foreground": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/TerminalForeground"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "owner_principal_id": {
+          "type": "string"
+        },
+        "pid": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "rows": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/schemas/TerminalStatus"
+        },
+        "terminal_id": {
+          "type": "string"
+        },
+        "turn": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "argv",
+        "cols",
+        "created_at_ms",
+        "machine_id",
+        "owner_principal_id",
+        "rows",
+        "status",
+        "terminal_id",
+        "turn"
+      ],
+      "type": "object"
+    },
+    "TerminalReportStatusParams": {
+      "properties": {
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/schemas/TerminalStatus"
+        },
+        "terminal_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "terminal_id"
+      ],
+      "type": "object"
+    },
+    "TerminalRunParams": {
+      "properties": {
+        "argv": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cols": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rows": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "argv"
+      ],
+      "type": "object"
+    },
+    "TerminalSendParams": {
+      "properties": {
+        "conflict_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ConflictMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "terminal_id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "terminal_id",
+        "text"
+      ],
+      "type": "object"
+    },
+    "TerminalSendResult": {
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "accepted"
+      ],
+      "type": "object"
+    },
+    "TerminalStatus": {
+      "description": "Terminal status reported via `OSC 7501` or `terminal.report_status`.",
+      "enum": [
+        "idle",
+        "working",
+        "done",
+        "blocked",
+        "error"
+      ],
+      "type": "string"
+    },
+    "TerminalWaitParams": {
+      "properties": {
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "terminal_id": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "until": {
+          "$ref": "#/schemas/WaitPredicate"
+        }
+      },
+      "required": [
+        "terminal_id",
+        "timeout_ms",
+        "until"
+      ],
+      "type": "object"
+    },
+    "TerminalWaitResult": {
+      "properties": {
+        "matched": {
+          "type": "boolean"
+        },
+        "status": {
+          "$ref": "#/schemas/TerminalStatus"
+        },
+        "timed_out": {
+          "type": "boolean"
+        },
+        "turn": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "matched",
+        "status",
+        "timed_out",
+        "turn"
+      ],
+      "type": "object"
+    },
+    "TextEdit": {
+      "properties": {
+        "new_text": {
+          "type": "string"
+        },
+        "old_text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "new_text",
+        "old_text"
+      ],
+      "type": "object"
+    },
+    "TokenCreateParams": {
+      "description": "`system.token_create` parameters (`role = \"admin\"` only).",
+      "properties": {
+        "allowed_machines": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "role": {
+          "type": "string"
+        },
+        "ttl_seconds": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "role",
+        "ttl_seconds"
+      ],
+      "type": "object"
+    },
+    "TokenCreateResult": {
+      "description": "`system.token_create` response.",
+      "properties": {
+        "expires_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "raw_token": {
+          "type": "string"
+        },
+        "token_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "expires_at_ms",
+        "raw_token",
+        "token_id"
+      ],
+      "type": "object"
+    },
+    "TokenMode": {
+      "description": "Token mutation mode for `system.principal_upsert`.",
+      "enum": [
+        "keep",
+        "append",
+        "replace"
+      ],
+      "type": "string"
+    },
+    "WaitPredicate": {
+      "description": "Explicit wait predicate for `terminal.wait`.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "status_in"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "items": {
+                "$ref": "#/schemas/TerminalStatus"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "turn_gt"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "output_contains"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "exited"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "WorkerEvent": {
+      "description": "Worker-emitted internal events delivered via `events.emit` (Ch 0 Notification).",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "terminal_status_changed"
+              ],
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/schemas/TerminalStatus"
+            },
+            "terminal_id": {
+              "type": "string"
+            },
+            "turn": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "status",
+            "terminal_id",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "foreground": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/TerminalForeground"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "enum": [
+                "terminal_foreground_changed"
+              ],
+              "type": "string"
+            },
+            "terminal_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "terminal_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "exit_code": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "terminal_exited"
+              ],
+              "type": "string"
+            },
+            "signal": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "terminal_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "agent_session_updated"
+              ],
+              "type": "string"
+            },
+            "native_session_id": {
+              "type": "string"
+            },
+            "resolved_cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "native_session_id",
+            "session_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "agent_turn_state_changed"
+              ],
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/schemas/AgentTurnState"
+            },
+            "stop_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "turn_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session_id",
+            "state",
+            "turn_id"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  }
+}

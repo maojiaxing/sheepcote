@@ -1,0 +1,227 @@
+{
+  "methods": [
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/conflict"
+        },
+        {
+          "$ref": "./components.json#/errors/busy"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "machine.add",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/MachineAddParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/MachineRecord"
+        }
+      },
+      "summary": "Register a --via external pipe machine node (admin only)",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        }
+      ],
+      "name": "machine.list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/MachineListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/MachineListResult"
+        }
+      },
+      "summary": "List machines visible to the calling principal",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "machine.remove",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/MachineRemoveParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/MachineRemoveResult"
+        }
+      },
+      "summary": "Remove a --via machine node and stop its supervisor (admin only)",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "machine.register_tunnel",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/MachineRegisterTunnelParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/MachineRegisterTunnelResult"
+        }
+      },
+      "summary": "Register an outbound reverse tunnel and reconcile active_terminal_ids",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "machine.exec",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/MachineExecParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/MachineExecResult"
+        }
+      },
+      "summary": "Execute a non-interactive command within worker sandbox prefixes (512 KiB capture cap)",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/unsupported_mode"
+        },
+        {
+          "$ref": "./components.json#/errors/busy"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "machine.exec_stream",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/MachineExecStreamParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/MachineExecStreamResult"
+        }
+      },
+      "summary": "Execute a command with byte-transparent framed Ch >= 1 stdio (and optional Stderr frame)",
+      "x-notification": false
+    }
+  ],
+  "namespace": "machine"
+}

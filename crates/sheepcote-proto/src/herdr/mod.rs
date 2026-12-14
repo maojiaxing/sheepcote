@@ -2,7 +2,7 @@
 //!
 //! Gated behind the default-enabled `herdr` Cargo feature so pure native consumers
 //! of `sheepcote-proto` can opt out via `default-features = false`.
-//! Evolves independently from `schema/current.openrpc.json` via `schema/herdr.openrpc.json`
+//! Evolves independently from `schema/current/` via `schema/herdr.openrpc.json`
 //! and `schema/herdr.released.openrpc.json`.
 
 pub mod methods;

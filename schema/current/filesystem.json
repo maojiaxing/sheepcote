@@ -1,0 +1,312 @@
+{
+  "methods": [
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "filesystem.read",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/FilesystemReadParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/FilesystemReadResult"
+        }
+      },
+      "summary": "Read up to 1 MiB of file bytes (base64 encoded) within worker sandbox roots",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "filesystem.write",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/FilesystemWriteParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/FilesystemWriteResult"
+        }
+      },
+      "summary": "Atomically write base64 content to a file within worker sandbox roots",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "filesystem.edit",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/FilesystemEditParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/FilesystemEditResult"
+        }
+      },
+      "summary": "Apply ordered exact-once find/replace edits atomically",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/unsupported_mode"
+        },
+        {
+          "$ref": "./components.json#/errors/quota_exceeded"
+        },
+        {
+          "$ref": "./components.json#/errors/busy"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "filesystem.upload_begin",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/FilesystemUploadBeginParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/FilesystemUploadBeginResult"
+        }
+      },
+      "summary": "Begin a framed streaming upload to a path or terminal staging directory",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "filesystem.upload_finish",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/FilesystemUploadFinishParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/FilesystemUploadFinishResult"
+        }
+      },
+      "summary": "Wait on stream completion barrier, verify SHA-256, and commit upload",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "filesystem.upload_abort",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/FilesystemUploadAbortParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/FilesystemAbortResult"
+        }
+      },
+      "summary": "Abort an in-flight filesystem upload and remove temporary staging file",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/unsupported_mode"
+        },
+        {
+          "$ref": "./components.json#/errors/busy"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "filesystem.download_begin",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/FilesystemDownloadBeginParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/FilesystemDownloadBeginResult"
+        }
+      },
+      "summary": "Begin a framed streaming download of a file over Ch >= 1",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "filesystem.download_abort",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/FilesystemDownloadAbortParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/FilesystemAbortResult"
+        }
+      },
+      "summary": "Abort an active streaming download channel",
+      "x-notification": false
+    }
+  ],
+  "namespace": "filesystem"
+}

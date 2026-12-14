@@ -1,0 +1,229 @@
+{
+  "components": {
+    "$ref": "./components.json"
+  },
+  "info": {
+    "description": "Dual-stack (SSH + WebSocket) cross-platform Rust multi-agent runtime contract",
+    "title": "sheepcote OpenRPC Control Plane",
+    "version": "0.1.0"
+  },
+  "methods": [
+    {
+      "$ref": "./system.json#/methods/0"
+    },
+    {
+      "$ref": "./system.json#/methods/1"
+    },
+    {
+      "$ref": "./system.json#/methods/2"
+    },
+    {
+      "$ref": "./system.json#/methods/3"
+    },
+    {
+      "$ref": "./system.json#/methods/4"
+    },
+    {
+      "$ref": "./system.json#/methods/5"
+    },
+    {
+      "$ref": "./system.json#/methods/6"
+    },
+    {
+      "$ref": "./system.json#/methods/7"
+    },
+    {
+      "$ref": "./system.json#/methods/8"
+    },
+    {
+      "$ref": "./system.json#/methods/9"
+    },
+    {
+      "$ref": "./terminal.json#/methods/0"
+    },
+    {
+      "$ref": "./terminal.json#/methods/1"
+    },
+    {
+      "$ref": "./terminal.json#/methods/2"
+    },
+    {
+      "$ref": "./terminal.json#/methods/3"
+    },
+    {
+      "$ref": "./terminal.json#/methods/4"
+    },
+    {
+      "$ref": "./terminal.json#/methods/5"
+    },
+    {
+      "$ref": "./terminal.json#/methods/6"
+    },
+    {
+      "$ref": "./terminal.json#/methods/7"
+    },
+    {
+      "$ref": "./terminal.json#/methods/8"
+    },
+    {
+      "$ref": "./terminal.json#/methods/9"
+    },
+    {
+      "$ref": "./terminal.json#/methods/10"
+    },
+    {
+      "$ref": "./terminal.json#/methods/11"
+    },
+    {
+      "$ref": "./filesystem.json#/methods/0"
+    },
+    {
+      "$ref": "./filesystem.json#/methods/1"
+    },
+    {
+      "$ref": "./filesystem.json#/methods/2"
+    },
+    {
+      "$ref": "./filesystem.json#/methods/3"
+    },
+    {
+      "$ref": "./filesystem.json#/methods/4"
+    },
+    {
+      "$ref": "./filesystem.json#/methods/5"
+    },
+    {
+      "$ref": "./filesystem.json#/methods/6"
+    },
+    {
+      "$ref": "./filesystem.json#/methods/7"
+    },
+    {
+      "$ref": "./store.json#/methods/0"
+    },
+    {
+      "$ref": "./store.json#/methods/1"
+    },
+    {
+      "$ref": "./store.json#/methods/2"
+    },
+    {
+      "$ref": "./store.json#/methods/3"
+    },
+    {
+      "$ref": "./store.json#/methods/4"
+    },
+    {
+      "$ref": "./store.json#/methods/5"
+    },
+    {
+      "$ref": "./store.json#/methods/6"
+    },
+    {
+      "$ref": "./store.json#/methods/7"
+    },
+    {
+      "$ref": "./store.json#/methods/8"
+    },
+    {
+      "$ref": "./agent.json#/methods/0"
+    },
+    {
+      "$ref": "./agent.json#/methods/1"
+    },
+    {
+      "$ref": "./agent.json#/methods/2"
+    },
+    {
+      "$ref": "./agent.json#/methods/3"
+    },
+    {
+      "$ref": "./agent.json#/methods/4"
+    },
+    {
+      "$ref": "./agent.json#/methods/5"
+    },
+    {
+      "$ref": "./agent.json#/methods/6"
+    },
+    {
+      "$ref": "./agent.json#/methods/7"
+    },
+    {
+      "$ref": "./agent.json#/methods/8"
+    },
+    {
+      "$ref": "./agent.json#/methods/9"
+    },
+    {
+      "$ref": "./agent.json#/methods/10"
+    },
+    {
+      "$ref": "./agent.json#/methods/11"
+    },
+    {
+      "$ref": "./agent.json#/methods/12"
+    },
+    {
+      "$ref": "./agent.json#/methods/13"
+    },
+    {
+      "$ref": "./inbox.json#/methods/0"
+    },
+    {
+      "$ref": "./inbox.json#/methods/1"
+    },
+    {
+      "$ref": "./inbox.json#/methods/2"
+    },
+    {
+      "$ref": "./inbox.json#/methods/3"
+    },
+    {
+      "$ref": "./inbox.json#/methods/4"
+    },
+    {
+      "$ref": "./inbox.json#/methods/5"
+    },
+    {
+      "$ref": "./inbox.json#/methods/6"
+    },
+    {
+      "$ref": "./inbox.json#/methods/7"
+    },
+    {
+      "$ref": "./inbox.json#/methods/8"
+    },
+    {
+      "$ref": "./inbox.json#/methods/9"
+    },
+    {
+      "$ref": "./events.json#/methods/0"
+    },
+    {
+      "$ref": "./events.json#/methods/1"
+    },
+    {
+      "$ref": "./events.json#/methods/2"
+    },
+    {
+      "$ref": "./machine.json#/methods/0"
+    },
+    {
+      "$ref": "./machine.json#/methods/1"
+    },
+    {
+      "$ref": "./machine.json#/methods/2"
+    },
+    {
+      "$ref": "./machine.json#/methods/3"
+    },
+    {
+      "$ref": "./machine.json#/methods/4"
+    },
+    {
+      "$ref": "./machine.json#/methods/5"
+    }
+  ],
+  "openrpc": "1.2.6"
+}

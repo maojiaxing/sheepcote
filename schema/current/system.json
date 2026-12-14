@@ -1,0 +1,303 @@
+{
+  "methods": [
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        }
+      ],
+      "name": "system.hello",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/HelloParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/HelloResult"
+        }
+      },
+      "summary": "Negotiate protocol generation, framing mode, and capability flags",
+      "x-notification": false
+    },
+    {
+      "errors": [],
+      "name": "system.ping",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/PingParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/PingResult"
+        }
+      },
+      "summary": "Bidirectional 15-second keepalive heartbeat on Channel 0",
+      "x-notification": false
+    },
+    {
+      "errors": [],
+      "name": "rpc.discover",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/DiscoverParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": true
+      },
+      "summary": "Return the live OpenRPC 1.x specification document",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        }
+      ],
+      "name": "system.status",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/StatusParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/StatusResult"
+        }
+      },
+      "summary": "Return process role, uptime, and active session/tunnel/terminal counts",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "system.reload",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/ReloadParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/ReloadResult"
+        }
+      },
+      "summary": "Hot-reload quotas and sandbox settings from disk without overwriting redb principals",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "system.inspect",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/InspectParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/InspectResult"
+        }
+      },
+      "summary": "Typed operational health, relay buffer, lease, and GC pending summary (admin only)",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "system.principal_upsert",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/PrincipalUpsertParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/PrincipalUpsertResult"
+        }
+      },
+      "summary": "Create or update an authoritative principal record (admin only)",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "system.principal_revoke",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/PrincipalRevokeParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/PrincipalRevokeResult"
+        }
+      },
+      "summary": "Revoke a principal and immediately evict all its active sessions (admin only)",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "system.principal_list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/PrincipalListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/PrincipalListResult"
+        }
+      },
+      "summary": "List principals with redacted token_hashes (admin only)",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "system.token_create",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/TokenCreateParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/TokenCreateResult"
+        }
+      },
+      "summary": "Issue a short-lived one-time node enrollment token (admin only)",
+      "x-notification": false
+    }
+  ],
+  "namespace": "system"
+}

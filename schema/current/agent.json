@@ -1,0 +1,549 @@
+{
+  "methods": [
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/conflict"
+        },
+        {
+          "$ref": "./components.json#/errors/busy"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "agent.register",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentRegisterParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentRecord"
+        }
+      },
+      "summary": "Register or update a logical agent owned by the calling principal",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/conflict"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "agent.unregister",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentUnregisterParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentUnregisterResult"
+        }
+      },
+      "summary": "Unregister an agent (Conflict on pending inbox tasks unless force=true)",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        }
+      ],
+      "name": "agent.heartbeat",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentHeartbeatParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentHeartbeatResult"
+        }
+      },
+      "summary": "Update in-memory agent presence and last_seen_ms without disk write",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        }
+      ],
+      "name": "agent.get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentRecord"
+        }
+      },
+      "summary": "Retrieve a logical agent record",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        }
+      ],
+      "name": "agent.list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentListResult"
+        }
+      },
+      "summary": "List logical agents filtered by labels, machine, or online presence",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "agent.profile_list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentProfileListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentProfileListResult"
+        }
+      },
+      "summary": "List configured managed agent profiles and probed capabilities on a target machine",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/conflict"
+        },
+        {
+          "$ref": "./components.json#/errors/busy"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "agent.session_open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentSessionOpenParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentSessionRecord"
+        }
+      },
+      "summary": "Create a managed agent session record on Hub (deferred process launch)",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/conflict"
+        },
+        {
+          "$ref": "./components.json#/errors/busy"
+        },
+        {
+          "$ref": "./components.json#/errors/unsupported_mode"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "agent.session_fork",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentSessionForkParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentSessionRecord"
+        }
+      },
+      "summary": "Fork an existing managed agent session immediately on Worker via ACP session/fork",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "agent.session_get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentSessionGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentSessionRecord"
+        }
+      },
+      "summary": "Retrieve a managed agent session record with live active turn summary",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "agent.session_list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentSessionListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentSessionListResult"
+        }
+      },
+      "summary": "List managed agent sessions visible to the caller with cursor pagination",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "agent.session_close",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentSessionCloseParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentSessionCloseResult"
+        }
+      },
+      "summary": "Close a managed agent session and release Worker process pool & turn buffers",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/conflict"
+        },
+        {
+          "$ref": "./components.json#/errors/busy"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "agent.turn_start",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentTurnStartParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentTurnStartResult"
+        }
+      },
+      "summary": "Submit an asynchronous agent turn prompt on Worker (idempotent, non-blocking)",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/unsupported_mode"
+        },
+        {
+          "$ref": "./components.json#/errors/busy"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "agent.turn_attach",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentTurnAttachParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentTurnAttachResult"
+        }
+      },
+      "summary": "Attach a reconnectable bidirectional framed Ch >= 1 stream to an agent turn",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "agent.turn_cancel",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentTurnCancelParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentTurnCancelResult"
+        }
+      },
+      "summary": "Request graceful cancellation of an active agent turn",
+      "x-notification": false
+    }
+  ],
+  "namespace": "agent"
+}

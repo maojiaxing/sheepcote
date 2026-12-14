@@ -5,10 +5,14 @@ use sheepcote_proto::frame::{
     DECODE_RESERVE_CAP, MAX_CH0_FRAME_LEN, MAX_STREAM_FRAME_LEN,
 };
 use sheepcote_proto::methods::{FeatureFlag, HelloParams};
-use sheepcote_proto::openrpc::{generate_openrpc_document, schema_is_backward_compatible};
+use sheepcote_proto::openrpc::{
+    bundle_split_openrpc_documents, generate_namespace_openrpc_document, generate_openrpc_document,
+    generate_split_openrpc_documents, schema_is_backward_compatible, OPENRPC_NAMESPACES,
+};
 use sheepcote_proto::rpc::{
     canonical_params_bytes, ErrorKind, RpcError, RpcId, RpcMessage, RpcRequest, RpcResponse,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use tokio_util::codec::{Decoder, Encoder};
 
@@ -23,33 +27,70 @@ fn workspace_root() -> PathBuf {
 
 #[test]
 fn schema_is_fresh() {
-    let doc = generate_openrpc_document();
-    let pretty = serde_json::to_string_pretty(&doc).unwrap() + "\n";
-    let schema_path = workspace_root().join("schema").join("current.openrpc.json");
+    let expected_files = generate_split_openrpc_documents();
+    let schema_dir = workspace_root().join("schema").join("current");
+    let legacy_single = workspace_root().join("schema").join("current.openrpc.json");
 
     if std::env::var("UPDATE_SCHEMA").as_deref() == Ok("1") {
-        if let Some(parent) = schema_path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
+        std::fs::create_dir_all(&schema_dir).unwrap();
+        let expected_names: BTreeSet<&String> = expected_files.keys().collect();
+        if let Ok(entries) = std::fs::read_dir(&schema_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !expected_names.contains(&name) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
         }
-        std::fs::write(&schema_path, &pretty).unwrap();
+        for (filename, doc) in &expected_files {
+            let pretty = serde_json::to_string_pretty(doc).unwrap() + "\n";
+            std::fs::write(schema_dir.join(filename), &pretty).unwrap();
+        }
+        if legacy_single.exists() {
+            let _ = std::fs::remove_file(&legacy_single);
+        }
         return;
     }
 
-    let on_disk = std::fs::read_to_string(&schema_path).unwrap_or_else(|e| {
+    assert!(
+        !legacy_single.exists(),
+        "legacy schema/current.openrpc.json still exists; remove it or run UPDATE_SCHEMA=1"
+    );
+
+    let mut actual_names = BTreeSet::new();
+    let entries = std::fs::read_dir(&schema_dir).unwrap_or_else(|e| {
         panic!(
             "Failed to read {}: {e}. Run `UPDATE_SCHEMA=1 cargo test -p sheepcote-proto --test schema_guard`",
-            schema_path.display()
+            schema_dir.display()
         )
     });
+    for entry in entries {
+        let entry = entry.unwrap();
+        actual_names.insert(entry.file_name().to_string_lossy().into_owned());
+    }
+    let expected_names: BTreeSet<String> = expected_files.keys().cloned().collect();
     assert_eq!(
-        on_disk, pretty,
-        "schema/current.openrpc.json is stale; regenerate with UPDATE_SCHEMA=1"
+        actual_names, expected_names,
+        "schema/current/ file set mismatch; regenerate with UPDATE_SCHEMA=1"
     );
+
+    for (filename, doc) in &expected_files {
+        let pretty = serde_json::to_string_pretty(doc).unwrap() + "\n";
+        let path = schema_dir.join(filename);
+        let on_disk = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!("Failed to read {}: {e}", path.display());
+        });
+        assert_eq!(
+            on_disk, pretty,
+            "schema/current/{filename} is stale; regenerate with UPDATE_SCHEMA=1"
+        );
+    }
 }
 
 #[test]
 fn schema_backward_compatibility_guard() {
-    let released_path = workspace_root()
+    let released_dir = workspace_root().join("schema").join("released");
+    let released_single = workspace_root()
         .join("schema")
         .join("released.openrpc.json");
     let current = generate_openrpc_document();
@@ -67,14 +108,182 @@ fn schema_backward_compatibility_guard() {
     let errs = schema_is_backward_compatible(&current, &broken).unwrap_err();
     assert!(errs.iter().any(|e| e.contains("system.ping")));
 
-    if !released_path.exists() {
-        // Pre-v1.0: skip released check until schema/released.openrpc.json is frozen.
+    let released = if released_dir.is_dir() {
+        let mut map = BTreeMap::new();
+        for entry in std::fs::read_dir(&released_dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".json") {
+                let val: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
+                map.insert(name, val);
+            }
+        }
+        bundle_split_openrpc_documents(&map).expect("failed bundling schema/released/ directory")
+    } else if released_single.exists() {
+        serde_json::from_str(&std::fs::read_to_string(&released_single).unwrap()).unwrap()
+    } else {
+        // Pre-v1.0: skip released check until schema/released/ is frozen.
         return;
-    }
-    let released: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&released_path).unwrap()).unwrap();
+    };
     schema_is_backward_compatible(&released, &current)
-        .expect("breaking schema change against schema/released.openrpc.json");
+        .expect("breaking schema change against released OpenRPC schema");
+}
+
+#[test]
+fn openrpc_refs_are_deduplicated_and_valid() {
+    let doc = generate_openrpc_document();
+
+    fn walk_and_check(root: &serde_json::Value, node: &serde_json::Value, path: &str) {
+        match node {
+            serde_json::Value::Object(map) => {
+                assert!(
+                    !map.contains_key("definitions"),
+                    "unexpected inline `definitions` found at {path}; all subschemas must be hoisted into #/components/schemas/"
+                );
+                if let Some(ref_str) = map.get("$ref").and_then(|v| v.as_str()) {
+                    let ptr = ref_str
+                        .strip_prefix('#')
+                        .unwrap_or_else(|| panic!("non-local $ref `{ref_str}` at {path}"));
+                    assert!(
+                        root.pointer(ptr).is_some(),
+                        "dangling $ref `{ref_str}` at {path}"
+                    );
+                }
+                for (k, v) in map {
+                    walk_and_check(root, v, &format!("{path}/{k}"));
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for (idx, v) in arr.iter().enumerate() {
+                    walk_and_check(root, v, &format!("{path}[{idx}]"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    walk_and_check(&doc, &doc, "");
+
+    // Verify `schema_is_backward_compatible` detects breaking changes through `$ref`.
+    let mut added_req = doc.clone();
+    added_req["components"]["schemas"]["HelloParams"]["required"] = json!(["features", "new_req"]);
+    let errs = schema_is_backward_compatible(&doc, &added_req).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("system.hello") && e.contains("new_req")),
+        "expected breaking required param detection through $ref, got: {errs:?}"
+    );
+
+    let mut removed_prop = doc.clone();
+    removed_prop["components"]["schemas"]["HelloResult"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("protocol_generation");
+    let errs = schema_is_backward_compatible(&doc, &removed_prop).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("system.hello") && e.contains("protocol_generation")),
+        "expected breaking removed result property detection through $ref, got: {errs:?}"
+    );
+
+    // Cross-format compatibility: legacy inline schema vs new `$ref` schema.
+    let legacy_inline = json!({
+        "methods": [
+            {
+                "name": "system.hello",
+                "params": [{
+                    "name": "params",
+                    "schema": { "type": "object", "properties": {}, "required": [] }
+                }],
+                "result": {
+                    "name": "result",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "protocol_generation": { "type": "integer" }
+                        }
+                    }
+                }
+            }
+        ]
+    });
+    assert!(schema_is_backward_compatible(&legacy_inline, &doc).is_ok());
+
+    // Verify split multi-file layout round-trips identically to the bundled single document,
+    // and every cross-file `$ref` resolves cleanly.
+    let split = generate_split_openrpc_documents();
+    assert_eq!(split.len(), OPENRPC_NAMESPACES.len() + 2);
+    for (filename, file_doc) in &split {
+        fn check_split_refs(
+            all_files: &BTreeMap<String, serde_json::Value>,
+            cur_file: &str,
+            cur_doc: &serde_json::Value,
+            node: &serde_json::Value,
+            path: &str,
+        ) {
+            match node {
+                serde_json::Value::Object(map) => {
+                    assert!(
+                        !map.contains_key("definitions"),
+                        "unexpected inline `definitions` in {cur_file}:{path}"
+                    );
+                    if let Some(ref_str) = map.get("$ref").and_then(|v| v.as_str()) {
+                        if let Some(ptr) = ref_str.strip_prefix('#') {
+                            assert!(
+                                cur_doc.pointer(ptr).is_some(),
+                                "dangling local $ref `{ref_str}` in {cur_file}:{path}"
+                            );
+                        } else if let Some((file_part, ptr)) = ref_str.split_once('#') {
+                            let target_name = file_part.trim_start_matches("./");
+                            let target_doc = all_files.get(target_name).unwrap_or_else(|| {
+                                panic!("missing target file `{target_name}` referenced by `{ref_str}` in {cur_file}:{path}")
+                            });
+                            assert!(
+                                target_doc.pointer(ptr).is_some(),
+                                "dangling cross-file $ref `{ref_str}` in {cur_file}:{path}"
+                            );
+                        } else {
+                            let target_name = ref_str.trim_start_matches("./");
+                            assert!(
+                                all_files.contains_key(target_name),
+                                "missing target file `{target_name}` referenced by `{ref_str}` in {cur_file}:{path}"
+                            );
+                        }
+                    }
+                    for (k, v) in map {
+                        check_split_refs(all_files, cur_file, cur_doc, v, &format!("{path}/{k}"));
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for (idx, v) in arr.iter().enumerate() {
+                        check_split_refs(
+                            all_files,
+                            cur_file,
+                            cur_doc,
+                            v,
+                            &format!("{path}[{idx}]"),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        check_split_refs(&split, filename, file_doc, file_doc, "");
+    }
+
+    let rebundled = bundle_split_openrpc_documents(&split).unwrap();
+    assert_eq!(
+        rebundled, doc,
+        "re-bundling schema/current/ must match generate_openrpc_document() verbatim"
+    );
+
+    // Verify per-namespace self-contained export has zero dangling refs.
+    for &ns in OPENRPC_NAMESPACES {
+        let ns_doc = generate_namespace_openrpc_document(ns).unwrap();
+        walk_and_check(&ns_doc, &ns_doc, ns);
+    }
+    assert!(generate_namespace_openrpc_document("nonexistent").is_none());
 }
 
 #[test]
@@ -156,7 +365,11 @@ fn native_hello_schema_purity_and_open_enums() {
         .iter()
         .find(|m| m["name"] == "system.hello")
         .expect("system.hello registered");
-    let hello_props = hello_method["params"][0]["schema"]["properties"]
+    assert_eq!(
+        hello_method["params"][0]["schema"]["$ref"],
+        "#/components/schemas/HelloParams"
+    );
+    let hello_props = doc["components"]["schemas"]["HelloParams"]["properties"]
         .as_object()
         .unwrap();
     assert!(
