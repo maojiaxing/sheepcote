@@ -92,7 +92,7 @@ jobs:
             musl: true
             cc_env: CC_aarch64_unknown_linux_musl
             export_schema: false
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
             musl: false
@@ -125,8 +125,8 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/zig-global-cache
-          key: release-${{ matrix.target }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: release-${{ matrix.target }}-zig-${{ env.ZIG_VERSION }}-
+          key: release-${{ matrix.os }}-${{ matrix.target }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-${{ matrix.os }}-${{ matrix.target }}-zig-${{ env.ZIG_VERSION }}-
 
       - uses: Swatinem/rust-cache@v2
         with:
