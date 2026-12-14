@@ -18,7 +18,6 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   ZIG_VERSION: "0.15.2"
-  ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
 
 jobs:
   verify:
@@ -125,7 +124,7 @@ jobs:
 
       - uses: actions/cache@v4
         with:
-          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}
+          path: ${{ runner.temp }}/zig-global-cache
           key: release-${{ matrix.target }}-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: release-${{ matrix.target }}-zig-${{ env.ZIG_VERSION }}-
 
@@ -146,6 +145,8 @@ jobs:
       - name: Build release binary (Linux musl)
         if: matrix.musl
         shell: bash
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
         run: |
           set -euo pipefail
           export "${{ matrix.cc_env }}=musl-gcc"
@@ -153,6 +154,8 @@ jobs:
 
       - name: Build release binary (macOS / Windows)
         if: ${{ !matrix.musl }}
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
         run: cargo build --release --locked --bin sheepcote --target "${{ matrix.target }}"
 
       - name: Static Link Audit (Linux musl)
