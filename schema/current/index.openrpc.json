@@ -5,7 +5,7 @@
   "info": {
     "description": "Dual-stack (SSH + WebSocket) cross-platform Rust multi-agent runtime contract",
     "title": "sheepcote OpenRPC Control Plane",
-    "version": "0.1.0"
+    "version": "0.1.1"
   },
   "methods": [
     {
