@@ -21,6 +21,9 @@ pub struct KnownAcpPreset {
     pub auth_env_vars: &'static [&'static str],
     /// Relative paths under `$HOME` whose existence indicates credentials are likely configured.
     pub auth_home_files: &'static [&'static str],
+    /// `(env var naming a relocatable config dir, files relative to it)` — agents that move their
+    /// `$HOME` state elsewhere (`CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `CODEX_HOME`, ...).
+    pub config_dir_auth: Option<(&'static str, &'static [&'static str])>,
 }
 
 /// Known ACP-compatible binaries scanned by `AgentDiscovery` (read-only).
@@ -31,6 +34,7 @@ pub const KNOWN_ACP_PRESETS: &[KnownAcpPreset] = &[
         binary: "pi-acp",
         auth_env_vars: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
         auth_home_files: &[".pi/agent/auth.json"],
+        config_dir_auth: Some(("PI_CODING_AGENT_DIR", &["auth.json"])),
     },
     KnownAcpPreset {
         preset: "claude",
@@ -38,6 +42,7 @@ pub const KNOWN_ACP_PRESETS: &[KnownAcpPreset] = &[
         binary: "claude-code-acp",
         auth_env_vars: &["ANTHROPIC_API_KEY"],
         auth_home_files: &[".claude/.credentials.json", ".claude.json"],
+        config_dir_auth: Some(("CLAUDE_CONFIG_DIR", &[".credentials.json", ".claude.json"])),
     },
     KnownAcpPreset {
         preset: "codex",
@@ -45,6 +50,7 @@ pub const KNOWN_ACP_PRESETS: &[KnownAcpPreset] = &[
         binary: "codex-acp",
         auth_env_vars: &["OPENAI_API_KEY"],
         auth_home_files: &[".codex/auth.json"],
+        config_dir_auth: Some(("CODEX_HOME", &["auth.json"])),
     },
     KnownAcpPreset {
         preset: "gemini",
@@ -52,6 +58,7 @@ pub const KNOWN_ACP_PRESETS: &[KnownAcpPreset] = &[
         binary: "gemini",
         auth_env_vars: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         auth_home_files: &[".gemini/oauth_creds.json", ".gemini/settings.json"],
+        config_dir_auth: None,
     },
     KnownAcpPreset {
         preset: "opencode",
@@ -59,6 +66,7 @@ pub const KNOWN_ACP_PRESETS: &[KnownAcpPreset] = &[
         binary: "opencode",
         auth_env_vars: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
         auth_home_files: &[".local/share/opencode/auth.json"],
+        config_dir_auth: None,
     },
     KnownAcpPreset {
         preset: "cursor",
@@ -66,6 +74,7 @@ pub const KNOWN_ACP_PRESETS: &[KnownAcpPreset] = &[
         binary: "cursor-agent",
         auth_env_vars: &["CURSOR_API_KEY"],
         auth_home_files: &[".cursor/cli-config.json"],
+        config_dir_auth: None,
     },
     KnownAcpPreset {
         preset: "kiro",
@@ -73,6 +82,7 @@ pub const KNOWN_ACP_PRESETS: &[KnownAcpPreset] = &[
         binary: "kiro-cli",
         auth_env_vars: &["AWS_ACCESS_KEY_ID", "AWS_PROFILE"],
         auth_home_files: &[".kiro/credentials.json"],
+        config_dir_auth: None,
     },
 ];
 
@@ -92,7 +102,10 @@ pub fn probe_preset_auth_status(preset: Option<&str>) -> AgentAuthStatus {
     let Some(meta) = KNOWN_ACP_PRESETS.iter().find(|k| k.preset == p) else {
         return AgentAuthStatus::Unknown;
     };
-    if meta.auth_env_vars.is_empty() && meta.auth_home_files.is_empty() {
+    if meta.auth_env_vars.is_empty()
+        && meta.auth_home_files.is_empty()
+        && meta.config_dir_auth.is_none()
+    {
         return AgentAuthStatus::Unknown;
     }
     for key in meta.auth_env_vars {
@@ -107,7 +120,28 @@ pub fn probe_preset_auth_status(preset: Option<&str>) -> AgentAuthStatus {
             }
         }
     }
+    // Relocated state dir (`CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `CODEX_HOME`, ...): the
+    // credentials no longer live under `$HOME`, so check the overridden dir instead.
+    if let Some((env_key, files)) = meta.config_dir_auth {
+        if let Some(dir) = env_dir(env_key) {
+            if files.iter().any(|f| dir.join(f).exists()) {
+                return AgentAuthStatus::Ready;
+            }
+        }
+    }
     AgentAuthStatus::MissingCredentials
+}
+
+/// Reads `key` as a non-empty directory path.
+fn env_dir(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Resolves pi's agent dir, honoring `PI_CODING_AGENT_DIR` (fallback `$HOME/.pi/agent`).
+pub fn pi_agent_dir() -> Option<PathBuf> {
+    env_dir("PI_CODING_AGENT_DIR").or_else(|| user_home_dir().map(|h| h.join(".pi").join("agent")))
 }
 
 fn user_home_dir() -> Option<PathBuf> {
@@ -161,6 +195,13 @@ pub fn gui_extra_search_dirs() -> Vec<PathBuf> {
             dirs.push(home.join(".cargo").join("bin"));
             dirs.push(home.join(".local").join("bin"));
         }
+    }
+    // pi installs its own binaries (managed `bin/`, and npm-installed ACP agents such as
+    // `pi-acp`) under the agent dir, which `PI_CODING_AGENT_DIR` can relocate.
+    if let Some(pi_dir) = pi_agent_dir() {
+        dirs.push(pi_dir.join("bin"));
+        dirs.push(pi_dir.join("npm").join("bin"));
+        dirs.push(pi_dir.join("npm").join("node_modules").join(".bin"));
     }
     dirs
 }
@@ -495,4 +536,39 @@ pub fn binary_fingerprint(program: &str, env_path: Option<&str>) -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{}:{size}:{mtime}", resolved.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_agent_dir_honors_env_override_and_auth_probe_finds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("auth.json"), b"{}").unwrap();
+        let prev = std::env::var_os("PI_CODING_AGENT_DIR");
+        std::env::set_var("PI_CODING_AGENT_DIR", dir.path());
+        assert_eq!(pi_agent_dir().as_deref(), Some(dir.path()));
+        assert_eq!(probe_preset_auth_status(Some("pi")), AgentAuthStatus::Ready);
+        match prev {
+            Some(v) => std::env::set_var("PI_CODING_AGENT_DIR", v),
+            None => std::env::remove_var("PI_CODING_AGENT_DIR"),
+        }
+    }
+
+    #[test]
+    fn claude_auth_probe_honors_claude_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".credentials.json"), b"{}").unwrap();
+        let prev = std::env::var_os("CLAUDE_CONFIG_DIR");
+        std::env::set_var("CLAUDE_CONFIG_DIR", dir.path());
+        assert_eq!(
+            probe_preset_auth_status(Some("claude")),
+            AgentAuthStatus::Ready
+        );
+        match prev {
+            Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
+            None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+        }
+    }
 }
