@@ -1,11 +1,11 @@
 //! `inbox` namespace service: 6-state leased queue, per-agent `Notify`, hop/fanout/rate
 //! circuit breakers, atomic attachment verification, and 1s lease expiry sweep.
 
-use crate::security::HubPolicyEngine;
+use crate::security::CloudPolicyEngine;
 use crate::services::agent::{labels_match, AgentService};
 use crate::services::events::EventBus;
 use crate::services::{paginate_sorted, SlidingWindowRateLimiter};
-use sheepcote_core::config::HubConfig;
+use sheepcote_core::config::CloudConfig;
 use sheepcote_core::ports::{CallContext, PrincipalRecord};
 use sheepcote_proto::methods::{
     AgentTarget, DeliveryItem, DeliveryStatus, EventPayload, InboxAckParams, InboxCancelParams,
@@ -37,8 +37,8 @@ pub struct InboxPolicyConfig {
     pub send_rate_per_principal_min: u32,
 }
 
-impl From<&HubConfig> for InboxPolicyConfig {
-    fn from(c: &HubConfig) -> Self {
+impl From<&CloudConfig> for InboxPolicyConfig {
+    fn from(c: &CloudConfig) -> Self {
         Self {
             delivery_lease_ms: c.inbox_delivery_lease_s.saturating_mul(1000),
             ack_lease_ms: c.inbox_ack_lease_s.saturating_mul(1000),
@@ -56,13 +56,13 @@ impl From<&HubConfig> for InboxPolicyConfig {
     }
 }
 
-/// Hub-authoritative 6-state leased inbox service.
+/// Cloud-authoritative 6-state leased inbox service.
 #[derive(Clone)]
 pub struct InboxService {
     storage: StorageHandle,
     agents: AgentService,
     events: EventBus,
-    policy: HubPolicyEngine,
+    policy: CloudPolicyEngine,
     cfg: Arc<RwLock<InboxPolicyConfig>>,
     agent_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     agent_rate: Arc<Mutex<SlidingWindowRateLimiter>>,
@@ -74,22 +74,22 @@ impl InboxService {
         storage: StorageHandle,
         agents: AgentService,
         events: EventBus,
-        hub_cfg: &HubConfig,
+        cloud_cfg: &CloudConfig,
     ) -> Self {
         Self {
             storage,
             agents,
             events,
-            policy: HubPolicyEngine::new(),
-            cfg: Arc::new(RwLock::new(InboxPolicyConfig::from(hub_cfg))),
+            policy: CloudPolicyEngine::new(),
+            cfg: Arc::new(RwLock::new(InboxPolicyConfig::from(cloud_cfg))),
             agent_notifiers: Arc::new(Mutex::new(HashMap::new())),
             agent_rate: Arc::new(Mutex::new(SlidingWindowRateLimiter::default())),
             principal_rate: Arc::new(Mutex::new(SlidingWindowRateLimiter::default())),
         }
     }
 
-    pub fn update_config(&self, hub_cfg: &HubConfig) {
-        *self.cfg.write().unwrap() = InboxPolicyConfig::from(hub_cfg);
+    pub fn update_config(&self, cloud_cfg: &CloudConfig) {
+        *self.cfg.write().unwrap() = InboxPolicyConfig::from(cloud_cfg);
     }
 
     fn notifier_for(&self, agent_id: &str) -> Arc<Notify> {

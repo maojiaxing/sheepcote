@@ -59,7 +59,7 @@ impl ChannelAllocator {
     }
 }
 
-/// Callback interface handled by Hub or Worker for incoming Channel 0 RPCs, notifications,
+/// Callback interface handled by Cloud or Worker for incoming Channel 0 RPCs, notifications,
 /// relayed `Ch >= 1` frames, and session disconnect cleanup.
 #[async_trait]
 pub trait SessionHandler: Send + Sync + 'static {
@@ -67,7 +67,7 @@ pub trait SessionHandler: Send + Sync + 'static {
 
     async fn handle_notification(&self, _session: SessionHandle, _notif: RpcNotification) {}
 
-    /// Returns `true` if the handler consumed this `Ch >= 1` frame (e.g. Hub multi-hop relay).
+    /// Returns `true` if the handler consumed this `Ch >= 1` frame (e.g. Cloud multi-hop relay).
     async fn intercept_channel_frame(
         &self,
         _session: &SessionHandle,

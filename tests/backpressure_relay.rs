@@ -1,9 +1,9 @@
 //! Backpressure & HoL-blocking isolation gate (`backpressure_relay`).
 //!
-//! Runs against real `HubRuntime` + real `WorkerRuntime`: Client A downloads a real file
+//! Runs against real `CloudRuntime` + real `WorkerRuntime`: Client A downloads a real file
 //! (default `24 MiB` for PR CI, or `200 MiB` via `SHEEPCOTE_BACKPRESSURE_BYTES=209715200`)
 //! through `shaper.rs` (`10 Mbps` / `50 ms` RTT), while Client B executes concurrent control
-//! RPCs (`system.status`, `agent.list`, `machine.exec`) over the SAME Hub <-> Worker tunnel.
+//! RPCs (`system.status`, `agent.list`, `machine.exec`) over the SAME Cloud <-> Worker tunnel.
 
 mod common;
 
@@ -11,13 +11,13 @@ use common::shaper::spawn_shaped_proxy;
 use common::stub_services::ClientStubHandler;
 use common::{generate_test_ssh_key, generate_test_tls, sha256_hex};
 use serde_json::json;
-use sheepcote_core::config::{BootstrapPrincipal, HubConfig, WorkerConfig};
+use sheepcote_core::config::{BootstrapPrincipal, CloudConfig, WorkerConfig};
 use sheepcote_core::ports::{NamespaceAccess, PrincipalRecord};
 use sheepcote_proto::frame::{FrameKind, INITIAL_CHANNEL_CREDIT};
 use sheepcote_proto::methods::FeatureFlag;
 use sheepcote_proto::rpc::ErrorKind;
 use sheepcote_runtime::{
-    spawn_framed_session, HubRuntime, SessionConfig, SessionRegistry, WorkerRuntime,
+    spawn_framed_session, CloudRuntime, SessionConfig, SessionRegistry, WorkerRuntime,
     RELAY_RESERVATION_PER_CHANNEL,
 };
 use sheepcote_transport::http::client::{connect_ws_direct, connect_ws_tunnel};
@@ -40,7 +40,7 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
         .and_then(|s| s.parse().ok())
         .unwrap_or(24 * 1024 * 1024);
 
-    let hub_dir = TempDir::new().unwrap();
+    let cloud_dir = TempDir::new().unwrap();
     let worker_dir = TempDir::new().unwrap();
     let work_root = TempDir::new().unwrap();
 
@@ -54,8 +54,8 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
     std::fs::write(&big_file, &file_bytes).unwrap();
     drop(file_bytes);
 
-    let (hub_ssh_host_key, _) = generate_test_ssh_key();
-    let hub_ssh_fp = host_key_fingerprint(&hub_ssh_host_key);
+    let (cloud_ssh_host_key, _) = generate_test_ssh_key();
+    let cloud_ssh_fp = host_key_fingerprint(&cloud_ssh_host_key);
     let tls = generate_test_tls();
 
     let (client_ssh_key, client_ssh_fp) = generate_test_ssh_key();
@@ -63,9 +63,9 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
 
     let mut admin_ns = BTreeMap::new();
     admin_ns.insert("*".to_string(), NamespaceAccess::ReadWrite);
-    let hub = HubRuntime::start(
-        HubConfig {
-            state_dir: hub_dir.path().to_path_buf(),
+    let cloud = CloudRuntime::start(
+        CloudConfig {
+            state_dir: cloud_dir.path().to_path_buf(),
             rpc_rate_limit_per_principal_min: 5000, // allow high-frequency Client B probe loop
             bootstrap_principals: vec![BootstrapPrincipal {
                 id: "admin".into(),
@@ -79,7 +79,7 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
                 allowed_machines: vec!["*".into()],
                 allowed_agent_profiles: None,
             }],
-            ..HubConfig::default()
+            ..CloudConfig::default()
         },
         None,
         None,
@@ -91,10 +91,10 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
 
     let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ssh_addr = ssh_listener.local_addr().unwrap();
-    let h_c = Arc::clone(&hub);
+    let h_c = Arc::clone(&cloud);
     let sd = shutdown_rx.clone();
     tokio::spawn(async move {
-        let _ = serve_ssh(ssh_listener, hub_ssh_host_key, h_c.clone(), h_c, sd).await;
+        let _ = serve_ssh(ssh_listener, cloud_ssh_host_key, h_c.clone(), h_c, sd).await;
     });
 
     let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -102,11 +102,11 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
     let tls_cfg =
         build_tls_server_config_der(vec![tls.cert_der.clone()], tls.key_der, None).unwrap();
     let app_state = HttpAppState {
-        dispatcher: hub.clone(),
-        acceptor: hub.clone(),
-        authenticator: hub.clone(),
-        events: hub.clone(),
-        health: hub.clone(),
+        dispatcher: cloud.clone(),
+        acceptor: cloud.clone(),
+        authenticator: cloud.clone(),
+        events: cloud.clone(),
+        health: cloud.clone(),
     };
     let sd = shutdown_rx.clone();
     tokio::spawn(async move {
@@ -187,12 +187,12 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
         },
     );
 
-    // Client B over SSH hitting the SAME Hub <-> Worker tunnel
+    // Client B over SSH hitting the SAME Cloud <-> Worker tunnel
     let client_b_t = connect_ssh_direct(
         &format!("ssh://{ssh_addr}"),
         "admin",
         client_ssh_key,
-        Some(&hub_ssh_fp),
+        Some(&cloud_ssh_fp),
     )
     .await
     .unwrap();
@@ -224,11 +224,11 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
     let dl_ch = dl_begin.result.unwrap()["channel"].as_u64().unwrap() as u32;
     let mut dl_rx = client_a.register_channel(dl_ch, 32);
 
-    assert_eq!(hub.relay.reserved_bytes(), RELAY_RESERVATION_PER_CHANNEL);
+    assert_eq!(cloud.relay.reserved_bytes(), RELAY_RESERVATION_PER_CHANNEL);
 
     let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done_b = Arc::clone(&done_flag);
-    let hub_b = Arc::clone(&hub);
+    let cloud_b = Arc::clone(&cloud);
     let client_b_task = tokio::spawn(async move {
         let mut count = 0usize;
         while !done_b.load(std::sync::atomic::Ordering::Relaxed) {
@@ -244,7 +244,7 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
                 .await
                 .unwrap();
             assert!(ex.error.is_none());
-            assert!(hub_b.relay.reserved_bytes() <= 128 * 1024 * 1024);
+            assert!(cloud_b.relay.reserved_bytes() <= 128 * 1024 * 1024);
             count += 1;
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
@@ -278,14 +278,14 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
     assert_eq!(close_sha.as_deref(), Some(expected_sha.as_str()));
     assert_eq!(hex::encode(hasher.finalize()), expected_sha);
 
-    let mut hub_lats = hub.forward_latencies_us();
-    hub_lats.sort_unstable();
-    assert!(!hub_lats.is_empty());
-    let p95_ms = (hub_lats[(hub_lats.len() * 95) / 100] as f64) / 1000.0;
+    let mut cloud_lats = cloud.forward_latencies_us();
+    cloud_lats.sort_unstable();
+    assert!(!cloud_lats.is_empty());
+    let p95_ms = (cloud_lats[(cloud_lats.len() * 95) / 100] as f64) / 1000.0;
     println!(
-        "backpressure_relay(real services): downloaded={} MiB forward_samples={} hub_forward_p95={:.2}ms client_b_iters={}",
+        "backpressure_relay(real services): downloaded={} MiB forward_samples={} cloud_forward_p95={:.2}ms client_b_iters={}",
         download_bytes / (1024 * 1024),
-        hub_lats.len(),
+        cloud_lats.len(),
         p95_ms,
         client_b_iters
     );
@@ -295,13 +295,13 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
         .unwrap_or(250.0);
     assert!(
         p95_ms < max_p95_ms,
-        "Hub internal forwarding P95 {:.2}ms exceeded {:.0} ms budget",
+        "Cloud internal forwarding P95 {:.2}ms exceeded {:.0} ms budget",
         p95_ms,
         max_p95_ms
     );
 
     // Verify global relay cap (`Busy`) + abrupt Client A disconnect RAII cleanup
-    hub.relay
+    cloud.relay
         .update_global_limit(2 * INITIAL_CHANNEL_CREDIT as u64);
     let c1 = client_a
         .call_rpc(
@@ -330,12 +330,12 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
 
     client_a.close();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while hub.relay.reserved_bytes() > 0 && Instant::now() < deadline {
+    while cloud.relay.reserved_bytes() > 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(hub.relay.reserved_bytes(), 0);
-    assert_eq!(hub.relay.active_relay_pairs_count(), 0);
-    assert_eq!(hub.relay.active_tunnels_count(), 1);
+    assert_eq!(cloud.relay.reserved_bytes(), 0);
+    assert_eq!(cloud.relay.active_relay_pairs_count(), 0);
+    assert_eq!(cloud.relay.active_tunnels_count(), 1);
 
     shaper_task.abort();
     let _ = shutdown_tx.send(true);

@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Args)]
 pub struct PrincipalArgs {
-    /// Override Hub state directory for online LocalIpc calls
+    /// Override Cloud state directory for online LocalIpc calls
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
-    /// Explicitly operate offline on a stopped Hub database (requires `--db-path`)
+    /// Explicitly operate offline on a stopped Cloud database (requires `--db-path`)
     #[arg(long)]
     pub offline: bool,
     /// Path to `state.redb` when `--offline` is specified
@@ -67,7 +67,7 @@ pub enum PrincipalAction {
 
 #[derive(Debug, Args)]
 pub struct TokenArgs {
-    /// Override Hub state directory for online LocalIpc calls
+    /// Override Cloud state directory for online LocalIpc calls
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
 

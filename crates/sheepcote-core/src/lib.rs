@@ -8,7 +8,7 @@ pub mod holder_ipc;
 pub mod local_ipc;
 pub mod ports;
 
-pub use config::{parse_byte_size, CloudConfig, HubConfig, HubRole, SheepcoteConfig, WorkerConfig};
+pub use config::{parse_byte_size, CloudConfig, CloudRole, SheepcoteConfig, WorkerConfig};
 pub use holder_ipc::{
     HolderActiveTerminal, HolderErrorPayload, HolderFrame, HolderIpcCodec, HolderIpcError,
     HOLDER_MAX_FRAME_LEN, HOLDER_PROTOCOL_VERSION,

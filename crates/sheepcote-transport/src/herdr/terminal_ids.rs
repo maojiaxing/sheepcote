@@ -21,7 +21,7 @@ struct Entries {
     by_address: BTreeMap<String, String>,
 }
 
-/// A cloneable bidirectional map shared by all Herdr connections served by a Hub.
+/// A cloneable bidirectional map shared by all Herdr connections served by a Cloud.
 #[derive(Debug, Clone, Default)]
 pub struct HerdrTerminalAddressMap {
     entries: Arc<Mutex<Entries>>,
@@ -29,7 +29,7 @@ pub struct HerdrTerminalAddressMap {
 }
 
 impl HerdrTerminalAddressMap {
-    /// Opens (or creates) the persisted mapping under the configured Hub state directory.
+    /// Opens (or creates) the persisted mapping under the configured Cloud state directory.
     pub fn open(state_dir: &Path) -> Self {
         let path = state_dir.join(MAP_FILE);
         let entries = std::fs::read(&path)

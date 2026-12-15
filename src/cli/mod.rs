@@ -1,10 +1,10 @@
+pub mod cloud;
 pub mod config;
 pub mod connect;
 pub mod core;
 pub mod debug;
 pub mod herdr;
 pub mod holder;
-pub mod hub;
 pub mod principal;
 pub mod schema;
 
@@ -31,13 +31,13 @@ pub struct Cli {
 pub enum Command {
     /// Start the authoritative sheepcote Cloud server (embedded russh + axum HTTPS/WebSocket + LocalIpc)
     #[command(alias = "hub")]
-    Cloud(hub::HubArgs),
+    Cloud(cloud::CloudArgs),
     /// Start the Worker `core` daemon (zero inbound network ports; outbound reverse tunnel + LocalIpc)
     Core(core::CoreArgs),
     /// Hidden: per-node network-free PTY holder daemon (auto-spawned by `core`)
     #[command(hide = true)]
     Holder(holder::HolderArgs),
-    /// Enroll a worker with a one-time short token (`connect <hub_url> --token ...`) or run `--stdio` bridge
+    /// Enroll a worker with a one-time short token (`connect <cloud_url> --token ...`) or run `--stdio` bridge
     Connect(connect::ConnectArgs),
     /// Invoke a single OpenRPC method directly against LocalIpc
     Rpc(connect::RpcArgs),
@@ -57,7 +57,7 @@ pub enum Command {
 
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Cloud(args) => hub::run(cli.config.as_deref(), args).await,
+        Command::Cloud(args) => cloud::run(cli.config.as_deref(), args).await,
         Command::Core(args) => core::run(cli.config.as_deref(), args).await,
         Command::Holder(args) => holder::run(args).await,
         Command::Connect(args) => connect::run(cli.config.as_deref(), args).await,

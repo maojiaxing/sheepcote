@@ -1,8 +1,8 @@
 //! `events` service & bounded `(epoch_id, seq)` `EventBus` (16,384 entries / <= 32 MiB)
 //! with multi-user `Principal` visibility filtering and `ResyncRequired` sentinel.
 
-use crate::hub_relay::HubRelay;
-use crate::security::HubPolicyEngine;
+use crate::cloud_relay::CloudRelay;
+use crate::security::CloudPolicyEngine;
 use crate::services::agent::AgentService;
 use crate::session::SessionHandle;
 use sheepcote_core::ports::{CallContext, EventReceiver, PrincipalRecord};
@@ -45,7 +45,7 @@ pub struct EventBus {
     state: Arc<Mutex<BusState>>,
     tx: broadcast::Sender<EventEnvelope>,
     storage: StorageHandle,
-    policy: HubPolicyEngine,
+    policy: CloudPolicyEngine,
 }
 
 impl EventBus {
@@ -64,7 +64,7 @@ impl EventBus {
             })),
             tx,
             storage,
-            policy: HubPolicyEngine::new(),
+            policy: CloudPolicyEngine::new(),
         }
     }
 
@@ -389,7 +389,7 @@ impl EventBus {
         })
     }
 
-    /// Unified Hub-side processor for Worker-originated events from BOTH `events.emit`
+    /// Unified Cloud-side processor for Worker-originated events from BOTH `events.emit`
     /// (reverse tunnel / Standalone) AND `--via` `events.subscribe` bridge (R4).
     pub async fn apply_worker_event(
         &self,
@@ -504,7 +504,7 @@ impl EventBus {
     pub async fn handle_emit(
         &self,
         session: &SessionHandle,
-        relay: &HubRelay,
+        relay: &CloudRelay,
         agents: &AgentService,
         params: EventsEmitParams,
         trace_id: Option<String>,

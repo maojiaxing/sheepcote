@@ -48,7 +48,7 @@ impl MonotonicClock {
     }
 }
 
-/// Optional atomic idempotency record attached to a Hub authoritative write command.
+/// Optional atomic idempotency record attached to a Cloud authoritative write command.
 #[derive(Debug, Clone)]
 pub struct IdempotencyCommit {
     pub principal_id: String,

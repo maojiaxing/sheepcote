@@ -1,8 +1,8 @@
-//! Hub multi-hop machine router, `--via` pipe supervisor, and hop-by-hop bounded channel relay.
+//! Cloud multi-hop machine router, `--via` pipe supervisor, and hop-by-hop bounded channel relay.
 //!
 //! Enforces all §D relay invariants:
 //! - Monotonic `conn_id` CAS takeover on machine reconnect (stale disconnect never evicts newer conn)
-//! - Explicit distinction between 4 cross-machine relayed streaming methods and 3 Hub-local methods
+//! - Explicit distinction between 4 cross-machine relayed streaming methods and 3 Cloud-local methods
 //! - Responder-allocated odd/even channel IDs (`result.channel` rewrite only; client `params` untouched)
 //! - Exact `256 KiB` static reservation per active relay channel under global `128 MiB` hard cap (`Busy`)
 //! - Strict hop-by-hop `Credit` forwarding (never grants upstream credit until downstream returns credit)
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 /// Static memory reservation charged per active relay channel (256 KiB).
 pub const RELAY_RESERVATION_PER_CHANNEL: u64 = INITIAL_CHANNEL_CREDIT as u64;
 
-/// The exact 5 streaming methods relayed across Hub between client and worker.
+/// The exact 5 streaming methods relayed across Cloud between client and worker.
 pub fn is_cross_machine_stream_method(method: &str) -> bool {
     matches!(
         method,
@@ -35,8 +35,8 @@ pub fn is_cross_machine_stream_method(method: &str) -> bool {
     )
 }
 
-/// The exact 3 streaming methods terminated directly on Hub.
-pub fn is_hub_local_stream_method(method: &str) -> bool {
+/// The exact 3 streaming methods terminated directly on Cloud.
+pub fn is_cloud_local_stream_method(method: &str) -> bool {
     matches!(
         method,
         "store.stream_put_begin" | "store.stream_get_begin" | "events.subscribe"
@@ -90,15 +90,15 @@ struct RelayState {
     via_supervisors: HashMap<String, tokio::task::JoinHandle<()>>,
 }
 
-/// Hub multi-hop machine routing & bounded channel relay engine.
+/// Cloud multi-hop machine routing & bounded channel relay engine.
 #[derive(Clone)]
-pub struct HubRelay {
+pub struct CloudRelay {
     state: Arc<Mutex<RelayState>>,
     reserved_bytes: Arc<AtomicU64>,
     global_limit_bytes: Arc<AtomicU64>,
 }
 
-impl HubRelay {
+impl CloudRelay {
     pub fn new(global_limit_bytes: u64) -> Self {
         Self {
             state: Arc::new(Mutex::new(RelayState {
@@ -156,7 +156,7 @@ impl HubRelay {
         &self,
         principal: &PrincipalRecord,
         selector: &MachineSelector,
-        policy: &crate::security::HubPolicyEngine,
+        policy: &crate::security::CloudPolicyEngine,
     ) -> Option<String> {
         let guard = self.state.lock().unwrap();
         let mut candidates: Vec<&ConnectedMachine> = guard
@@ -255,7 +255,7 @@ impl HubRelay {
             .collect()
     }
 
-    /// Atomically reserves `256 KiB` against the Hub global relay buffer hard cap (`128 MiB`).
+    /// Atomically reserves `256 KiB` against the Cloud global relay buffer hard cap (`128 MiB`).
     fn try_reserve_relay_slot(&self) -> Result<(), RpcError> {
         let limit = self.global_limit_bytes.load(Ordering::Relaxed);
         loop {
@@ -264,7 +264,7 @@ impl HubRelay {
             if next > limit {
                 return Err(RpcError::from_kind(
                     ErrorKind::Busy,
-                    format!("Hub global relay buffer hard cap reached ({cur} / {limit} bytes)"),
+                    format!("Cloud global relay buffer hard cap reached ({cur} / {limit} bytes)"),
                 )
                 .with_retry_after(200));
             }
@@ -295,7 +295,7 @@ impl HubRelay {
     /// Forwards an RPC request from `client_session` to target `machine_id`.
     ///
     /// For the 4 cross-machine streaming methods:
-    /// 1. Pre-reserves `256 KiB` against Hub global `128 MiB` hard cap (`ErrorKind::Busy` if full).
+    /// 1. Pre-reserves `256 KiB` against Cloud global `128 MiB` hard cap (`ErrorKind::Busy` if full).
     /// 2. Allocates `client_ch` on `client_session` (responder parity) without altering client `params`.
     /// 3. Forwards RPC to worker, obtains `worker_ch` from `result.channel`, installs bidirectional
     ///    `(client_conn, client_ch) <-> (worker_conn, worker_ch)` relay with early-frame holding.
@@ -545,7 +545,7 @@ impl HubRelay {
     /// Intercepts an inbound `Ch >= 1` frame on `session`.
     ///
     /// Returns `None` if the frame belongs to an active relay route (and was forwarded/buffered),
-    /// or `Some(frame)` if the channel is local to Hub (`store.*`, `events.subscribe`).
+    /// or `Some(frame)` if the channel is local to Cloud (`store.*`, `events.subscribe`).
     pub fn intercept_frame(&self, session: &SessionHandle, mut frame: Frame) -> Option<Frame> {
         let key = EndpointKey {
             conn_id: session.conn_id(),
@@ -578,7 +578,7 @@ impl HubRelay {
 
             if frame.kind == FrameKind::Credit {
                 // Hop-by-hop credit pass-through:
-                // 1) Replenish local outbound scheduler credit on THIS session so Hub can send more to it;
+                // 1) Replenish local outbound scheduler credit on THIS session so Cloud can send more to it;
                 // 2) Forward the exact Credit delta upstream to the peer so the peer can resume sending!
                 if let Ok(delta) = frame.parse_credit() {
                     session.scheduler().add_credit(frame.channel, delta);
@@ -785,7 +785,7 @@ impl HubRelay {
                 match dialer.spawn_via_pipe(&via_command, &via_args).await {
                     Ok(transport) => {
                         attempt = 0;
-                        // ViaPipe convention: Hub is initiator (odd channels), remote stdio is acceptor (even).
+                        // ViaPipe convention: Cloud is initiator (odd channels), remote stdio is acceptor (even).
                         let cfg = SessionConfig {
                             is_initiator: true,
                             immediate_concurrency: 64,

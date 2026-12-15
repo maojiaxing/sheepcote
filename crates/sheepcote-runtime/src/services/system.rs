@@ -2,7 +2,7 @@
 //! `reload`, `inspect`, and admin-only `principal_*` / `token_create`).
 
 #[cfg(feature = "cloud")]
-use crate::hub_relay::HubRelay;
+use crate::cloud_relay::CloudRelay;
 #[cfg(feature = "cloud")]
 use crate::services::paginate_sorted;
 use crate::session::SessionHandle;
@@ -78,7 +78,7 @@ pub fn handle_status(
     role: &str,
     started_at: Instant,
     registry: &SessionRegistry,
-    relay: &HubRelay,
+    relay: &CloudRelay,
     storage: &StorageHandle,
 ) -> StatusResult {
     let active_terminals = storage
@@ -114,7 +114,7 @@ pub async fn handle_reload(
 #[cfg(feature = "cloud")]
 pub async fn handle_inspect(
     registry: &SessionRegistry,
-    relay: &HubRelay,
+    relay: &CloudRelay,
     storage: &StorageHandle,
     blobs: &BlobManager,
 ) -> Result<InspectResult, RpcError> {

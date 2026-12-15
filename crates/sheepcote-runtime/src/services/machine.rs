@@ -1,12 +1,12 @@
 //! `machine` namespace service:
-//! - Hub side: `add` (`--via` admin-only), `list`, `remove`, `register_tunnel`
+//! - Cloud side: `add` (`--via` admin-only), `list`, `remove`, `register_tunnel`
 //! - Worker side: `exec` (512 KiB capture cap + `WorkerLocalSandbox`) and
 //!   `exec_stream` (byte-transparent framed stdio + negotiated `Stderr` frame + exit code `Close`)
 
 #[cfg(feature = "cloud")]
 mod cloud_machine {
-    use crate::hub_relay::{ConnectedMachine, HubRelay};
-    use crate::security::HubPolicyEngine;
+    use crate::cloud_relay::{ConnectedMachine, CloudRelay};
+    use crate::security::CloudPolicyEngine;
     use crate::services::agent::AgentService;
     use crate::services::events::EventBus;
     use crate::session::{SessionHandle, SessionHandler, SessionRegistry};
@@ -25,12 +25,12 @@ mod cloud_machine {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-// ---- Hub-side Machine Management ----
+// ---- Cloud-side Machine Management ----
 
 #[allow(clippy::too_many_arguments)]
-pub async fn hub_machine_add(
+pub async fn cloud_machine_add(
     storage: &StorageHandle,
-    relay: &HubRelay,
+    relay: &CloudRelay,
     dialer: Option<&Arc<dyn TransportDialer>>,
     handler: Arc<dyn SessionHandler>,
     registry: SessionRegistry,
@@ -100,7 +100,7 @@ pub async fn hub_machine_add(
 pub fn spawn_via_machine_supervisor(
     stored: StoredMachineRecord,
     storage: StorageHandle,
-    relay: HubRelay,
+    relay: CloudRelay,
     dialer: Arc<dyn TransportDialer>,
     handler: Arc<dyn SessionHandler>,
     registry: SessionRegistry,
@@ -206,9 +206,9 @@ pub fn spawn_via_machine_supervisor(
     );
 }
 
-pub async fn hub_machine_remove(
+pub async fn cloud_machine_remove(
     storage: &StorageHandle,
-    relay: &HubRelay,
+    relay: &CloudRelay,
     events: &EventBus,
     params: MachineRemoveParams,
     trace_id: Option<String>,
@@ -239,10 +239,10 @@ pub async fn hub_machine_remove(
     Ok(MachineRemoveResult { removed: true })
 }
 
-pub fn hub_machine_list(
+pub fn cloud_machine_list(
     storage: &StorageHandle,
-    relay: &HubRelay,
-    policy: &HubPolicyEngine,
+    relay: &CloudRelay,
+    policy: &CloudPolicyEngine,
     principal: &PrincipalRecord,
 ) -> Result<MachineListResult, RpcError> {
     let mut by_id: BTreeMap<String, MachineRecord> = BTreeMap::new();
@@ -321,11 +321,11 @@ pub fn hub_machine_list(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn hub_register_tunnel(
+pub async fn cloud_register_tunnel(
     session: &SessionHandle,
     storage: &StorageHandle,
-    relay: &HubRelay,
-    policy: &HubPolicyEngine,
+    relay: &CloudRelay,
+    policy: &CloudPolicyEngine,
     events: &EventBus,
     agents: &AgentService,
     params: MachineRegisterTunnelParams,
@@ -528,7 +528,7 @@ fn payload_to_worker_event(payload: EventPayload) -> Option<WorkerEvent> {
 
 #[cfg(feature = "cloud")]
 pub use cloud_machine::{
-    hub_machine_add, hub_machine_list, hub_machine_remove, hub_register_tunnel,
+    cloud_machine_add, cloud_machine_list, cloud_machine_remove, cloud_register_tunnel,
     spawn_via_machine_supervisor,
 };
 

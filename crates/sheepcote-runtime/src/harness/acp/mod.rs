@@ -1023,7 +1023,7 @@ impl Harness for AcpHarness {
         )
         .await;
 
-        // 4) Emit `SessionBound` and trigger immediate Hub `AgentSessionUpdated` write-back
+        // 4) Emit `SessionBound` and trigger immediate Cloud `AgentSessionUpdated` write-back
         sink.on_session_bound(&native_sid);
         sink.emit(AgentTurnStreamEvent::SessionBound {
             native_session_id: native_sid.clone(),

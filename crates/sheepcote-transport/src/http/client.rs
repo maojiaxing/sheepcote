@@ -26,7 +26,7 @@ use tokio_rustls::TlsConnector;
 pub struct HttpEnrollmentOutcome {
     pub principal_id: String,
     pub bearer_token: String,
-    pub hub_tls_fingerprint: Option<String>,
+    pub cloud_tls_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,30 +36,30 @@ pub struct TlsClientAuth {
 }
 
 /// Whether the URL explicitly selects the plaintext transport.
-pub fn is_plain_http_url(hub_url: &str) -> bool {
-    hub_url.starts_with("http://") || hub_url.starts_with("ws://")
+pub fn is_plain_http_url(cloud_url: &str) -> bool {
+    cloud_url.starts_with("http://") || cloud_url.starts_with("ws://")
 }
 
 /// Whether the URL selects an HTTP-based transport.
-pub fn is_http_url(hub_url: &str) -> bool {
-    is_plain_http_url(hub_url) || hub_url.starts_with("https://") || hub_url.starts_with("wss://")
+pub fn is_http_url(cloud_url: &str) -> bool {
+    is_plain_http_url(cloud_url) || cloud_url.starts_with("https://") || cloud_url.starts_with("wss://")
 }
 
 /// Parses an HTTP(S) or WS(S) URL into `(host, port, host_header)`.
-pub fn parse_http_target(hub_url: &str) -> Result<(String, u16, String)> {
-    let rest = hub_url
+pub fn parse_http_target(cloud_url: &str) -> Result<(String, u16, String)> {
+    let rest = cloud_url
         .strip_prefix("https://")
-        .or_else(|| hub_url.strip_prefix("wss://"))
-        .or_else(|| hub_url.strip_prefix("http://"))
-        .or_else(|| hub_url.strip_prefix("ws://"))
-        .unwrap_or(hub_url);
+        .or_else(|| cloud_url.strip_prefix("wss://"))
+        .or_else(|| cloud_url.strip_prefix("http://"))
+        .or_else(|| cloud_url.strip_prefix("ws://"))
+        .unwrap_or(cloud_url);
     let authority = rest.split('/').next().unwrap_or("").trim();
     if authority.is_empty() {
-        return Err(anyhow!("empty HTTP/WSS hub authority in `{hub_url}`"));
+        return Err(anyhow!("empty HTTP/WSS cloud authority in `{cloud_url}`"));
     }
     if !authority.ends_with(']') {
         if let Some((host, port)) = authority.rsplit_once(':') {
-            let port = port.parse().context("invalid port in hub_url")?;
+            let port = port.parse().context("invalid port in cloud_url")?;
             return Ok((
                 host.trim_matches(['[', ']']).to_string(),
                 port,
@@ -118,18 +118,18 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> HttpIo for T {}
 type HttpStream = Box<dyn HttpIo>;
 
 async fn connect_http(
-    hub_url: &str,
+    cloud_url: &str,
     expected_tls_fingerprint: Option<&str>,
     trust_on_first_use: bool,
     mtls_identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 ) -> Result<(HttpStream, String, Option<String>)> {
-    let plain = is_plain_http_url(hub_url);
+    let plain = is_plain_http_url(cloud_url);
     if plain && (expected_tls_fingerprint.is_some() || mtls_identity.is_some()) {
         return Err(anyhow!(
             "TLS fingerprints and client certificates require https:// or wss://"
         ));
     }
-    let (host, port, authority) = parse_http_target(hub_url)?;
+    let (host, port, authority) = parse_http_target(cloud_url)?;
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
         .with_context(|| format!("failed TCP connect to {host}:{port}"))?;
@@ -179,18 +179,18 @@ struct EnrollResp {
 
 /// Calls `POST /v1/enroll`, with fingerprint pinning or TOFU available for HTTPS.
 pub async fn post_enroll(
-    hub_url: &str,
+    cloud_url: &str,
     short_token: &str,
     machine_id: &str,
     ssh_pubkey: &str,
     expected_tls_fingerprint: Option<&str>,
     trust_on_first_use: bool,
 ) -> Result<HttpEnrollmentOutcome> {
-    if is_plain_http_url(hub_url) && trust_on_first_use {
+    if is_plain_http_url(cloud_url) && trust_on_first_use {
         return Err(anyhow!("trust on first use requires https:// or wss://"));
     }
     let (stream, authority, fp) =
-        connect_http(hub_url, expected_tls_fingerprint, trust_on_first_use, None).await?;
+        connect_http(cloud_url, expected_tls_fingerprint, trust_on_first_use, None).await?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
     tokio::spawn(async move {
@@ -222,20 +222,20 @@ pub async fn post_enroll(
     Ok(HttpEnrollmentOutcome {
         principal_id: parsed.principal_id,
         bearer_token: parsed.bearer_token,
-        hub_tls_fingerprint: fp,
+        cloud_tls_fingerprint: fp,
     })
 }
 
 /// Executes a single JSON-RPC 2.0 request over `POST /v1/rpc`.
 pub async fn post_rpc(
-    hub_url: &str,
+    cloud_url: &str,
     bearer_token: Option<&str>,
     expected_tls_fingerprint: Option<&str>,
     mtls_identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     rpc_req: &RpcRequest,
 ) -> Result<RpcResponse> {
     let (stream, authority, _) = connect_http(
-        hub_url,
+        cloud_url,
         expected_tls_fingerprint,
         expected_tls_fingerprint.is_none(),
         mtls_identity,
@@ -270,13 +270,13 @@ pub async fn post_rpc(
 
 /// Opens a direct framed WebSocket session to `/v1/websocket`.
 pub async fn connect_ws_direct(
-    hub_url: &str,
+    cloud_url: &str,
     bearer_token: Option<&str>,
     expected_tls_fingerprint: Option<&str>,
     mtls_identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 ) -> Result<Box<dyn SessionTransport>> {
     connect_ws_path(
-        hub_url,
+        cloud_url,
         "/v1/websocket",
         bearer_token,
         expected_tls_fingerprint,
@@ -288,14 +288,14 @@ pub async fn connect_ws_direct(
 
 /// Opens a Worker outbound reverse tunnel WebSocket session to `/v1/tunnel/{machine}`.
 pub async fn connect_ws_tunnel(
-    hub_url: &str,
+    cloud_url: &str,
     machine_id: &str,
     bearer_token: &str,
     expected_tls_fingerprint: Option<&str>,
 ) -> Result<Box<dyn SessionTransport>> {
     let path = format!("/v1/tunnel/{machine_id}");
     connect_ws_path(
-        hub_url,
+        cloud_url,
         &path,
         Some(bearer_token),
         expected_tls_fingerprint,
@@ -306,7 +306,7 @@ pub async fn connect_ws_tunnel(
 }
 
 async fn connect_ws_path(
-    hub_url: &str,
+    cloud_url: &str,
     path: &str,
     bearer_token: Option<&str>,
     expected_tls_fingerprint: Option<&str>,
@@ -314,14 +314,14 @@ async fn connect_ws_path(
     kind: TransportKind,
 ) -> Result<Box<dyn SessionTransport>> {
     let (stream, authority, _) = connect_http(
-        hub_url,
+        cloud_url,
         expected_tls_fingerprint,
         expected_tls_fingerprint.is_none(),
         mtls_identity,
     )
     .await?;
 
-    let scheme = if is_plain_http_url(hub_url) {
+    let scheme = if is_plain_http_url(cloud_url) {
         "ws"
     } else {
         "wss"
@@ -346,14 +346,14 @@ async fn connect_ws_path(
 
 /// Connects to `GET /v1/events` (SSE) and streams parsed `EventEnvelope` items over an mpsc channel.
 pub async fn connect_sse(
-    hub_url: &str,
+    cloud_url: &str,
     bearer_token: Option<&str>,
     expected_tls_fingerprint: Option<&str>,
     cursor: Option<&EventCursor>,
     scopes: &[EventScope],
 ) -> Result<tokio::sync::mpsc::Receiver<EventEnvelope>> {
     let (stream, authority, _) = connect_http(
-        hub_url,
+        cloud_url,
         expected_tls_fingerprint,
         expected_tls_fingerprint.is_none(),
         None,
@@ -434,12 +434,12 @@ pub async fn connect_sse(
 
 /// Performs a raw GET request (used for `/healthz` and `/metrics`).
 pub async fn get_raw(
-    hub_url: &str,
+    cloud_url: &str,
     path: &str,
     expected_tls_fingerprint: Option<&str>,
 ) -> Result<(u16, String)> {
     let (stream, authority, _) = connect_http(
-        hub_url,
+        cloud_url,
         expected_tls_fingerprint,
         expected_tls_fingerprint.is_none(),
         None,
@@ -487,7 +487,7 @@ impl ServerCertVerifier for PinnedCertVerifier {
                 Ok(ServerCertVerified::assertion())
             } else {
                 Err(rustls::Error::General(format!(
-                    "hub TLS fingerprint mismatch: expected {expected}, got {actual}"
+                    "cloud TLS fingerprint mismatch: expected {expected}, got {actual}"
                 )))
             }
         } else if self.trust_on_first_use {

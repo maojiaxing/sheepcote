@@ -1,4 +1,4 @@
-//! Stage 2 dual-stack transport parity & Hub multi-hop relay gate (`parity_stage2_stub`).
+//! Stage 2 dual-stack transport parity & Cloud multi-hop relay gate (`parity_stage2_stub`).
 //!
 //! Parameterized over all 6 framed connection modes + `POST /v1/rpc` + SSE `GET /v1/events`:
 //! 1. LocalIpc (Plain -> Framed lossless upgrade)
@@ -65,7 +65,7 @@ async fn connect_local_ipc_framed(state_dir: &Path) -> Box<dyn SessionTransport>
         panic!("expected response");
     };
     assert!(resp.error.is_none());
-    assert_eq!(resp.result.unwrap()["role"], "hub");
+    assert_eq!(resp.result.unwrap()["role"], "cloud");
 
     // Now upgrade via `system.hello` with `FeatureFlag::FramedBinary`
     let hello_req = RpcRequest::new(
@@ -99,7 +99,7 @@ async fn connect_local_ipc_framed(state_dir: &Path) -> Box<dyn SessionTransport>
 }
 
 /// Runs the full Stage 2 parity assertions against a connected client session targeting `target_machine`.
-async fn assert_parity_on_session(client: &SessionHandle, target_machine: &str, hub: &StubHub) {
+async fn assert_parity_on_session(client: &SessionHandle, target_machine: &str, cloud: &StubHub) {
     // 1. system.hello with FramedBinary + ExecStderrFrame
     let hello = client
         .call_rpc(
@@ -116,7 +116,7 @@ async fn assert_parity_on_session(client: &SessionHandle, target_machine: &str, 
 
     // 2. Native `system.status`
     let s1 = client.call_rpc("system.status", json!({})).await.unwrap();
-    assert_eq!(s1.result.unwrap()["role"], "hub");
+    assert_eq!(s1.result.unwrap()["role"], "cloud");
 
     // 3. Relayed non-streaming RPC (`machine.exec`)
     let exec_resp = client
@@ -265,14 +265,14 @@ async fn assert_parity_on_session(client: &SessionHandle, target_machine: &str, 
     assert_eq!(stderr_buf, b"stub-stderr");
     assert_eq!(exit_code, Some(42));
 
-    // 7. Hub-local `events.subscribe` on Ch >= 1
+    // 7. Cloud-local `events.subscribe` on Ch >= 1
     let sub = client
         .call_rpc("events.subscribe", json!({}))
         .await
         .unwrap();
     let ev_ch = sub.result.unwrap()["channel"].as_u64().unwrap() as u32;
     let mut ev_rx = client.register_channel(ev_ch, 32);
-    hub.emit_event(EventPayload::MachineConnectionChanged {
+    cloud.emit_event(EventPayload::MachineConnectionChanged {
         machine_id: target_machine.to_string(),
         online: true,
     });
@@ -291,49 +291,49 @@ async fn assert_parity_on_session(client: &SessionHandle, target_machine: &str, 
 #[tokio::test]
 async fn parity_stage2_all_transports_and_multi_hop_relay() {
     install_ring_crypto_provider();
-    let hub_dir = TempDir::new().unwrap();
+    let cloud_dir = TempDir::new().unwrap();
     let via_worker_dir = TempDir::new().unwrap();
 
-    let hub = Arc::new(StubHub::new(128 * 1024 * 1024));
-    let (hub_ssh_host_key, _) = generate_test_ssh_key();
-    let hub_ssh_fp = host_key_fingerprint(&hub_ssh_host_key);
+    let cloud = Arc::new(StubHub::new(128 * 1024 * 1024));
+    let (cloud_ssh_host_key, _) = generate_test_ssh_key();
+    let cloud_ssh_fp = host_key_fingerprint(&cloud_ssh_host_key);
     let tls = generate_test_tls();
 
     let (client_ssh_key, client_ssh_fp) = generate_test_ssh_key();
     let bearer_token = "test-admin-bearer-token-32bytes!";
     let admin = PrincipalRecord::local_admin();
-    hub.add_principal(admin.clone(), Some(&client_ssh_fp), Some(bearer_token));
+    cloud.add_principal(admin.clone(), Some(&client_ssh_fp), Some(bearer_token));
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // Start Hub LocalIpc
-    let hub_ipc_dir = hub_dir.path().to_path_buf();
-    let hub_c = Arc::clone(&hub);
+    // Start Cloud LocalIpc
+    let cloud_ipc_dir = cloud_dir.path().to_path_buf();
+    let cloud_c = Arc::clone(&cloud);
     let sd_rx = shutdown_rx.clone();
     tokio::spawn(async move {
-        let _ = serve_local_ipc(&hub_ipc_dir, hub_c.clone(), hub_c, sd_rx).await;
+        let _ = serve_local_ipc(&cloud_ipc_dir, cloud_c.clone(), cloud_c, sd_rx).await;
     });
 
-    // Start Hub SSH server
+    // Start Cloud SSH server
     let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ssh_addr = ssh_listener.local_addr().unwrap();
-    let hub_c = Arc::clone(&hub);
+    let cloud_c = Arc::clone(&cloud);
     let sd_rx = shutdown_rx.clone();
     tokio::spawn(async move {
-        let _ = serve_ssh(ssh_listener, hub_ssh_host_key, hub_c.clone(), hub_c, sd_rx).await;
+        let _ = serve_ssh(ssh_listener, cloud_ssh_host_key, cloud_c.clone(), cloud_c, sd_rx).await;
     });
 
-    // Start Hub HTTPS/WSS/SSE server
+    // Start Cloud HTTPS/WSS/SSE server
     let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let https_addr = https_listener.local_addr().unwrap();
     let tls_cfg =
         build_tls_server_config_der(vec![tls.cert_der.clone()], tls.key_der, None).unwrap();
     let app_state = HttpAppState {
-        dispatcher: hub.clone(),
-        acceptor: hub.clone(),
-        authenticator: hub.clone(),
-        events: hub.clone(),
-        health: hub.clone(),
+        dispatcher: cloud.clone(),
+        acceptor: cloud.clone(),
+        authenticator: cloud.clone(),
+        events: cloud.clone(),
+        health: cloud.clone(),
     };
     let sd_rx = shutdown_rx.clone();
     tokio::spawn(async move {
@@ -348,7 +348,7 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
 
     // ---- Connect Worker 1 via SSH Reverse Tunnel (`SshReverseTunnel`) ----
     let w_ssh_transport =
-        connect_ssh_tunnel_with_key(&ssh_url, "node", client_ssh_key.clone(), Some(&hub_ssh_fp))
+        connect_ssh_tunnel_with_key(&ssh_url, "node", client_ssh_key.clone(), Some(&cloud_ssh_fp))
             .await
             .expect("worker ssh reverse tunnel");
     let w_ssh_sess = spawn_framed_session(
@@ -433,15 +433,15 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
     let via_sess = spawn_framed_session(
         admin.clone(),
         via_transport,
-        hub.clone(),
-        hub.registry.clone(),
+        cloud.clone(),
+        cloud.registry.clone(),
         SessionConfig {
-            is_initiator: true, // ViaPipe convention: Hub = initiator (odd), stdio_bridge = acceptor (even)
+            is_initiator: true, // ViaPipe convention: Cloud = initiator (odd), stdio_bridge = acceptor (even)
             enable_keepalive: false,
             ..SessionConfig::client_default()
         },
     );
-    hub.relay.register_machine(ConnectedMachine {
+    cloud.relay.register_machine(ConnectedMachine {
         machine_id: "worker-via".into(),
         conn_id: via_sess.conn_id(),
         session: via_sess.clone(),
@@ -457,10 +457,10 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
     // ---- Run parameterized parity across Client modes: LocalIpc, SshDirect, WebSocketDirect ----
     // targeting ALL 3 worker modes (SshReverseTunnel, WebSocketReverseTunnel, ViaPipe)!
     let client_modes: Vec<(&str, Box<dyn SessionTransport>)> = vec![
-        ("LocalIpc", connect_local_ipc_framed(hub_dir.path()).await),
+        ("LocalIpc", connect_local_ipc_framed(cloud_dir.path()).await),
         (
             "SshDirect",
-            connect_ssh_direct(&ssh_url, "admin", client_ssh_key.clone(), Some(&hub_ssh_fp))
+            connect_ssh_direct(&ssh_url, "admin", client_ssh_key.clone(), Some(&cloud_ssh_fp))
                 .await
                 .expect("client SshDirect"),
         ),
@@ -492,7 +492,7 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
         );
         for w in &workers {
             println!("Testing parity: client={mode_name} -> worker={w}");
-            assert_parity_on_session(&client, w, &hub).await;
+            assert_parity_on_session(&client, w, &cloud).await;
         }
         client.close();
     }
@@ -508,7 +508,7 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
     .await
     .unwrap();
     assert!(rpc_ok.error.is_none());
-    assert_eq!(rpc_ok.result.unwrap()["role"], "hub");
+    assert_eq!(rpc_ok.result.unwrap()["role"], "cloud");
 
     // Streaming method on POST /v1/rpc MUST return UnsupportedMode
     let rpc_stream_err = post_rpc(
@@ -540,7 +540,7 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
     .await
     .expect("SSE connect");
     tokio::time::sleep(Duration::from_millis(50)).await;
-    hub.emit_event(EventPayload::MachineConnectionChanged {
+    cloud.emit_event(EventPayload::MachineConnectionChanged {
         machine_id: "worker-ws".into(),
         online: true,
     });
@@ -555,8 +555,8 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
 
     // Verify zero leaked relay reservations
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(hub.relay.reserved_bytes(), 0);
-    assert_eq!(hub.relay.active_relay_pairs_count(), 0);
+    assert_eq!(cloud.relay.reserved_bytes(), 0);
+    assert_eq!(cloud.relay.active_relay_pairs_count(), 0);
 
     let _ = shutdown_tx.send(true);
 }

@@ -1,4 +1,4 @@
-//! `sheepcote connect <hub_url> --token <short_token>`, `connect --stdio` bridge, and `sheepcote rpc`.
+//! `sheepcote connect <cloud_url> --token <short_token>`, `connect --stdio` bridge, and `sheepcote rpc`.
 
 use crate::cli::config::load_config;
 use crate::cli::core::{self as core_cli, CoreArgs};
@@ -14,18 +14,18 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Debug, Args)]
 pub struct ConnectArgs {
-    /// Target Hub URL (`ssh://`, `wss://`, `https://`, `ws://`, or `http://`)
-    pub hub_url: Option<String>,
-    /// One-time short-lived enrollment token issued by Hub
+    /// Target Cloud URL (`ssh://`, `wss://`, `https://`, `ws://`, or `http://`)
+    pub cloud_url: Option<String>,
+    /// One-time short-lived enrollment token issued by Cloud
     #[arg(long)]
     pub token: Option<String>,
     /// Logical machine_id to claim (defaults to system hostname)
     #[arg(long)]
     pub machine_id: Option<String>,
-    /// Expected Hub SSH host fingerprint (`SHA256:...`) or TLS leaf cert SHA-256 hex (not for HTTP/WS)
-    #[arg(long)]
-    pub hub_fingerprint: Option<String>,
-    /// Explicitly trust and pin the Hub fingerprint on first enrollment over SSH or TLS
+    /// Expected Cloud SSH host fingerprint (`SHA256:...`) or TLS leaf cert SHA-256 hex (not for HTTP/WS)
+    #[arg(long, alias = "hub-fingerprint")]
+    pub cloud_fingerprint: Option<String>,
+    /// Explicitly trust and pin the Cloud fingerprint on first enrollment over SSH or TLS
     #[arg(long)]
     pub trust_on_first_use: bool,
     /// Immediately start the `sheepcote core` loop after enrollment
@@ -61,29 +61,29 @@ pub async fn run(config_path: Option<&Path>, args: ConnectArgs) -> Result<()> {
         return run_stdio_bridge(&state_dir).await;
     }
 
-    let hub_url = args
-        .hub_url
-        .ok_or_else(|| anyhow!("missing <hub_url> (e.g. ssh://hub:2222 or wss://hub:8443)"))?;
+    let cloud_url = args
+        .cloud_url
+        .ok_or_else(|| anyhow!("missing <cloud_url> (e.g. ssh://cloud:2222 or wss://cloud:8443)"))?;
     let token = args
         .token
         .ok_or_else(|| anyhow!("missing --token <short_token>"))?;
-    if !hub_url.starts_with("ssh://") && !is_http_url(&hub_url) {
+    if !cloud_url.starts_with("ssh://") && !is_http_url(&cloud_url) {
         return Err(anyhow!(
-            "unsupported hub_url `{hub_url}`: expected ssh://, wss://, https://, ws://, or http://"
+            "unsupported cloud_url `{cloud_url}`: expected ssh://, wss://, https://, ws://, or http://"
         ));
     }
-    if is_plain_http_url(&hub_url) {
-        if args.hub_fingerprint.is_some() || args.trust_on_first_use {
+    if is_plain_http_url(&cloud_url) {
+        if args.cloud_fingerprint.is_some() || args.trust_on_first_use {
             return Err(anyhow!(
-                "--hub-fingerprint and --trust-on-first-use require SSH or TLS, not HTTP/WS"
+                "--cloud-fingerprint and --trust-on-first-use require SSH or TLS, not HTTP/WS"
             ));
         }
         eprintln!(
             "Warning: HTTP/WS is unencrypted; enrollment and bearer tokens are sent in plaintext."
         );
-    } else if args.hub_fingerprint.is_none() && !args.trust_on_first_use {
+    } else if args.cloud_fingerprint.is_none() && !args.trust_on_first_use {
         return Err(anyhow!(
-            "enrollment requires either --hub-fingerprint <sha256> or --trust-on-first-use"
+            "enrollment requires either --cloud-fingerprint <sha256> or --trust-on-first-use"
         ));
     }
 
@@ -97,41 +97,41 @@ pub async fn run(config_path: Option<&Path>, args: ConnectArgs) -> Result<()> {
         .to_openssh()
         .map_err(|e| anyhow!("failed formatting OpenSSH public key: {e}"))?;
 
-    let token_file = if hub_url.starts_with("ssh://") {
+    let token_file = if cloud_url.starts_with("ssh://") {
         let out = enroll_over_ssh(
-            &hub_url,
+            &cloud_url,
             &token,
             &machine_id,
             &ssh_pubkey,
-            args.hub_fingerprint.as_deref(),
+            args.cloud_fingerprint.as_deref(),
             args.trust_on_first_use,
         )
         .await?;
         NodeTokenFile {
-            hub_url: hub_url.clone(),
+            cloud_url: cloud_url.clone(),
             machine_id: machine_id.clone(),
             principal_id: out.principal_id,
             bearer_token: out.bearer_token,
-            hub_ssh_fingerprint: Some(out.hub_ssh_fingerprint),
-            hub_tls_fingerprint: None,
+            cloud_ssh_fingerprint: Some(out.cloud_ssh_fingerprint),
+            cloud_tls_fingerprint: None,
         }
     } else {
         let out = post_enroll(
-            &hub_url,
+            &cloud_url,
             &token,
             &machine_id,
             &ssh_pubkey,
-            args.hub_fingerprint.as_deref(),
+            args.cloud_fingerprint.as_deref(),
             args.trust_on_first_use,
         )
         .await?;
         NodeTokenFile {
-            hub_url: hub_url.clone(),
+            cloud_url: cloud_url.clone(),
             machine_id: machine_id.clone(),
             principal_id: out.principal_id,
             bearer_token: Some(out.bearer_token),
-            hub_ssh_fingerprint: None,
-            hub_tls_fingerprint: out.hub_tls_fingerprint,
+            cloud_ssh_fingerprint: None,
+            cloud_tls_fingerprint: out.cloud_tls_fingerprint,
         }
     };
 
@@ -150,7 +150,7 @@ pub async fn run(config_path: Option<&Path>, args: ConnectArgs) -> Result<()> {
             "enrolled": true,
             "machine_id": token_file.machine_id,
             "principal_id": token_file.principal_id,
-            "hub_url": token_file.hub_url,
+            "cloud_url": token_file.cloud_url,
             "token_file": token_path.display().to_string(),
         })
     );

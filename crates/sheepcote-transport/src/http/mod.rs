@@ -1,4 +1,4 @@
-//! Hub `axum` 0.8 HTTPS/WSS/SSE server, outbound HTTPS/WSS/SSE client, and WebSocket adapter.
+//! Cloud `axum` 0.8 HTTPS/WSS/SSE server, outbound HTTPS/WSS/SSE client, and WebSocket adapter.
 
 #[cfg(feature = "websocket-client")]
 pub mod client;

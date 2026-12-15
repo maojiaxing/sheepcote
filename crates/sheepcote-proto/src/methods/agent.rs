@@ -228,7 +228,7 @@ pub struct AgentProfileListResult {
     pub items: Vec<AgentProfileInfo>,
 }
 
-/// Named MCP server specification stored in Hub `store` (`system:mcp/<name>`) or Worker profile config.
+/// Named MCP server specification stored in Cloud `store` (`system:mcp/<name>`) or Worker profile config.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum McpServerSpec {
@@ -347,7 +347,7 @@ pub struct AgentConfigOption {
     pub options: Vec<AgentConfigOptionValue>,
 }
 
-/// Hub-persisted managed agent session record with transient in-memory turn overlay fields.
+/// Cloud-persisted managed agent session record with transient in-memory turn overlay fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentSessionRecord {
     pub session_id: String,
@@ -374,7 +374,7 @@ pub struct AgentSessionRecord {
     pub labels: BTreeMap<String, String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
-    /// In-memory Hub overlay fields (never persisted to redb).
+    /// In-memory Cloud overlay fields (never persisted to redb).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

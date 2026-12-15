@@ -5846,7 +5846,7 @@
             "$schema": "http://json-schema.org/draft-07/schema#",
             "definitions": {
               "EventCursor": {
-                "description": "Event stream cursor bound to an in-memory Hub boot `epoch_id`.",
+                "description": "Event stream cursor bound to an in-memory Cloud boot `epoch_id`.",
                 "properties": {
                   "epoch_id": {
                     "type": "string"

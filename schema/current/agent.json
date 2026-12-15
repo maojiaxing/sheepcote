@@ -251,7 +251,7 @@
           "$ref": "./components.json#/schemas/AgentSessionRecord"
         }
       },
-      "summary": "Create a managed agent session record on Hub (deferred process launch)",
+      "summary": "Create a managed agent session record on Cloud (deferred process launch)",
       "x-notification": false
     },
     {

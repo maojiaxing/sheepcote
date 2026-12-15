@@ -1,4 +1,4 @@
-//! Hub-only embedded `russh` SSH server (`:2222`).
+//! Cloud-only embedded `russh` SSH server (`:2222`).
 //!
 //! - Explicit `TcpListener::accept()` + `set_nodelay(true)` + `russh::server::run_stream`
 //! - Persistent Ed25519 host key
@@ -69,7 +69,7 @@ pub fn load_or_generate_host_key(path: &Path) -> Result<PrivateKey> {
     Ok(key)
 }
 
-/// Binds and runs the Hub embedded `russh` server until `shutdown` signals `true`.
+/// Binds and runs the Cloud embedded `russh` server until `shutdown` signals `true`.
 pub async fn serve_ssh(
     listener: TcpListener,
     host_key: PrivateKey,

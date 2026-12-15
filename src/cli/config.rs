@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use directories::ProjectDirs;
 use sheepcote_core::config::SheepcoteConfig;
 use sheepcote_core::ports::ConfigReloader;
-use sheepcote_runtime::{HubRuntime, WorkerRuntime};
+use sheepcote_runtime::{CloudRuntime, WorkerRuntime};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,39 +22,39 @@ pub fn load_config(path: Option<&Path>) -> Result<SheepcoteConfig> {
     let mut cfg = SheepcoteConfig::default();
     if let Some(dirs) = ProjectDirs::from("dev", "sheepcote", "sheepcote") {
         let base = dirs.data_local_dir();
-        cfg.cloud.state_dir = base.join("hub");
-        cfg.cloud.ssh_host_key = base.join("hub").join("hub_ssh_host_ed25519");
+        cfg.cloud.state_dir = base.join("cloud");
+        cfg.cloud.ssh_host_key = base.join("cloud").join("cloud_ssh_host_ed25519");
         cfg.worker.state_dir = base.join("worker");
     }
     Ok(cfg)
 }
 
-/// Disk-backed `ConfigReloader` wired into `HubRuntime` (never overwrites `redb::principals`).
-pub struct HubDiskReloader {
+/// Disk-backed `ConfigReloader` wired into `CloudRuntime` (never overwrites `redb::principals`).
+pub struct CloudDiskReloader {
     config_path: Option<PathBuf>,
-    hub: Arc<HubRuntime>,
+    cloud: Arc<CloudRuntime>,
     local_worker: Option<Arc<WorkerRuntime>>,
 }
 
-impl HubDiskReloader {
+impl CloudDiskReloader {
     pub fn new(
         config_path: Option<PathBuf>,
-        hub: Arc<HubRuntime>,
+        cloud: Arc<CloudRuntime>,
         local_worker: Option<Arc<WorkerRuntime>>,
     ) -> Self {
         Self {
             config_path,
-            hub,
+            cloud,
             local_worker,
         }
     }
 }
 
 #[async_trait]
-impl ConfigReloader for HubDiskReloader {
+impl ConfigReloader for CloudDiskReloader {
     async fn reload_from_disk(&self) -> Result<Vec<String>> {
         let cfg = load_config(self.config_path.as_deref())?;
-        let mut keys = self.hub.apply_reloaded_config(cfg.cloud)?;
+        let mut keys = self.cloud.apply_reloaded_config(cfg.cloud)?;
         if let Some(ref w) = self.local_worker {
             keys.extend(w.apply_reloaded_config(cfg.worker)?);
         }

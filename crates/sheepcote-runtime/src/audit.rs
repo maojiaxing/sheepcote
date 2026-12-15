@@ -1,6 +1,6 @@
 //! Asynchronous buffered daily-rotated JSONL audit logger (`audit/YYYY-MM-DD.jsonl`, 30d retention).
 //!
-//! Shared by both Hub and Worker. Always propagates `trace_id` and redacts credential fields.
+//! Shared by both Cloud and Worker. Always propagates `trace_id` and redacts credential fields.
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};

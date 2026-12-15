@@ -45,7 +45,7 @@ const EXITED_TERMINAL_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Minimum interval between incremental `MatchOutput` scans during `terminal.wait(OutputContains)`.
 const WAIT_MATCH_THROTTLE: Duration = Duration::from_millis(50);
 
-/// Callback allowing `TerminalService` to emit `WorkerEvent`s upstream to Hub (`events.emit`).
+/// Callback allowing `TerminalService` to emit `WorkerEvent`s upstream to Cloud (`events.emit`).
 pub type WorkerEventCallback = Arc<dyn Fn(WorkerEvent) + Send + Sync>;
 
 enum ObserverDeliveryState {

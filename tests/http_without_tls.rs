@@ -19,18 +19,18 @@ fn sheepcote(dir: &Path) -> Command {
 }
 
 #[tokio::test]
-async fn hub_and_worker_use_http_and_ws_without_tls_files() {
+async fn cloud_and_worker_use_http_and_websocket_without_tls_files() {
     let dir = TempDir::new().unwrap();
     let admin_token = "test-only-bearer-token";
     let hash = hex::encode(Sha256::digest(admin_token));
     std::fs::write(
         dir.path().join("sheepcote.toml"),
         format!(
-            r#"[hub]
+            r#"[cloud]
 ssh_listen = "127.0.0.1:0"
 http_listen = "127.0.0.1:0"
 
-[[hub.bootstrap_principals]]
+[[cloud.bootstrap_principals]]
 id = "test-admin"
 roles = ["admin"]
 token_hashes = ["{hash}"]
@@ -41,29 +41,29 @@ allowed_machines = ["*"]
     )
     .unwrap();
 
-    let mut hub = sheepcote(dir.path())
-        .arg("hub")
+    let mut cloud = sheepcote(dir.path())
+        .arg("cloud")
         .env("RUST_LOG", "info")
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut lines = BufReader::new(hub.stderr.take().unwrap()).lines();
+    let mut lines = BufReader::new(cloud.stderr.take().unwrap()).lines();
     let http_url = tokio::time::timeout(Duration::from_secs(10), async {
         let mut startup_log = String::new();
         while let Some(line) = lines.next_line().await.unwrap() {
             startup_log.push_str(&line);
             startup_log.push('\n');
-            if line.contains("sheepcote hub started") {
+            if line.contains("sheepcote cloud started") {
                 // The startup log can contain ANSI escapes around fields.
                 let addr = line.split("http://").nth(1).expect(&startup_log);
                 let end = addr.find(|c: char| !c.is_ascii_digit() && c != '.' && c != ':');
                 return format!("http://{}", &addr[..end.unwrap_or(addr.len())]);
             }
         }
-        panic!("Hub did not start: {startup_log}");
+        panic!("Cloud did not start: {startup_log}");
     })
     .await
-    .expect("Hub startup timeout");
+    .expect("Cloud startup timeout");
     let ws_url = http_url.replacen("http://", "ws://", 1);
 
     let (status, _) = get_raw(&http_url, "/healthz", None).await.unwrap();
@@ -119,29 +119,29 @@ allowed_machines = ["*"]
     .expect("Worker did not connect over its WS tunnel");
 
     worker.kill().await.unwrap();
-    hub.kill().await.unwrap();
+    cloud.kill().await.unwrap();
 }
 
 #[tokio::test]
-async fn hub_rejects_bad_tls_files_and_implicit_non_loopback_plaintext() {
+async fn cloud_rejects_bad_tls_files_and_implicit_non_loopback_plaintext() {
     let dir = TempDir::new().unwrap();
     for (config, message) in [
         (
-            "[hub]\ntls_cert = 'missing.crt'\ntls_key = 'missing.key'\n",
+            "[cloud]\ntls_cert = 'missing.crt'\ntls_key = 'missing.key'\n",
             "failed opening TLS cert file",
         ),
         (
-            "[hub]\nhttp_listen = '0.0.0.0:0'\n",
-            "refusing plaintext HTTP/WS",
+            "[cloud]\nhttp_listen = '0.0.0.0:0'\n",
+            "refusing plaintext HTTP/WebSocket",
         ),
     ] {
         std::fs::write(dir.path().join("sheepcote.toml"), config).unwrap();
         let output = tokio::time::timeout(
             Duration::from_secs(10),
-            sheepcote(dir.path()).arg("hub").output(),
+            sheepcote(dir.path()).arg("cloud").output(),
         )
         .await
-        .expect("Hub should exit on invalid configuration")
+        .expect("Cloud should exit on invalid configuration")
         .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(

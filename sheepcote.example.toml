@@ -4,21 +4,21 @@
 #   [RELOADABLE]  Applied dynamically via `system.reload` RPC (or POSIX SIGHUP)
 #   [RESTART]     Requires process restart to take effect
 
-[hub]
-# [RESTART] Process role: "hub" (Hub only) or "standalone" (Hub + in-process "local" Worker)
-role = "hub"
+[cloud]
+# [RESTART] Process role: "cloud" (Cloud only) or "standalone" (Cloud + in-process "local" Worker)
+role = "cloud"
 
 # [RESTART] Embedded russh SSH listener address (non-privileged port)
 ssh_listen = "127.0.0.1:2222"
 
-# [RESTART] Embedded HTTP/WS or HTTPS/WSS listener address
+# [RESTART] Embedded HTTP/WebSocket or HTTPS/WebSocket listener address
 http_listen = "127.0.0.1:8443"
 
-# [RESTART] Set both PEM paths to enable HTTPS/WSS. If both are omitted, use HTTP/WS.
-# tls_cert = "./certs/hub.crt"
-# tls_key = "./certs/hub.key"
+# [RESTART] Set both PEM paths to enable HTTPS/WebSocket TLS. If both are omitted, use plaintext HTTP/WebSocket.
+# tls_cert = "./certs/cloud.crt"
+# tls_key = "./certs/cloud.key"
 
-# [RESTART] Permit plaintext HTTP/WS on a non-loopback address (e.g. behind a TLS proxy).
+# [RESTART] Permit plaintext HTTP/WebSocket on a non-loopback address (e.g. behind a TLS proxy).
 # Bearer tokens and traffic are unencrypted on this listener.
 # allow_insecure_http = false
 
@@ -26,10 +26,10 @@ http_listen = "127.0.0.1:8443"
 # mtls_ca = "./certs/client-ca.crt"
 
 # [RESTART] Persistent Ed25519 SSH host key path (auto-generated if absent)
-ssh_host_key = "./state/hub_ssh_host_ed25519"
+ssh_host_key = "./state/cloud_ssh_host_ed25519"
 
-# [RESTART] Hub persistent state directory (state.redb, blobs/, staging/, audit/, run/)
-state_dir = "./state/sheepcote/hub"
+# [RESTART] Cloud persistent state directory (state.redb, blobs/, staging/, audit/, run/)
+state_dir = "./state/sheepcote/cloud"
 
 # [RELOADABLE] Per-session concurrency limits (2-tier isolation; system.ping bypasses both)
 immediate_concurrency_per_session = 64
@@ -44,7 +44,7 @@ agent_heartbeat_timeout_s = 45
 # [RESTART] Group commit actor max batch size
 group_commit_max_batch = 64
 
-# [RELOADABLE] Hub global relay buffer hard cap (e.g. "128MiB"; 256KiB reserved per active relay channel)
+# [RELOADABLE] Cloud global relay buffer hard cap (e.g. "128MiB"; 256KiB reserved per active relay channel)
 global_relay_buffer_limit = "128MiB"
 
 # [RESTART] EventBus in-memory ring buffer capacity (entries, <= 32 MiB)
@@ -77,7 +77,7 @@ agent_closed_session_retention_days = 30
 # [BOOTSTRAP-ONLY] Loaded ONLY on first start when redb `principals` table is empty.
 # Subsequent edits are NOT reloaded by `system.reload`; manage live principals via
 # `system.principal_upsert` / `system.principal_revoke` or `sheepcote principal ...`.
-[[hub.bootstrap_principals]]
+[[cloud.bootstrap_principals]]
 id = "admin-bootstrap"
 roles = ["admin"]
 pubkey_fingerprints = []
@@ -87,14 +87,14 @@ token_hashes = []
 allowed_methods = ["*"]
 allowed_machines = ["*"]
 
-[hub.bootstrap_principals.allowed_namespaces]
+[cloud.bootstrap_principals.allowed_namespaces]
 "*" = "read_write"
 
 [worker]
 # [RESTART] Worker state directory (node_identity.key, node_token.json, staging/, audit/, run/)
 state_dir = "./state/sheepcote/worker"
 
-# [RELOADABLE] Hard local sandbox filesystem roots (enforced even against a compromised Hub)
+# [RELOADABLE] Hard local sandbox filesystem roots (enforced even against a compromised Cloud)
 machine_allowed_roots = ["/tmp/sheepcote-work"]
 
 # [RELOADABLE] Hard local sandbox command prefix allowlist (empty list denies all exec/terminal.run)
@@ -156,9 +156,9 @@ agent_detach_grace_s = 0
 # # allow_from = ["role:admin", "role:member"]
 
 [herdr]
-# [RESTART] Enable the herdr-core compatible local Socket / Named Pipe endpoint (Hub only).
-# Note: To spawn/attach local terminals without specifying a remote machine, run Hub in
-# standalone mode (`hub.role = "standalone"` or `sheepcote hub --with-local-worker`) and
+# [RESTART] Enable the herdr-core compatible local Socket / Named Pipe endpoint (Cloud only).
+# Note: To spawn/attach local terminals without specifying a remote machine, run Cloud in
+# standalone mode (`cloud.role = "standalone"` or `sheepcote cloud --with-local-worker`) and
 # configure `[worker]` `allowed_exec_prefixes` and `machine_allowed_roots` (empty denies all).
 enabled = false
 session = "default"

@@ -929,13 +929,13 @@
       "type": "object"
     },
     "AgentSessionRecord": {
-      "description": "Hub-persisted managed agent session record with transient in-memory turn overlay fields.",
+      "description": "Cloud-persisted managed agent session record with transient in-memory turn overlay fields.",
       "properties": {
         "access": {
           "$ref": "#/schemas/AgentAccessLevel"
         },
         "active_turn_id": {
-          "description": "In-memory Hub overlay fields (never persisted to redb).",
+          "description": "In-memory Cloud overlay fields (never persisted to redb).",
           "type": [
             "string",
             "null"
@@ -2064,7 +2064,7 @@
       "type": "string"
     },
     "EventCursor": {
-      "description": "Event stream cursor bound to an in-memory Hub boot `epoch_id`.",
+      "description": "Event stream cursor bound to an in-memory Cloud boot `epoch_id`.",
       "properties": {
         "epoch_id": {
           "type": "string"

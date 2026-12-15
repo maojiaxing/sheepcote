@@ -42,15 +42,16 @@ pub fn install_ring_crypto_provider() {
 /// Persisted worker enrollment credentials stored at `<worker_state_dir>/node_token.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeTokenFile {
-    pub hub_url: String,
+    #[serde(alias = "hub_url")]
+    pub cloud_url: String,
     pub machine_id: String,
     pub principal_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hub_ssh_fingerprint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hub_tls_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "hub_ssh_fingerprint")]
+    pub cloud_ssh_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "hub_tls_fingerprint")]
+    pub cloud_tls_fingerprint: Option<String>,
 }
 
 /// Generic `SessionTransport` wrapping any `AsyncRead + AsyncWrite + Unpin + Send + 'static` stream
@@ -316,33 +317,33 @@ impl TransportDialer for DefaultTransportDialer {
         let tok: NodeTokenFile = serde_json::from_str(&raw)?;
 
         #[cfg(feature = "ssh-client")]
-        if tok.hub_url.starts_with("ssh://") {
+        if tok.cloud_url.starts_with("ssh://") {
             let key_path = cfg.state_dir.join("node_identity.key");
             return ssh::client::connect_ssh_tunnel(
-                &tok.hub_url,
+                &tok.cloud_url,
                 &tok.principal_id,
                 &key_path,
-                tok.hub_ssh_fingerprint.as_deref(),
+                tok.cloud_ssh_fingerprint.as_deref(),
             )
             .await;
         }
         #[cfg(feature = "websocket-client")]
-        if http::client::is_http_url(&tok.hub_url) {
+        if http::client::is_http_url(&tok.cloud_url) {
             let bearer = tok
                 .bearer_token
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("missing bearer_token in node_token.json"))?;
             return http::client::connect_ws_tunnel(
-                &tok.hub_url,
+                &tok.cloud_url,
                 &tok.machine_id,
                 bearer,
-                tok.hub_tls_fingerprint.as_deref(),
+                tok.cloud_tls_fingerprint.as_deref(),
             )
             .await;
         }
         Err(anyhow::anyhow!(
-            "unsupported hub_url scheme: {}",
-            tok.hub_url
+            "unsupported cloud_url scheme: {}",
+            tok.cloud_url
         ))
     }
 

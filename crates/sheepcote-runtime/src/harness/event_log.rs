@@ -396,7 +396,7 @@ impl Drop for TurnEventLog {
 pub type SessionBoundCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// `TurnEventSink` adapter writing directly into a `TurnEventLog` plus an optional
-/// `on_session_bound` hook for Hub metadata write-back.
+/// `on_session_bound` hook for Cloud metadata write-back.
 pub struct TurnEventLogSink {
     log: Arc<TurnEventLog>,
     on_bound: Option<SessionBoundCallback>,

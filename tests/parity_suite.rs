@@ -1,6 +1,6 @@
 //! Full Stage 3 E2E parity, security, multi-user isolation, enrollment, and CUJ 1-4 test suite.
 //!
-//! Uses real `HubRuntime`, real `WorkerRuntime`, real `sheepcote` CLI binary (`holder`,
+//! Uses real `CloudRuntime`, real `WorkerRuntime`, real `sheepcote` CLI binary (`holder`,
 //! `connect --stdio`, `debug db-dump`), and dual-stack SSH + HTTPS/WSS + LocalIpc + ViaPipe.
 
 mod common;
@@ -9,7 +9,7 @@ use base64::Engine;
 use common::stub_services::ClientStubHandler;
 use common::{generate_test_ssh_key, generate_test_tls, sha256_hex};
 use serde_json::json;
-use sheepcote_core::config::{BootstrapPrincipal, HubConfig, HubRole, WorkerConfig};
+use sheepcote_core::config::{BootstrapPrincipal, CloudConfig, CloudRole, WorkerConfig};
 use sheepcote_core::ports::{NamespaceAccess, PrincipalRecord};
 use sheepcote_proto::frame::{ClosePayload, FactsPayload, Frame, FrameKind};
 use sheepcote_proto::methods::{
@@ -17,7 +17,7 @@ use sheepcote_proto::methods::{
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcId, RpcRequest};
 use sheepcote_runtime::{
-    spawn_framed_session, HubRuntime, SessionConfig, SessionHandle, SessionRegistry, WorkerRuntime,
+    spawn_framed_session, CloudRuntime, SessionConfig, SessionHandle, SessionRegistry, WorkerRuntime,
 };
 use sheepcote_transport::http::client::{
     connect_sse, connect_ws_direct, connect_ws_tunnel, get_raw, post_enroll, post_rpc,
@@ -59,9 +59,9 @@ async fn connect_client_ssh(
     url: &str,
     user: &str,
     key: ssh_key::PrivateKey,
-    hub_fp: &str,
+    cloud_fp: &str,
 ) -> SessionHandle {
-    let t = connect_ssh_direct(url, user, key, Some(hub_fp))
+    let t = connect_ssh_direct(url, user, key, Some(cloud_fp))
         .await
         .expect("connect_ssh_direct");
     let s = spawn_framed_session(
@@ -129,7 +129,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     install_ring_crypto_provider();
     let bin = sheepcote_bin();
 
-    let hub_dir = TempDir::new().unwrap();
+    let cloud_dir = TempDir::new().unwrap();
     let worker_ssh_dir = TempDir::new().unwrap();
     let worker_ws_dir = TempDir::new().unwrap();
     let worker_via_dir = TempDir::new().unwrap();
@@ -137,9 +137,9 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     let forbidden_dir = TempDir::new().unwrap();
     std::fs::write(forbidden_dir.path().join("secret.txt"), "top-secret").unwrap();
 
-    // Generate Hub SSH host key & TLS cert
-    let (hub_ssh_key, _) = generate_test_ssh_key();
-    let hub_ssh_fp = host_key_fingerprint(&hub_ssh_key);
+    // Generate Cloud SSH host key & TLS cert
+    let (cloud_ssh_key, _) = generate_test_ssh_key();
+    let cloud_ssh_fp = host_key_fingerprint(&cloud_ssh_key);
     let tls = generate_test_tls();
 
     // Generate Admin, User A, User B credentials
@@ -161,9 +161,9 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     let mut user_b_ns = BTreeMap::new();
     user_b_ns.insert("userb:*".to_string(), NamespaceAccess::ReadWrite);
 
-    let hub_cfg = HubConfig {
-        role: HubRole::Standalone,
-        state_dir: hub_dir.path().to_path_buf(),
+    let cloud_cfg = CloudConfig {
+        role: CloudRole::Standalone,
+        state_dir: cloud_dir.path().to_path_buf(),
         bootstrap_principals: vec![
             BootstrapPrincipal {
                 id: "admin".into(),
@@ -207,17 +207,17 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         inbox_max_fanout: 2,
         inbox_send_rate_per_agent_min: 100,
         inbox_send_rate_per_principal_min: 200,
-        ..HubConfig::default()
+        ..CloudConfig::default()
     };
 
     let dialer: Arc<dyn sheepcote_core::ports::TransportDialer> = Arc::new(DefaultTransportDialer);
-    let hub = HubRuntime::start(hub_cfg, Some(dialer), None)
+    let cloud = CloudRuntime::start(cloud_cfg, Some(dialer), None)
         .await
-        .expect("start HubRuntime");
+        .expect("start CloudRuntime");
 
     // Mount Standalone `"local"` worker so `machine: None` routes to `"local"`
     let local_worker_cfg = WorkerConfig {
-        state_dir: hub_dir.path().join("local-worker"),
+        state_dir: cloud_dir.path().join("local-worker"),
         machine_allowed_roots: vec![work_root.path().to_path_buf()],
         allowed_exec_prefixes: vec![vec!["echo".into()], vec!["sh".into()]],
         strip_env_prefixes: vec!["SHEEPCOTE_".into()],
@@ -226,13 +226,13 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     let local_worker =
         WorkerRuntime::new("local".into(), local_worker_cfg, Some(bin.clone()), None)
             .expect("local worker");
-    hub.attach_local_worker(local_worker);
+    cloud.attach_local_worker(local_worker);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // Start Hub LocalIpc, SSH, HTTPS/WSS/SSE
-    let h_ipc_dir = hub_dir.path().to_path_buf();
-    let h_c = Arc::clone(&hub);
+    // Start Cloud LocalIpc, SSH, HTTPS/WSS/SSE
+    let h_ipc_dir = cloud_dir.path().to_path_buf();
+    let h_c = Arc::clone(&cloud);
     let sd = shutdown_rx.clone();
     let ipc_task = tokio::spawn(async move {
         let _ = serve_local_ipc(&h_ipc_dir, h_c.clone(), h_c, sd).await;
@@ -240,10 +240,10 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
 
     let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ssh_addr = ssh_listener.local_addr().unwrap();
-    let h_c = Arc::clone(&hub);
+    let h_c = Arc::clone(&cloud);
     let sd = shutdown_rx.clone();
     let ssh_task = tokio::spawn(async move {
-        let _ = serve_ssh(ssh_listener, hub_ssh_key, h_c.clone(), h_c, sd).await;
+        let _ = serve_ssh(ssh_listener, cloud_ssh_key, h_c.clone(), h_c, sd).await;
     });
 
     let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -251,11 +251,11 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     let tls_cfg =
         build_tls_server_config_der(vec![tls.cert_der.clone()], tls.key_der, None).unwrap();
     let app_state = HttpAppState {
-        dispatcher: hub.clone(),
-        acceptor: hub.clone(),
-        authenticator: hub.clone(),
-        events: hub.clone(),
-        health: hub.clone(),
+        dispatcher: cloud.clone(),
+        acceptor: cloud.clone(),
+        authenticator: cloud.clone(),
+        events: cloud.clone(),
+        health: cloud.clone(),
     };
     let sd = shutdown_rx.clone();
     let https_task = tokio::spawn(async move {
@@ -267,9 +267,9 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     let https_url = format!("https://{https_addr}");
 
     // Connect Admin over SSH, User A over SSH, User B over WebSocket
-    let admin_ssh = connect_client_ssh(&ssh_url, "admin", admin_ssh_key.clone(), &hub_ssh_fp).await;
+    let admin_ssh = connect_client_ssh(&ssh_url, "admin", admin_ssh_key.clone(), &cloud_ssh_fp).await;
     let user_a_ssh =
-        connect_client_ssh(&ssh_url, "user-a", user_a_ssh_key.clone(), &hub_ssh_fp).await;
+        connect_client_ssh(&ssh_url, "user-a", user_a_ssh_key.clone(), &cloud_ssh_fp).await;
     let user_b_ws = connect_client_ws(&https_url, user_b_token, &tls.fingerprint_sha256).await;
 
     // =========================================================================
@@ -299,7 +299,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         &short_tok_ssh,
         "evil-machine",
         &w_ssh_pub,
-        Some(&hub_ssh_fp),
+        Some(&cloud_ssh_fp),
         false,
     )
     .await
@@ -310,7 +310,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         &short_tok_ssh,
         "worker-ssh",
         &w_ssh_pub,
-        Some(&hub_ssh_fp),
+        Some(&cloud_ssh_fp),
         false,
     )
     .await
@@ -322,7 +322,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         &short_tok_ssh,
         "worker-ssh",
         &w_ssh_pub,
-        Some(&hub_ssh_fp),
+        Some(&cloud_ssh_fp),
         false,
     )
     .await
@@ -351,7 +351,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         &ssh_url,
         &enroll_ssh_out.principal_id,
         w_ssh_key,
-        Some(&hub_ssh_fp),
+        Some(&cloud_ssh_fp),
     )
     .await
     .expect("worker-ssh tunnel");
@@ -534,13 +534,13 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
 
     // Wait for `--via` supervisor to connect
     for _ in 0..50 {
-        if hub.relay.get_machine("worker-via").is_some() {
+        if cloud.relay.get_machine("worker-via").is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        hub.relay.get_machine("worker-via").is_some(),
+        cloud.relay.get_machine("worker-via").is_some(),
         "worker-via failed to connect"
     );
 
@@ -1230,31 +1230,31 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(user_b_ws.is_closed());
 
-    // Shutdown Hub, drop runtime, and run offline CLI `sheepcote debug db-dump --db-path`!
+    // Shutdown Cloud, drop runtime, and run offline CLI `sheepcote debug db-dump --db-path`!
     admin_ssh.close();
     user_a_ssh.close();
     w_ssh_sess.close();
     w_ws_sess.close();
     drop(sse_rx);
-    hub.shutdown();
+    cloud.shutdown();
     let _ = shutdown_tx.send(true);
     let _ = tokio::join!(ipc_task, ssh_task, https_task);
-    let hub_weak = Arc::downgrade(&hub);
-    drop(hub);
+    let cloud_weak = Arc::downgrade(&cloud);
+    drop(cloud);
     for _ in 0..40 {
-        if hub_weak.strong_count() == 0 {
+        if cloud_weak.strong_count() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(
-        hub_weak.strong_count(),
+        cloud_weak.strong_count(),
         0,
-        "HubRuntime still referenced after shutdown"
+        "CloudRuntime still referenced after shutdown"
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let db_path = hub_dir.path().join("state.redb");
+    let db_path = cloud_dir.path().join("state.redb");
     let dump_out = std::process::Command::new(&bin)
         .args(["debug", "db-dump", "--db-path", db_path.to_str().unwrap()])
         .output()
@@ -1275,7 +1275,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         "offline db-dump leaked token_hash!"
     );
     // Also proves the exclusive redb file lock was released on all OSes (flock on Unix, LockFileEx on Windows).
-    sheepcote_storage::compact_database(&db_path).expect("redb lock still held after hub shutdown");
+    sheepcote_storage::compact_database(&db_path).expect("redb lock still held after cloud shutdown");
 }
 
 /// Optional cross-OS matrix test (design §31 & `.github/workflows/ci.yml`).
@@ -1310,7 +1310,7 @@ async fn cross_os_external_matrix_parity() {
 
     let ws_t = connect_ws_direct(&ws_addr, Some(&token), tls_fp.as_deref(), None)
         .await
-        .expect("connect external ws hub");
+        .expect("connect external ws cloud");
     let ws_sess = spawn_framed_session(
         PrincipalRecord::local_admin(),
         ws_t,
@@ -1355,7 +1355,7 @@ async fn cross_os_external_matrix_parity() {
     };
     let ssh_t = connect_ssh_direct(&ssh_addr, "matrix", ssh_key, ssh_fp.as_deref())
         .await
-        .expect("connect external ssh hub");
+        .expect("connect external ssh cloud");
     let ssh_sess = spawn_framed_session(
         PrincipalRecord::local_admin(),
         ssh_t,

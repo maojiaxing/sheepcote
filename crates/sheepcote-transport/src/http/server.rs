@@ -1,4 +1,4 @@
-//! Hub-only `axum` 0.8 HTTP/WS or HTTPS/WSS server driven by a `tokio-rustls` + `hyper-util`
+//! Cloud-only `axum` 0.8 HTTP/WS or HTTPS/WSS server driven by a `tokio-rustls` + `hyper-util`
 //! accept loop (`set_nodelay(true)` + client mTLS DER leaf certificate SHA-256 extraction).
 
 use crate::http::cert_der_sha256_hex;
@@ -112,7 +112,7 @@ pub fn build_tls_server_config_der(
     Ok(Arc::new(cfg))
 }
 
-/// Runs the Hub HTTPS/WSS/SSE server with explicit `set_nodelay(true)` and mTLS cert extraction.
+/// Runs the Cloud HTTPS/WSS/SSE server with explicit `set_nodelay(true)` and mTLS cert extraction.
 pub async fn serve_https(
     listener: TcpListener,
     tls_config: Arc<ServerConfig>,

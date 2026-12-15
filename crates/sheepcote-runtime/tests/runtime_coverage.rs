@@ -3,7 +3,7 @@ use base64::Engine;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
-use sheepcote_core::config::{BootstrapPrincipal, HubConfig, HubRole, WorkerConfig};
+use sheepcote_core::config::{BootstrapPrincipal, CloudConfig, CloudRole, WorkerConfig};
 use sheepcote_core::holder_ipc::{
     HolderActiveTerminal, HolderErrorPayload, HolderFrame, HolderIpcCodec, HOLDER_PROTOCOL_VERSION,
 };
@@ -21,7 +21,7 @@ use sheepcote_proto::methods::{
 use sheepcote_proto::rpc::{ErrorKind, RpcId, RpcRequest, RpcResponse};
 use sheepcote_runtime::{
     await_stream_barrier, classify_method, spawn_framed_session, AuditLogger, ConcurrencyTier,
-    HolderClient, HubPolicyEngine, HubRuntime, OutboundScheduler, SessionConfig, SessionHandle,
+    HolderClient, CloudPolicyEngine, CloudRuntime, OutboundScheduler, SessionConfig, SessionHandle,
     SessionHandler, SessionRegistry, SnapshotMode, VtActorHandle, WorkerLocalSandbox,
     WorkerRuntime,
 };
@@ -53,8 +53,8 @@ impl ConfigReloader for MockReloader {
         let mut g = self.0.lock().unwrap();
         *g += 1;
         Ok(vec![
-            "hub.max_blob_size".into(),
-            "hub.inbox_max_hops".into(),
+            "cloud.max_blob_size".into(),
+            "cloud.inbox_max_hops".into(),
         ])
     }
 }
@@ -75,12 +75,12 @@ impl TransportDialer for MockViaDialer {
         _command: &str,
         _args: &[String],
     ) -> anyhow::Result<Box<dyn SessionTransport>> {
-        let (hub_side, worker_side) =
+        let (cloud_side, worker_side) =
             InMemoryTransport::pair(TransportKind::ViaPipe, TransportKind::ViaPipe, 128);
         self.worker
             .accept_session(PrincipalRecord::local_admin(), worker_side)
             .await;
-        Ok(hub_side)
+        Ok(cloud_side)
     }
 }
 
@@ -398,15 +398,15 @@ impl MockHolderServer {
 }
 
 #[tokio::test]
-async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit() {
-    let hub_dir = TempDir::new().unwrap();
+async fn comprehensive_cloud_worker_relay_terminal_fs_inbox_store_security_audit() {
+    let cloud_dir = TempDir::new().unwrap();
     let local_w_dir = TempDir::new().unwrap();
     let via_w_dir = TempDir::new().unwrap();
     let work_root = TempDir::new().unwrap();
     let outside = TempDir::new().unwrap();
 
     // AuditLogger coverage (secret redaction + noop)
-    let audit = AuditLogger::spawn(hub_dir.path(), "test");
+    let audit = AuditLogger::spawn(cloud_dir.path(), "test");
     audit.record(
         "p1",
         "system.token_create",
@@ -439,9 +439,9 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
     // Pre-create MockHolderServer for `local_w_dir` BEFORE WorkerRuntime spawns PTY
     let mock_holder = MockHolderServer::spawn(local_w_dir.path());
 
-    let hub_cfg = HubConfig {
-        role: HubRole::Standalone,
-        state_dir: hub_dir.path().to_path_buf(),
+    let cloud_cfg = CloudConfig {
+        role: CloudRole::Standalone,
+        state_dir: cloud_dir.path().to_path_buf(),
         max_blob_size: "128KB".into(),
         total_blobs_quota: "512KB".into(),
         inbox_max_hops: 2,
@@ -490,10 +490,10 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
                 allowed_agent_profiles: None,
             },
         ],
-        ..HubConfig::default()
+        ..CloudConfig::default()
     };
 
-    let hub = HubRuntime::start(hub_cfg.clone(), None, Some(reloader))
+    let cloud = CloudRuntime::start(cloud_cfg.clone(), None, Some(reloader))
         .await
         .unwrap();
 
@@ -511,7 +511,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
         None,
     )
     .unwrap();
-    hub.attach_local_worker(local_worker.clone());
+    cloud.attach_local_worker(local_worker.clone());
 
     let via_worker = WorkerRuntime::new(
         "via-1".into(),
@@ -528,13 +528,13 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
     let dialer: Arc<dyn TransportDialer> = Arc::new(MockViaDialer {
         worker: via_worker.clone(),
     });
-    hub.set_dialer(dialer);
+    cloud.set_dialer(dialer);
 
     // Connect framed Admin & M1 sessions via InMemoryTransport::pair
-    let (hub_adm_t, cli_adm_t) =
+    let (cloud_adm_t, cli_adm_t) =
         InMemoryTransport::pair(TransportKind::SshDirect, TransportKind::SshDirect, 128);
-    let admin_rec = hub.storage.get_principal("admin").unwrap();
-    hub.accept_session(admin_rec.clone(), hub_adm_t).await;
+    let admin_rec = cloud.storage.get_principal("admin").unwrap();
+    cloud.accept_session(admin_rec.clone(), cloud_adm_t).await;
     let admin_sess = spawn_framed_session(
         admin_rec.clone(),
         cli_adm_t,
@@ -547,13 +547,13 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
         },
     );
 
-    let (hub_m1_t, cli_m1_t) = InMemoryTransport::pair(
+    let (cloud_m1_t, cli_m1_t) = InMemoryTransport::pair(
         TransportKind::WebSocketDirect,
         TransportKind::WebSocketDirect,
         128,
     );
-    let m1_rec = hub.storage.get_principal("m1").unwrap();
-    hub.accept_session(m1_rec.clone(), hub_m1_t).await;
+    let m1_rec = cloud.storage.get_principal("m1").unwrap();
+    cloud.accept_session(m1_rec.clone(), cloud_m1_t).await;
     let m1_sess = spawn_framed_session(
         m1_rec.clone(),
         cli_m1_t,
@@ -566,10 +566,10 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
         },
     );
 
-    // Legacy client session WITHOUT ExecStderrFrame to exercise stderr downgrade in HubRelay
-    let (hub_leg_t, cli_leg_t) =
+    // Legacy client session WITHOUT ExecStderrFrame to exercise stderr downgrade in CloudRelay
+    let (cloud_leg_t, cli_leg_t) =
         InMemoryTransport::pair(TransportKind::SshDirect, TransportKind::SshDirect, 64);
-    hub.accept_session(admin_rec.clone(), hub_leg_t).await;
+    cloud.accept_session(admin_rec.clone(), cloud_leg_t).await;
     let legacy_sess = spawn_framed_session(
         admin_rec.clone(),
         cli_leg_t,
@@ -610,16 +610,16 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
         .is_none());
 
     // Authenticator & HealthMetricsSource & EventStreamSource trait coverage
-    assert!(hub.verify_ssh_pubkey("SHA256:adm").await.unwrap().is_some());
-    assert!(hub.verify_mtls_cert("dead").await.unwrap().is_some());
-    assert!(hub.verify_bearer_token(admin_tok).await.unwrap().is_some());
-    assert!(hub.verify_bearer_token("nope").await.unwrap().is_none());
-    let snap = hub.health_status();
+    assert!(cloud.verify_ssh_pubkey("SHA256:adm").await.unwrap().is_some());
+    assert!(cloud.verify_mtls_cert("dead").await.unwrap().is_some());
+    assert!(cloud.verify_bearer_token(admin_tok).await.unwrap().is_some());
+    assert!(cloud.verify_bearer_token("nope").await.unwrap().is_none());
+    let snap = cloud.health_status();
     assert_eq!(snap.role, "standalone");
-    assert!(hub
+    assert!(cloud
         .render_prometheus_metrics()
         .contains("sheepcote_active_sessions"));
-    let _sse = hub
+    let _sse = cloud
         .subscribe_events(&m1_rec, None, vec![EventScope::Inbox])
         .await
         .unwrap();
@@ -665,7 +665,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
 
     // UnsupportedMode on HttpRpc CallContext for streaming method + >25s cap on long-poll
     let http_ctx = CallContext::new(admin_rec.clone(), TransportKind::HttpRpc, 0);
-    let unsup = hub
+    let unsup = cloud
         .dispatch(
             &http_ctx,
             RpcRequest::new(RpcId::Number(1), "events.subscribe", json!({})),
@@ -674,7 +674,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
     assert_eq!(unsup.error.unwrap().kind(), ErrorKind::UnsupportedMode);
 
     let m1_ctx = CallContext::new(m1_rec.clone(), TransportKind::HttpRpc, 0);
-    let m1_denied = hub
+    let m1_denied = cloud
         .dispatch(
             &m1_ctx,
             RpcRequest::new(RpcId::Number(2), "system.inspect", json!({})),
@@ -702,7 +702,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
         .as_str()
         .unwrap()
         .to_string();
-    assert!(hub.verify_bearer_token(&m2_tok).await.unwrap().is_some());
+    assert!(cloud.verify_bearer_token(&m2_tok).await.unwrap().is_some());
     assert!(admin_sess
         .call_rpc(
             "system.principal_upsert",
@@ -712,7 +712,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
         .unwrap()
         .error
         .is_none());
-    assert!(hub.verify_bearer_token(&m2_tok).await.unwrap().is_none()); // old token replaced
+    assert!(cloud.verify_bearer_token(&m2_tok).await.unwrap().is_none()); // old token replaced
     assert!(admin_sess
         .call_rpc(
             "system.principal_upsert",
@@ -756,7 +756,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
         .as_str()
         .unwrap()
         .to_string();
-    let enrolled = hub
+    let enrolled = cloud
         .enroll_with_token(&raw_tok, "m-enr", "")
         .await
         .expect("enroll_with_token");
@@ -773,12 +773,12 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
         .error
         .is_none());
     for _ in 0..40 {
-        if hub.relay.get_machine("via-1").is_some() {
+        if cloud.relay.get_machine("via-1").is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(hub.relay.get_machine("via-1").is_some());
+    assert!(cloud.relay.get_machine("via-1").is_some());
     assert!(m1_sess
         .call_rpc("machine.list", json!({}))
         .await
@@ -807,7 +807,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
     }
     assert!(saw_stderr);
 
-    // exec_stream with legacy client (no ExecStderrFrame) -> hub downgrades Stderr -> Data
+    // exec_stream with legacy client (no ExecStderrFrame) -> cloud downgrades Stderr -> Data
     let ex_leg = legacy_sess
         .call_rpc(
             "machine.exec_stream",
@@ -1325,13 +1325,13 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
         .error
         .is_none());
 
-    // classify_method / HubPolicyEngine / WorkerLocalSandbox / VtTerminal unit edge cases
+    // classify_method / CloudPolicyEngine / WorkerLocalSandbox / VtTerminal unit edge cases
     assert_eq!(classify_method("system.ping"), ConcurrencyTier::Bypass);
     assert_eq!(classify_method("inbox.poll"), ConcurrencyTier::LongWait);
     assert_eq!(classify_method("system.status"), ConcurrencyTier::Immediate);
 
-    let pol = HubPolicyEngine::new();
-    let node_rec = hub.storage.get_principal("node-1").unwrap();
+    let pol = CloudPolicyEngine::new();
+    let node_rec = cloud.storage.get_principal("node-1").unwrap();
     assert!(pol
         .check_method_allowed(&node_rec, "machine.register_tunnel")
         .is_ok());
@@ -1443,15 +1443,15 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
     admin_sess.close();
     m1_sess.close();
     legacy_sess.close();
-    hub.shutdown();
-    assert_eq!(hub.relay.reserved_bytes(), 0);
+    cloud.shutdown();
+    assert_eq!(cloud.relay.reserved_bytes(), 0);
 }
 
 #[tokio::test]
 async fn deep_branch_coverage_pass2() {
     use sheepcote_proto::frame::FactsPayload;
     use sheepcote_proto::methods::{EventEnvelope, StoreDeleteParams, StoreGetParams};
-    let hub_dir = TempDir::new().unwrap();
+    let cloud_dir = TempDir::new().unwrap();
     let w_dir = TempDir::new().unwrap();
     let work_root = TempDir::new().unwrap();
     let _mock_holder = MockHolderServer::spawn(w_dir.path());
@@ -1461,10 +1461,10 @@ async fn deep_branch_coverage_pass2() {
     let mut mem_ns = BTreeMap::new();
     mem_ns.insert("mem/*".into(), NamespaceAccess::ReadWrite);
 
-    let hub = HubRuntime::start(
-        HubConfig {
-            role: HubRole::Standalone,
-            state_dir: hub_dir.path().to_path_buf(),
+    let cloud = CloudRuntime::start(
+        CloudConfig {
+            role: CloudRole::Standalone,
+            state_dir: cloud_dir.path().to_path_buf(),
             max_blob_size: "128KB".into(),
             total_blobs_quota: "200KB".into(),
             inbox_max_hops: 2,
@@ -1513,7 +1513,7 @@ async fn deep_branch_coverage_pass2() {
                     cert_sha256_fingerprints: vec![],
                 },
             ],
-            ..HubConfig::default()
+            ..CloudConfig::default()
         },
         None,
         None,
@@ -1532,14 +1532,14 @@ async fn deep_branch_coverage_pass2() {
     let w1 = WorkerRuntime::new("local".into(), w_cfg.clone(), None, None).unwrap();
     // Exercise WorkerRuntime::apply_reloaded_config
     w1.apply_reloaded_config(w_cfg.clone()).unwrap();
-    hub.attach_local_worker(w1.clone());
+    cloud.attach_local_worker(w1.clone());
 
-    let adm_rec = hub.storage.get_principal("admin").unwrap();
-    let u1_rec = hub.storage.get_principal("u1").unwrap();
-    let u2_rec = hub.storage.get_principal("u2").unwrap();
+    let adm_rec = cloud.storage.get_principal("admin").unwrap();
+    let u1_rec = cloud.storage.get_principal("u1").unwrap();
+    let u2_rec = cloud.storage.get_principal("u2").unwrap();
 
     let (ha, ca) = InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 128);
-    hub.accept_session(adm_rec.clone(), ha).await;
+    cloud.accept_session(adm_rec.clone(), ha).await;
     let adm = spawn_framed_session(
         adm_rec.clone(),
         ca,
@@ -1555,7 +1555,7 @@ async fn deep_branch_coverage_pass2() {
     );
 
     let (hu1, cu1) = InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 128);
-    hub.accept_session(u1_rec.clone(), hu1).await;
+    cloud.accept_session(u1_rec.clone(), hu1).await;
     let u1 = spawn_framed_session(
         u1_rec.clone(),
         cu1,
@@ -1569,7 +1569,7 @@ async fn deep_branch_coverage_pass2() {
     );
 
     let (hu2, cu2) = InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 128);
-    hub.accept_session(u2_rec.clone(), hu2).await;
+    cloud.accept_session(u2_rec.clone(), hu2).await;
     let u2 = spawn_framed_session(
         u2_rec.clone(),
         cu2,
@@ -1593,7 +1593,7 @@ async fn deep_branch_coverage_pass2() {
         "store.stream_get_begin",
         "events.subscribe",
     ] {
-        let r = hub
+        let r = cloud
             .dispatch(&http_u1, RpcRequest::new(RpcId::Number(1), m, json!({})))
             .await;
         assert_eq!(r.error.unwrap().kind(), ErrorKind::UnsupportedMode);
@@ -1657,7 +1657,7 @@ async fn deep_branch_coverage_pass2() {
     // Check malformed jsonrpc envelope
     let mut bad_req = RpcRequest::new(RpcId::Number(99), "system.ping", json!({}));
     bad_req.jsonrpc = "1.0".into();
-    assert!(hub.dispatch(&http_u1, bad_req).await.error.is_some());
+    assert!(cloud.dispatch(&http_u1, bad_req).await.error.is_some());
 
     // 2. Store full streaming put (inline + disk) & get (utf8/b64) & stream_get_begin/abort & delete & quota
     assert!(u1
@@ -1753,7 +1753,7 @@ async fn deep_branch_coverage_pass2() {
         ErrorKind::NotFound
     );
     assert!(matches!(
-        hub.store
+        cloud.store
             .get(
                 &u1_rec,
                 StoreGetParams {
@@ -1766,7 +1766,7 @@ async fn deep_branch_coverage_pass2() {
             Err(rpc_err)
         if rpc_err.kind() == ErrorKind::NotFound
     ));
-    assert!(hub
+    assert!(cloud
         .store
         .delete(
             &u1_rec,
@@ -1933,8 +1933,8 @@ async fn deep_branch_coverage_pass2() {
     assert!(empty_poll.result.unwrap()["message"].is_null());
 
     // Sweep stale heartbeats & agent session closed
-    hub.agents.sweep_stale_heartbeats();
-    hub.agents.on_session_closed(u1.conn_id());
+    cloud.agents.sweep_stale_heartbeats();
+    cloud.agents.on_session_closed(u1.conn_id());
 
     // 4. Terminal conflict, readonly attach, AutomaticInput, report_status, wait predicates, max_terminals, reconcile
     let t1 = u1
@@ -2128,8 +2128,8 @@ async fn deep_branch_coverage_pass2() {
         EventPayload::ResyncRequired { .. }
     ));
 
-    // HubRelay global buffer limit hitting Busy + machine.exec allowed/disallowed sandbox checks
-    hub.relay.update_global_limit(100);
+    // CloudRelay global buffer limit hitting Busy + machine.exec allowed/disallowed sandbox checks
+    cloud.relay.update_global_limit(100);
     let busy_rel = u1
         .call_rpc("terminal.attach", json!({ "terminal_id": tid1 }))
         .await
@@ -2156,11 +2156,11 @@ async fn deep_branch_coverage_pass2() {
     adm.close();
     u1.close();
     u2.close();
-    hub.shutdown();
+    cloud.shutdown();
 }
 
 struct MockRevDialer {
-    hub: Arc<HubRuntime>,
+    cloud: Arc<CloudRuntime>,
     admin: PrincipalRecord,
     fail_once: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -2177,9 +2177,9 @@ impl TransportDialer for MockRevDialer {
         {
             return Err(anyhow::anyhow!("transient dial failure"));
         }
-        let (hub_side, worker_side) =
+        let (cloud_side, worker_side) =
             InMemoryTransport::pair(TransportKind::SshDirect, TransportKind::SshDirect, 64);
-        self.hub.accept_session(self.admin.clone(), hub_side).await;
+        self.cloud.accept_session(self.admin.clone(), cloud_side).await;
         Ok(worker_side)
     }
 
@@ -2196,7 +2196,7 @@ impl TransportDialer for MockRevDialer {
 async fn deep_branch_coverage_pass3() {
     use sheepcote_proto::methods::{InboxSendParams, StorePutParams, StoreRef};
 
-    let hub_dir = TempDir::new().unwrap();
+    let cloud_dir = TempDir::new().unwrap();
     let w_dir = TempDir::new().unwrap();
     let work_root = TempDir::new().unwrap();
     let mock_holder = MockHolderServer::spawn(w_dir.path());
@@ -2206,10 +2206,10 @@ async fn deep_branch_coverage_pass3() {
     let mut mem_ns = BTreeMap::new();
     mem_ns.insert("mem/*".into(), NamespaceAccess::ReadWrite);
 
-    let hub = HubRuntime::start(
-        HubConfig {
-            role: HubRole::Hub,
-            state_dir: hub_dir.path().to_path_buf(),
+    let cloud = CloudRuntime::start(
+        CloudConfig {
+            role: CloudRole::Cloud,
+            state_dir: cloud_dir.path().to_path_buf(),
             agent_heartbeat_timeout_s: 0, // immediate sweep expiry test
             event_bus_ring_capacity: 64,
             max_blob_size: "100KB".into(),
@@ -2262,7 +2262,7 @@ async fn deep_branch_coverage_pass3() {
                     cert_sha256_fingerprints: vec![],
                 },
             ],
-            ..HubConfig::default()
+            ..CloudConfig::default()
         },
         None,
         None,
@@ -2271,18 +2271,18 @@ async fn deep_branch_coverage_pass3() {
     .unwrap();
 
     // No `"local"` worker yet -> machine: None returns Unavailable
-    let adm_rec = hub.storage.get_principal("admin").unwrap();
-    let u1_rec = hub.storage.get_principal("u1").unwrap();
-    let u2_rec = hub.storage.get_principal("u2").unwrap();
+    let adm_rec = cloud.storage.get_principal("admin").unwrap();
+    let u1_rec = cloud.storage.get_principal("u1").unwrap();
+    let u2_rec = cloud.storage.get_principal("u2").unwrap();
     let http_adm = CallContext::new(adm_rec.clone(), TransportKind::HttpRpc, 0);
-    let no_local = hub
+    let no_local = cloud
         .dispatch(
             &http_adm,
             RpcRequest::new(RpcId::Number(1), "terminal.list", json!({})),
         )
         .await;
     assert!(no_local.error.is_some());
-    let off_m = hub
+    let off_m = cloud
         .dispatch(
             &http_adm,
             RpcRequest::new(
@@ -2311,7 +2311,7 @@ async fn deep_branch_coverage_pass3() {
     .unwrap();
     let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
     let rev_dialer: Arc<dyn TransportDialer> = Arc::new(MockRevDialer {
-        hub: Arc::clone(&hub),
+        cloud: Arc::clone(&cloud),
         admin: adm_rec.clone(),
         fail_once: Arc::new(std::sync::atomic::AtomicBool::new(true)),
     });
@@ -2320,12 +2320,12 @@ async fn deep_branch_coverage_pass3() {
         rw_clone.run_reverse_tunnel_loop(rev_dialer, sd_rx).await;
     });
     for _ in 0..80 {
-        if hub.relay.get_machine("rev-w").is_some() {
+        if cloud.relay.get_machine("rev-w").is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(hub.relay.get_machine("rev-w").is_some());
+    assert!(cloud.relay.get_machine("rev-w").is_some());
 
     // Direct WorkerRuntime HttpRpc unsupported/invalid arms
     let http_w = CallContext::new(PrincipalRecord::local_admin(), TransportKind::HttpRpc, 0);
@@ -2400,11 +2400,11 @@ async fn deep_branch_coverage_pass3() {
         .is_none());
     w_cli.close();
 
-    // Also attach "local" worker pointing to same work_root + test Hub sessions
-    hub.attach_local_worker(rev_worker.clone());
+    // Also attach "local" worker pointing to same work_root + test Cloud sessions
+    cloud.attach_local_worker(rev_worker.clone());
 
     let (ha, ca) = InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 128);
-    hub.accept_session(adm_rec.clone(), ha).await;
+    cloud.accept_session(adm_rec.clone(), ha).await;
     let adm = spawn_framed_session(
         adm_rec.clone(),
         ca,
@@ -2418,7 +2418,7 @@ async fn deep_branch_coverage_pass3() {
     );
 
     let (hu1, cu1) = InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 128);
-    hub.accept_session(u1_rec.clone(), hu1).await;
+    cloud.accept_session(u1_rec.clone(), hu1).await;
     let u1 = spawn_framed_session(
         u1_rec.clone(),
         cu1,
@@ -2432,7 +2432,7 @@ async fn deep_branch_coverage_pass3() {
     );
 
     let (hu2, cu2) = InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 128);
-    hub.accept_session(u2_rec.clone(), hu2).await;
+    cloud.accept_session(u2_rec.clone(), hu2).await;
     let u2 = spawn_framed_session(
         u2_rec.clone(),
         cu2,
@@ -2641,7 +2641,7 @@ async fn deep_branch_coverage_pass3() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
-    hub.agents.sweep_stale_heartbeats();
+    cloud.agents.sweep_stale_heartbeats();
 
     // Inbox: attach StoreRef -> delete store object -> u2 still reads via msg_id
     let att_ref = StoreRef {
@@ -2692,7 +2692,7 @@ async fn deep_branch_coverage_pass3() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
-    hub.inbox.sweep_expired_leases().await;
+    cloud.inbox.sweep_expired_leases().await;
 
     // Inbox send error branches + rate limits
     let _ = u1
@@ -2932,7 +2932,7 @@ async fn deep_branch_coverage_pass3() {
     u1.close();
     u2.close();
     rev_worker.shutdown();
-    hub.shutdown();
+    cloud.shutdown();
     let _ = std::marker::PhantomData::<(StorePutParams, InboxSendParams)>;
 }
 
@@ -2942,7 +2942,7 @@ async fn libghostty_vt_runtime_acceptance_matrix() {
     use sheepcote_proto::methods::FeatureFlag;
     use std::time::Instant;
 
-    let hub_dir = TempDir::new().unwrap();
+    let cloud_dir = TempDir::new().unwrap();
     let w_dir = TempDir::new().unwrap();
     let work_root = TempDir::new().unwrap();
     let mock_holder = MockHolderServer::spawn(w_dir.path());
@@ -2999,12 +2999,12 @@ async fn libghostty_vt_runtime_acceptance_matrix() {
     mock_holder.written_inputs.lock().unwrap().clear();
     mock_holder.resizes.lock().unwrap().clear();
 
-    // ---- 2. Active Viewer arbitration, HubRelay Resize filtering, Focus, Facts pixels, Attach cols/rows ----
-    let hub = HubRuntime::start(
-        HubConfig {
-            role: HubRole::Hub,
-            state_dir: hub_dir.path().to_path_buf(),
-            ..HubConfig::default()
+    // ---- 2. Active Viewer arbitration, CloudRelay Resize filtering, Focus, Facts pixels, Attach cols/rows ----
+    let cloud = CloudRuntime::start(
+        CloudConfig {
+            role: CloudRole::Cloud,
+            state_dir: cloud_dir.path().to_path_buf(),
+            ..CloudConfig::default()
         },
         None,
         None,
@@ -3028,15 +3028,15 @@ async fn libghostty_vt_runtime_acceptance_matrix() {
     let dialer: Arc<dyn TransportDialer> = Arc::new(MockViaDialer {
         worker: worker.clone(),
     });
-    hub.set_dialer(dialer);
+    cloud.set_dialer(dialer);
 
-    async fn connect_client(hub: &Arc<HubRuntime>, features: Vec<FeatureFlag>) -> SessionHandle {
+    async fn connect_client(cloud: &Arc<CloudRuntime>, features: Vec<FeatureFlag>) -> SessionHandle {
         let (c_side, h_side) = InMemoryTransport::pair(
             TransportKind::WebSocketDirect,
             TransportKind::WebSocketDirect,
             256,
         );
-        let h_c = Arc::clone(hub);
+        let h_c = Arc::clone(cloud);
         tokio::spawn(async move {
             h_c.accept_session(PrincipalRecord::local_admin(), h_side)
                 .await;
@@ -3056,13 +3056,13 @@ async fn libghostty_vt_runtime_acceptance_matrix() {
     }
 
     let client_a = connect_client(
-        &hub,
+        &cloud,
         vec![FeatureFlag::FramedBinary, FeatureFlag::ResizeNotifications],
     )
     .await;
-    let client_b_no_resize = connect_client(&hub, vec![FeatureFlag::FramedBinary]).await;
+    let client_b_no_resize = connect_client(&cloud, vec![FeatureFlag::FramedBinary]).await;
     let client_c = connect_client(
-        &hub,
+        &cloud,
         vec![FeatureFlag::FramedBinary, FeatureFlag::ResizeNotifications],
     )
     .await;
@@ -3076,10 +3076,10 @@ async fn libghostty_vt_runtime_acceptance_matrix() {
         .unwrap();
     assert!(add_m.error.is_none(), "machine.add err: {:?}", add_m.error);
     let wait_m = Instant::now() + Duration::from_secs(3);
-    while hub.relay.get_machine("remote-w1").is_none() && Instant::now() < wait_m {
+    while cloud.relay.get_machine("remote-w1").is_none() && Instant::now() < wait_m {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(hub.relay.get_machine("remote-w1").is_some());
+    assert!(cloud.relay.get_machine("remote-w1").is_some());
 
     let run_r = client_a
         .call_rpc(
@@ -3158,7 +3158,7 @@ async fn libghostty_vt_runtime_acceptance_matrix() {
         assert_ne!(
             f.kind,
             FrameKind::Resize,
-            "HubRelay must drop outbound Resize for clients without ResizeNotifications"
+            "CloudRelay must drop outbound Resize for clients without ResizeNotifications"
         );
     }
 
@@ -3390,5 +3390,5 @@ async fn libghostty_vt_runtime_acceptance_matrix() {
     client_b_no_resize.close();
     client_c.close();
     worker.shutdown();
-    hub.shutdown();
+    cloud.shutdown();
 }

@@ -199,7 +199,7 @@
           "$ref": "./components.json#/schemas/StoreStreamPutBeginResult"
         }
       },
-      "summary": "Begin a framed streaming upload to Hub content-addressed blob storage",
+      "summary": "Begin a framed streaming upload to Cloud content-addressed blob storage",
       "x-notification": false
     },
     {
@@ -316,7 +316,7 @@
           "$ref": "./components.json#/schemas/StoreStreamGetBeginResult"
         }
       },
-      "summary": "Begin a framed streaming download from Hub store; supports msg_id implicit read auth",
+      "summary": "Begin a framed streaming download from Cloud store; supports msg_id implicit read auth",
       "x-notification": false
     },
     {

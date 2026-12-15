@@ -27,7 +27,7 @@ pub struct HerdrSchemaArgs {
     /// Override session name (defaults to config `[herdr].session` or "default")
     #[arg(long)]
     pub session: Option<String>,
-    /// Print the built-in herdr-core OpenRPC schema without connecting to a running hub
+    /// Print the built-in herdr-core OpenRPC schema without connecting to a running cloud
     #[arg(long)]
     pub offline: bool,
 }

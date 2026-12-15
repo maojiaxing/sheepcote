@@ -165,20 +165,21 @@ impl HerdrCompatConfig {
     }
 }
 
-/// Hub process operating mode.
+/// Cloud process operating mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum HubRole {
+pub enum CloudRole {
     #[default]
-    Hub,
+    #[serde(alias = "hub")]
+    Cloud,
     Standalone,
 }
 
-impl HubRole {
+impl CloudRole {
     pub fn as_str(self) -> &'static str {
         match self {
-            HubRole::Hub => "hub",
-            HubRole::Standalone => "standalone",
+            CloudRole::Cloud => "cloud",
+            CloudRole::Standalone => "standalone",
         }
     }
 }
@@ -224,11 +225,11 @@ impl From<BootstrapPrincipal> for PrincipalRecord {
     }
 }
 
-/// `[cloud]` section configuration (legacy `[hub]` alias supported).
+/// `[cloud]` section configuration (legacy `[cloud]` alias supported).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CloudConfig {
-    pub role: HubRole,
+    pub role: CloudRole,
     pub ssh_listen: String,
     pub http_listen: String,
     pub tls_cert: Option<PathBuf>,
@@ -268,21 +269,18 @@ pub struct CloudConfig {
     pub agent_closed_session_retention_days: u64,
 }
 
-/// Backward-compatible alias for `CloudConfig`.
-pub type HubConfig = CloudConfig;
-
 impl Default for CloudConfig {
     fn default() -> Self {
         Self {
-            role: HubRole::Hub,
+            role: CloudRole::Cloud,
             ssh_listen: "127.0.0.1:2222".to_string(),
             http_listen: "127.0.0.1:8443".to_string(),
             tls_cert: None,
             tls_key: None,
             mtls_ca: None,
             allow_insecure_http: false,
-            ssh_host_key: PathBuf::from("./state/hub_ssh_host_ed25519"),
-            state_dir: PathBuf::from("./state/sheepcote/hub"),
+            ssh_host_key: PathBuf::from("./state/cloud_ssh_host_ed25519"),
+            state_dir: PathBuf::from("./state/sheepcote/cloud"),
             bootstrap_principals: Vec::new(),
 
             immediate_concurrency_per_session: 64,
@@ -331,12 +329,12 @@ impl CloudConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.tls_cert.is_some() != self.tls_key.is_some() {
             return Err(ConfigError::Validation(
-                "configure both hub.tls_cert and hub.tls_key for HTTPS/WSS".to_string(),
+                "configure both cloud.tls_cert and cloud.tls_key for HTTPS/WSS".to_string(),
             ));
         }
         if self.mtls_ca.is_some() && self.tls_cert.is_none() {
             return Err(ConfigError::Validation(
-                "hub.mtls_ca requires HTTPS/WSS".to_string(),
+                "cloud.mtls_ca requires HTTPS/WSS".to_string(),
             ));
         }
         self.global_relay_buffer_limit_bytes()?;
@@ -366,7 +364,7 @@ pub struct AgentInboxBridgeConfig {
     pub labels: BTreeMap<String, String>,
     pub allow_from: Vec<String>,
     pub allowed_pollers: Vec<String>,
-    /// Optional Hub `store` namespace for persisting `thread_id -> native_session_id` mappings.
+    /// Optional Cloud `store` namespace for persisting `thread_id -> native_session_id` mappings.
     pub thread_store_namespace: Option<String>,
     /// Poll wait timeout in milliseconds (default: 15_000).
     pub poll_wait_ms: u64,
@@ -416,9 +414,9 @@ pub struct AgentProfileConfig {
     pub default_model: Option<String>,
     /// Optional per-profile idle process recycle timeout override (seconds).
     pub idle_timeout_s: Option<u64>,
-    /// Named MCP references allowed to be injected from Hub `store` (`system:mcp/<name>`).
+    /// Named MCP references allowed to be injected from Cloud `store` (`system:mcp/<name>`).
     pub mcp_refs: Vec<String>,
-    /// Worker-local static MCP server definitions (override Hub `system:mcp/<name>` on same name).
+    /// Worker-local static MCP server definitions (override Cloud `system:mcp/<name>` on same name).
     pub mcp_servers: BTreeMap<String, McpServerSpec>,
     /// Profile-level extra environment variables (filtered by `strip_env_prefixes`).
     pub env: BTreeMap<String, String>,
@@ -738,7 +736,7 @@ mod tests {
     fn omitted_state_dirs_use_separate_sheepcote_subdirectories() {
         for toml in ["", "[hub]\n[worker]\n", "[cloud]\n[worker]\n"] {
             let cfg = SheepcoteConfig::from_toml_str(toml).unwrap();
-            assert_eq!(cfg.cloud.state_dir, PathBuf::from("./state/sheepcote/hub"));
+            assert_eq!(cfg.cloud.state_dir, PathBuf::from("./state/sheepcote/cloud"));
             assert_eq!(
                 cfg.worker.state_dir,
                 PathBuf::from("./state/sheepcote/worker")
@@ -772,10 +770,10 @@ mtls_ca = "ca.pem"
     #[test]
     fn explicit_state_dirs_are_preserved() {
         let cfg = SheepcoteConfig::from_toml_str(
-            "[hub]\nstate_dir = \"./state/hub\"\n[worker]\nstate_dir = \"./state/worker\"\n",
+            "[hub]\nstate_dir = \"./state/cloud\"\n[worker]\nstate_dir = \"./state/worker\"\n",
         )
         .unwrap();
-        assert_eq!(cfg.cloud.state_dir, PathBuf::from("./state/hub"));
+        assert_eq!(cfg.cloud.state_dir, PathBuf::from("./state/cloud"));
         assert_eq!(cfg.worker.state_dir, PathBuf::from("./state/worker"));
     }
 
@@ -873,7 +871,7 @@ principal_id = "local-herdr-custom"
     }
 
     #[test]
-    fn worker_agent_profiles_and_hub_retention_defaults_and_validation() {
+    fn worker_agent_profiles_and_cloud_retention_defaults_and_validation() {
         let def = SheepcoteConfig::from_toml_str("").unwrap();
         assert_eq!(def.cloud.agent_closed_session_retention_days, 30);
         assert_eq!(def.worker.max_concurrent_agent_turns, 8);
@@ -899,7 +897,7 @@ principal_id = "local-herdr-custom"
 
         let full = SheepcoteConfig::from_toml_str(
             r#"
-[hub]
+[cloud]
 agent_closed_session_retention_days = 14
 
 [worker]

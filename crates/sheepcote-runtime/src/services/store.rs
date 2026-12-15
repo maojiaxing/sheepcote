@@ -1,7 +1,7 @@
 //! `store` namespace service (domain-agnostic versioned KV + off-actor streaming blobs +
 //! `msg_id` message-level implicit read authorization fallback via `inline_blobs`/`blobs/`).
 
-use crate::security::HubPolicyEngine;
+use crate::security::CloudPolicyEngine;
 use crate::services::events::EventBus;
 use crate::services::paginate_sorted;
 use crate::session::{await_stream_barrier, SessionHandle, STREAM_BARRIER_TIMEOUT};
@@ -36,13 +36,13 @@ struct ActiveStreamUpload {
 
 type ActiveStoreDownloads = HashMap<(u64, u32), oneshot::Sender<()>>;
 
-/// Hub-authoritative domain-agnostic `store` service.
+/// Cloud-authoritative domain-agnostic `store` service.
 #[derive(Clone)]
 pub struct StoreService {
     storage: StorageHandle,
     blobs: BlobManager,
     events: EventBus,
-    policy: HubPolicyEngine,
+    policy: CloudPolicyEngine,
     tombstone_ttl_ms: Arc<AtomicU64>,
     max_blob_size_bytes: Arc<AtomicU64>,
     total_blobs_quota_bytes: Arc<AtomicU64>,
@@ -63,7 +63,7 @@ impl StoreService {
             storage,
             blobs,
             events,
-            policy: HubPolicyEngine::new(),
+            policy: CloudPolicyEngine::new(),
             tombstone_ttl_ms: Arc::new(AtomicU64::new(
                 tombstone_retention_days.saturating_mul(86_400_000),
             )),
@@ -439,7 +439,7 @@ impl StoreService {
         if current_disk >= total_quota {
             return Err(RpcError::from_kind(
                 ErrorKind::QuotaExceeded,
-                "Hub total disk blob quota exceeded",
+                "Cloud total disk blob quota exceeded",
             ));
         }
 

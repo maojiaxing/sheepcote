@@ -1,4 +1,4 @@
-//! Phase 3 optional `InboxBridge`: consumes Hub `inbox.poll` over the Worker's authenticated
+//! Phase 3 optional `InboxBridge`: consumes Cloud `inbox.poll` over the Worker's authenticated
 //! `role = "node"` upstream tunnel and drives local `HarnessManager` in headless `ApprovalMode::Policy`.
 
 use crate::harness::manager::HarnessManager;
@@ -25,7 +25,7 @@ struct ThreadBinding {
 }
 
 /// Spawns `InboxBridge` loops for all enabled `[worker.agent_profiles.<id>.inbox_bridge]` profiles
-/// bound to an active upstream Hub `SessionHandle`.
+/// bound to an active upstream Cloud `SessionHandle`.
 pub fn spawn_inbox_bridges_for_session(
     machine_id: String,
     upstream: SessionHandle,
@@ -57,7 +57,7 @@ pub fn spawn_inbox_bridges_for_session(
     handles
 }
 
-/// Headless bridge connecting a Hub logical `agent_id` (`inbox.*`) to a local Worker `HarnessManager` profile.
+/// Headless bridge connecting a Cloud logical `agent_id` (`inbox.*`) to a local Worker `HarnessManager` profile.
 pub struct InboxBridge {
     machine_id: String,
     profile_id: String,
@@ -95,7 +95,7 @@ impl InboxBridge {
     pub async fn run(self, cancel: CancellationToken) {
         let agent_id = self.cfg.agent_id.clone();
 
-        // 1) Register logical agent on Hub
+        // 1) Register logical agent on Cloud
         let reg_params = json!({
             "agent_id": agent_id,
             "machine_id": self.machine_id,
@@ -337,7 +337,7 @@ impl InboxBridge {
             let _ = tokio::fs::remove_dir_all(dir).await;
         }
 
-        // 5) Reply or Fail back to Hub
+        // 5) Reply or Fail back to Cloud
         match exec_result {
             Ok((session_id, outcome)) => {
                 if let Some(ref nsid) = outcome.native_session_id {
@@ -488,7 +488,7 @@ impl InboxBridge {
             return (existing.session_id, existing.native_session_id);
         }
 
-        // Optional persistent lookup from node-private Hub store namespace
+        // Optional persistent lookup from node-private Cloud store namespace
         if let Some(ref ns) = self.cfg.thread_store_namespace {
             if let Ok(resp) = self
                 .upstream

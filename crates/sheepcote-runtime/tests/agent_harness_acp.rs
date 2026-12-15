@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use serde_json::json;
 use sheepcote_core::config::{
-    AgentInboxBridgeConfig, AgentProfileConfig, BootstrapPrincipal, HubConfig, HubRole,
+    AgentInboxBridgeConfig, AgentProfileConfig, BootstrapPrincipal, CloudConfig, CloudRole,
     WorkerConfig,
 };
 use sheepcote_core::ports::{
@@ -31,7 +31,7 @@ use sheepcote_runtime::harness::{
 };
 use sheepcote_runtime::security::WorkerLocalSandbox;
 use sheepcote_runtime::{
-    spawn_framed_session, HubRuntime, SessionConfig, SessionHandle, SessionHandler,
+    spawn_framed_session, CloudRuntime, SessionConfig, SessionHandle, SessionHandler,
     SessionRegistry, WorkerRuntime,
 };
 use std::collections::BTreeMap;
@@ -432,13 +432,13 @@ fn make_mock_profile(script: &Path) -> AgentProfileConfig {
     }
 }
 
-fn connect_framed_client(hub: &Arc<HubRuntime>, principal: PrincipalRecord) -> SessionHandle {
+fn connect_framed_client(cloud: &Arc<CloudRuntime>, principal: PrincipalRecord) -> SessionHandle {
     let (client_t, server_t) =
         InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 256);
-    let hub_clone = Arc::clone(hub);
+    let cloud_clone = Arc::clone(cloud);
     tokio::spawn(async move {
         use sheepcote_core::ports::SessionAcceptor;
-        hub_clone.accept_session(principal, server_t).await;
+        cloud_clone.accept_session(principal, server_t).await;
     });
     let sess = spawn_framed_session(
         PrincipalRecord::local_admin(),
@@ -945,7 +945,7 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
 }
 
 #[tokio::test]
-async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
+async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     let dir = tempfile::tempdir().unwrap();
     let script = write_mock_acp_script(dir.path());
     let workdir = dir.path().join("workspace");
@@ -956,9 +956,9 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     let mut member_ns = BTreeMap::new();
     member_ns.insert("*".into(), NamespaceAccess::ReadWrite);
 
-    let hub_cfg = HubConfig {
-        role: HubRole::Standalone,
-        state_dir: dir.path().join("hub_state"),
+    let cloud_cfg = CloudConfig {
+        role: CloudRole::Standalone,
+        state_dir: dir.path().join("cloud_state"),
         bootstrap_principals: vec![
             BootstrapPrincipal {
                 id: "admin".into(),
@@ -1012,12 +1012,12 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         ..Default::default()
     };
 
-    let hub = HubRuntime::start(hub_cfg, None, None).await.unwrap();
+    let cloud = CloudRuntime::start(cloud_cfg, None, None).await.unwrap();
 
-    let admin_rec = hub.storage.get_principal("admin").unwrap();
-    let alice_rec = hub.storage.get_principal("alice").unwrap();
-    let bob_rec = hub.storage.get_principal("bob").unwrap();
-    let node_rec = hub.storage.get_principal("node-1").unwrap();
+    let admin_rec = cloud.storage.get_principal("admin").unwrap();
+    let alice_rec = cloud.storage.get_principal("alice").unwrap();
+    let bob_rec = cloud.storage.get_principal("bob").unwrap();
+    let node_rec = cloud.storage.get_principal("node-1").unwrap();
 
     let admin_ctx = CallContext::new(admin_rec.clone(), TransportKind::HttpRpc, 1);
     let alice_ctx = CallContext::new(alice_rec.clone(), TransportKind::HttpRpc, 2);
@@ -1026,7 +1026,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
 
     // 1) Security ACL matrix
     // External admin MUST be blocked from calling `agent._worker_*`!
-    let r = hub
+    let r = cloud
         .dispatch(
             &admin_ctx,
             RpcRequest::new(RpcId::Number(1), "agent._worker_profile_list", json!({})),
@@ -1040,7 +1040,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         "agent.session_open",
         "agent.turn_start",
     ] {
-        let r = hub
+        let r = cloud
             .dispatch(&node_ctx, RpcRequest::new(RpcId::Number(2), m, json!({})))
             .await;
         assert_eq!(
@@ -1050,7 +1050,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         );
     }
     // But `role = "node"` IS allowed `agent.list`
-    let r_node_list = hub
+    let r_node_list = cloud
         .dispatch(
             &node_ctx,
             RpcRequest::new(RpcId::Number(3), "agent.list", json!({})),
@@ -1059,7 +1059,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert!(r_node_list.error.is_none());
 
     // `bob` has `allowed_agent_profiles: Some([])` -> forbidden from opening `mock`
-    let r_bob_open = hub
+    let r_bob_open = cloud
         .dispatch(
             &bob_ctx,
             RpcRequest::new(
@@ -1077,7 +1077,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         url: "https://mcp.example.com".into(),
         headers: BTreeMap::from([("Authorization".into(), "Bearer supersecret".into())]),
     };
-    let r_alice_mcp = hub
+    let r_alice_mcp = cloud
         .dispatch(
             &alice_ctx,
             RpcRequest::new(
@@ -1094,7 +1094,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert_eq!(r_alice_mcp.error.unwrap().kind(), ErrorKind::Forbidden);
 
     // Admin writes `system:mcp/ctx7`
-    let r_adm_mcp = hub
+    let r_adm_mcp = cloud
         .dispatch(
             &admin_ctx,
             RpcRequest::new(
@@ -1111,7 +1111,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert!(r_adm_mcp.error.is_none());
 
     // Alice CANNOT read `system:mcp/ctx7`
-    let r_alice_read_mcp = hub
+    let r_alice_read_mcp = cloud
         .dispatch(
             &alice_ctx,
             RpcRequest::new(
@@ -1124,7 +1124,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert_eq!(r_alice_read_mcp.error.unwrap().kind(), ErrorKind::Forbidden);
 
     // 2) `agent.session_open` succeeds while Worker is OFFLINE, omitting `cwd` & `access`
-    let r_open = hub
+    let r_open = cloud
         .dispatch(
             &alice_ctx,
             RpcRequest::new(
@@ -1148,7 +1148,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert!(sess_rec.cwd.is_none());
 
     // Idempotent replay of `agent.session_open` returns exact same `session_id`
-    let r_open_dup = hub
+    let r_open_dup = cloud
         .dispatch(
             &alice_ctx,
             RpcRequest::new(
@@ -1166,7 +1166,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert_eq!(sess_rec.session_id, sess_rec_dup.session_id);
 
     // Non-owner (`bob`) cannot `session_get`
-    let r_bob_get = hub
+    let r_bob_get = cloud
         .dispatch(
             &bob_ctx,
             RpcRequest::new(
@@ -1179,7 +1179,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert_eq!(r_bob_get.error.unwrap().kind(), ErrorKind::Forbidden);
 
     // Non-framed (HTTP `POST /v1/rpc`) `agent.turn_attach` MUST return `UnsupportedMode`!
-    let r_http_attach = hub
+    let r_http_attach = cloud
         .dispatch(
             &alice_ctx,
             RpcRequest::new(
@@ -1208,14 +1208,14 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         ..Default::default()
     };
     let worker = WorkerRuntime::new("local".into(), worker_cfg, None, None).unwrap();
-    hub.attach_local_worker(worker.clone());
+    cloud.attach_local_worker(worker.clone());
 
-    // Subscribe to Hub EventBus as Alice (owner) & Bob (non-owner) to verify EventBus visibility
-    let mut alice_events = hub.events.subscribe(alice_rec.clone(), None, vec![]);
-    let mut bob_events = hub.events.subscribe(bob_rec.clone(), None, vec![]);
+    // Subscribe to Cloud EventBus as Alice (owner) & Bob (non-owner) to verify EventBus visibility
+    let mut alice_events = cloud.events.subscribe(alice_rec.clone(), None, vec![]);
+    let mut bob_events = cloud.events.subscribe(bob_rec.clone(), None, vec![]);
 
     // 4) `agent.profile_list` returns `mock` for Alice, empty for Bob (`allowed_agent_profiles: Some([])`)
-    let r_plist_alice = hub
+    let r_plist_alice = cloud
         .dispatch(
             &alice_ctx,
             RpcRequest::new(RpcId::Number(12), "agent.profile_list", json!({})),
@@ -1227,7 +1227,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert_eq!(plist_alice.items[0].profile_id, "mock");
     assert_eq!(plist_alice.items[0].mcp_refs, vec!["ctx7"]);
 
-    let r_plist_bob = hub
+    let r_plist_bob = cloud
         .dispatch(
             &bob_ctx,
             RpcRequest::new(RpcId::Number(13), "agent.profile_list", json!({})),
@@ -1238,8 +1238,8 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert!(plist_bob.items.is_empty());
 
     // 5) Interactive permission + disconnect + takeover reconnect + malformed frame tolerance!
-    let client1 = connect_framed_client(&hub, alice_rec.clone());
-    let client2 = connect_framed_client(&hub, alice_rec.clone());
+    let client1 = connect_framed_client(&cloud, alice_rec.clone());
+    let client2 = connect_framed_client(&cloud, alice_rec.clone());
 
     let start_resp = client1
         .call_rpc(
@@ -1442,15 +1442,15 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         "got: {completed_text}"
     );
 
-    // Wait briefly for Hub metadata write-back & relay teardown
+    // Wait briefly for Cloud metadata write-back & relay teardown
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
-        hub.relay.reserved_bytes(),
+        cloud.relay.reserved_bytes(),
         0,
-        "HubRelay 256KiB reservation must return to 0 after close"
+        "CloudRelay 256KiB reservation must return to 0 after close"
     );
 
-    // Verify Hub persisted `native_session_id` AND backfilled `cwd` from Worker `default_cwd()`!
+    // Verify Cloud persisted `native_session_id` AND backfilled `cwd` from Worker `default_cwd()`!
     let updated_sess: AgentSessionRecord = serde_json::from_value(
         client1
             .call_rpc(
@@ -1527,11 +1527,11 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     );
 
     // 7) Worker reconnect reconciliation: brief disconnect preserves live turn, restart clears stale turn
-    hub.agents
+    cloud.agents
         .record_turn_started("local", &sess_rec.session_id, "agt_live");
-    hub.agents
+    cloud.agents
         .reconcile_machine_active_turns("local", &["agt_live".into()]);
-    let check_live = hub
+    let check_live = cloud
         .agents
         .session_get(
             &alice_rec,
@@ -1542,8 +1542,8 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         .unwrap();
     assert_eq!(check_live.active_turn_id.as_deref(), Some("agt_live"));
 
-    hub.agents.reconcile_machine_active_turns("local", &[]); // worker restarted -> empty live list
-    let check_cleared = hub
+    cloud.agents.reconcile_machine_active_turns("local", &[]); // worker restarted -> empty live list
+    let check_cleared = cloud
         .agents
         .session_get(
             &alice_rec,
@@ -1554,7 +1554,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         .unwrap();
     assert!(check_cleared.active_turn_id.is_none());
 
-    // 8) Verify `--via` parity: `machine.add` -> `session_open` -> `turn_start` -> Hub receives `native_session_id` via `--via` events.subscribe!
+    // 8) Verify `--via` parity: `machine.add` -> `session_open` -> `turn_start` -> Cloud receives `native_session_id` via `--via` events.subscribe!
     struct InMemoryViaDialer {
         via_worker: Arc<WorkerRuntime>,
     }
@@ -1565,7 +1565,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
             _via_command: &str,
             _via_args: &[String],
         ) -> anyhow::Result<Box<dyn SessionTransport>> {
-            let (hub_side, worker_side) =
+            let (cloud_side, worker_side) =
                 InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 256);
             let w = Arc::clone(&self.via_worker);
             tokio::spawn(async move {
@@ -1573,7 +1573,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
                 w.accept_session(PrincipalRecord::local_admin(), worker_side)
                     .await;
             });
-            Ok(hub_side)
+            Ok(cloud_side)
         }
         async fn dial_reverse_tunnel(
             &self,
@@ -1597,11 +1597,11 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         None,
     )
     .unwrap();
-    hub.set_dialer(Arc::new(InMemoryViaDialer {
+    cloud.set_dialer(Arc::new(InMemoryViaDialer {
         via_worker: Arc::clone(&via_worker),
     }));
 
-    let r_add = hub
+    let r_add = cloud
         .dispatch(
             &admin_ctx,
             RpcRequest::new(
@@ -1615,12 +1615,12 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
 
     // Wait for `--via` supervisor to connect
     for _ in 0..40 {
-        if hub.relay.get_machine("via-node").is_some() {
+        if cloud.relay.get_machine("via-node").is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(hub.relay.get_machine("via-node").is_some());
+    assert!(cloud.relay.get_machine("via-node").is_some());
 
     let via_open: AgentSessionRecord = serde_json::from_value(
         client1
@@ -1678,7 +1678,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
         "--via event bridge must write back native_session_id, cwd, and terminal turn state"
     );
 
-    // 9) Close session cleans up both Hub state and Worker pool
+    // 9) Close session cleans up both Cloud state and Worker pool
     let close_r = client1
         .call_rpc(
             "agent.session_close",
@@ -1689,7 +1689,7 @@ async fn hub_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() {
     assert!(close_r.error.is_none());
 
     via_worker.shutdown();
-    hub.shutdown();
+    cloud.shutdown();
 }
 
 #[tokio::test]
@@ -1699,10 +1699,10 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
     let workdir = dir.path().join("workspace");
     std::fs::create_dir_all(&workdir).unwrap();
 
-    let hub = HubRuntime::start(
-        HubConfig {
-            role: HubRole::Standalone,
-            state_dir: dir.path().join("hub_state"),
+    let cloud = CloudRuntime::start(
+        CloudConfig {
+            role: CloudRole::Standalone,
+            state_dir: dir.path().join("cloud_state"),
             ..Default::default()
         },
         None,
@@ -1713,8 +1713,8 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
 
     let admin_ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::LocalIpc, 1);
 
-    // Put an attachment in Hub store BEFORE worker starts
-    let put_r = hub
+    // Put an attachment in Cloud store BEFORE worker starts
+    let put_r = cloud
         .dispatch(
             &admin_ctx,
             RpcRequest::new(
@@ -1766,12 +1766,12 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
         None,
     )
     .unwrap();
-    hub.attach_local_worker(worker);
+    cloud.attach_local_worker(worker);
 
     // Wait for InboxBridge to register `worker-mock-agent`
     let mut registered = false;
     for _ in 0..40 {
-        let r = hub
+        let r = cloud
             .dispatch(
                 &admin_ctx,
                 RpcRequest::new(
@@ -1790,7 +1790,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
     assert!(registered, "InboxBridge must register logical agent");
 
     // 1) Send inbox message with attachment -> wait for `Done` reply containing staged file path
-    let send_r = hub
+    let send_r = cloud
         .dispatch(
             &admin_ctx,
             RpcRequest::new(
@@ -1818,7 +1818,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
 
     let mut done_msg: Option<InboxMessage> = None;
     for _ in 0..60 {
-        let g = hub
+        let g = cloud
             .dispatch(
                 &admin_ctx,
                 RpcRequest::new(RpcId::Number(4), "inbox.get", json!({ "msg_id": msg_id })),
@@ -1846,7 +1846,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
         .to_string();
 
     // 2) Second message on SAME `thread_id` reuses `native_session_id`!
-    let send2 = hub
+    let send2 = cloud
         .dispatch(
             &admin_ctx,
             RpcRequest::new(
@@ -1868,7 +1868,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
         .to_string();
     let mut done2: Option<InboxMessage> = None;
     for _ in 0..60 {
-        let g = hub
+        let g = cloud
             .dispatch(
                 &admin_ctx,
                 RpcRequest::new(RpcId::Number(6), "inbox.get", json!({ "msg_id": msg2_id })),
@@ -1889,7 +1889,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
     );
 
     // 3) Mid-turn `inbox.cancel` triggers `InboxCancelRequested` and cancels active ACP turn!
-    let send3 = hub
+    let send3 = cloud
         .dispatch(
             &admin_ctx,
             RpcRequest::new(
@@ -1911,7 +1911,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
 
     // Wait until InboxBridge acks `msg3_id`
     for _ in 0..40 {
-        let g = hub
+        let g = cloud
             .dispatch(
                 &admin_ctx,
                 RpcRequest::new(RpcId::Number(8), "inbox.get", json!({ "msg_id": msg3_id })),
@@ -1924,7 +1924,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let cancel_r = hub
+    let cancel_r = cloud
         .dispatch(
             &admin_ctx,
             RpcRequest::new(
@@ -1939,7 +1939,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
     // Wait for turn to terminate cleanly with `stop_reason == "cancelled"` (or Failed)
     let mut terminated = false;
     for _ in 0..60 {
-        let g = hub
+        let g = cloud
             .dispatch(
                 &admin_ctx,
                 RpcRequest::new(RpcId::Number(10), "inbox.get", json!({ "msg_id": msg3_id })),
@@ -1957,7 +1957,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
         "mid-turn inbox.cancel must terminate active ACP turn"
     );
 
-    hub.shutdown();
+    cloud.shutdown();
 }
 
 /// Real `pi-acp` process-level integration test (runs automatically when `pi-acp` is installed).
@@ -2078,7 +2078,7 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
     )));
     let mgr = HarnessManager::new("w1".into(), &cfg, sandbox);
 
-    // 1) Undeclared Hub MCP MUST be rejected by Worker (`Forbidden`)
+    // 1) Undeclared Cloud MCP MUST be rejected by Worker (`Forbidden`)
     let err_undeclared = mgr
         .turn_start(WorkerTurnStartParams {
             turn_id: "agt_1".into(),

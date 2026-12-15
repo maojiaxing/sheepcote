@@ -1,5 +1,5 @@
 //! End-to-end integration tests for the `herdr-core` compatible transport layer
-//! backed by a real `HubRuntime` (Standalone local worker) + `serve_herdr`.
+//! backed by a real `CloudRuntime` (Standalone local worker) + `serve_herdr`.
 
 #![cfg(unix)]
 
@@ -7,13 +7,13 @@ use base64::Engine;
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use sheepcote_core::config::{HubConfig, HubRole, WorkerConfig};
+use sheepcote_core::config::{CloudConfig, CloudRole, WorkerConfig};
 use sheepcote_core::local_ipc::LocalIpcStream;
 use sheepcote_core::ports::{CallContext, PrincipalRecord, RpcDispatcher, TransportKind};
 use sheepcote_proto::frame::{Frame, FrameKind};
 use sheepcote_proto::rpc::{RpcId, RpcRequest};
 use sheepcote_runtime::{
-    spawn_framed_session, HubRuntime, SessionConfig, SessionRegistry, WorkerRuntime,
+    spawn_framed_session, CloudRuntime, SessionConfig, SessionRegistry, WorkerRuntime,
 };
 use sheepcote_transport::herdr::codec::herdr_wire_codec;
 use sheepcote_transport::herdr::{
@@ -46,26 +46,26 @@ fn sheepcote_bin() -> PathBuf {
     candidate
 }
 
-async fn start_standalone_hub_with_herdr() -> (
+async fn start_standalone_cloud_with_herdr() -> (
     TempDir,
     PathBuf,
     PathBuf,
-    Arc<HubRuntime>,
+    Arc<CloudRuntime>,
     tokio::sync::watch::Sender<bool>,
     tokio::task::JoinHandle<()>,
 ) {
     let dir = TempDir::new().expect("tempdir");
-    let hub_state = dir.path().join("hub");
+    let cloud_state = dir.path().join("cloud");
     let worker_state = dir.path().join("worker");
     let work_root = dir.path().join("work");
     std::fs::create_dir_all(&work_root).unwrap();
 
-    let hub_cfg = HubConfig {
-        role: HubRole::Standalone,
-        state_dir: hub_state,
-        ..HubConfig::default()
+    let cloud_cfg = CloudConfig {
+        role: CloudRole::Standalone,
+        state_dir: cloud_state,
+        ..CloudConfig::default()
     };
-    let hub = HubRuntime::start(hub_cfg, None, None).await.unwrap();
+    let cloud = CloudRuntime::start(cloud_cfg, None, None).await.unwrap();
 
     let worker_cfg = WorkerConfig {
         state_dir: worker_state,
@@ -75,7 +75,7 @@ async fn start_standalone_hub_with_herdr() -> (
     };
     let worker =
         WorkerRuntime::new("local".to_string(), worker_cfg, Some(sheepcote_bin()), None).unwrap();
-    hub.attach_local_worker(worker);
+    cloud.attach_local_worker(worker);
 
     let sock_path = dir.path().join("herdr-test.sock");
     let herdr_cfg = HerdrConfig {
@@ -85,9 +85,9 @@ async fn start_standalone_hub_with_herdr() -> (
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let hub_c = Arc::clone(&hub);
+    let cloud_c = Arc::clone(&cloud);
     let server_task = tokio::spawn(async move {
-        let _ = serve_herdr(herdr_cfg, hub_c.clone(), hub_c, shutdown_rx).await;
+        let _ = serve_herdr(herdr_cfg, cloud_c.clone(), cloud_c, shutdown_rx).await;
     });
 
     // Wait until socket binds
@@ -99,7 +99,7 @@ async fn start_standalone_hub_with_herdr() -> (
     }
     assert!(sock_path.exists(), "herdr socket did not bind");
 
-    (dir, sock_path, work_root, hub, shutdown_tx, server_task)
+    (dir, sock_path, work_root, cloud, shutdown_tx, server_task)
 }
 
 async fn plain_rpc(
@@ -164,8 +164,8 @@ where
 #[cfg(unix)]
 #[tokio::test]
 async fn app_reopen_lists_and_attaches_existing_terminal_with_legacy_layout() {
-    let (_dir, sock_path, _work_root, hub, shutdown_tx, server_task) =
-        start_standalone_hub_with_herdr().await;
+    let (_dir, sock_path, _work_root, cloud, shutdown_tx, server_task) =
+        start_standalone_cloud_with_herdr().await;
 
     let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
     let (read_half, mut write_half) = tokio::io::split(stream);
@@ -298,14 +298,14 @@ async fn app_reopen_lists_and_attaches_existing_terminal_with_legacy_layout() {
     drop(frame_writer);
     drop(frame_reader);
     let _ = shutdown_tx.send(true);
-    hub.shutdown();
+    cloud.shutdown();
     let _ = server_task.await;
 }
 
 #[tokio::test]
 async fn plain_mode_status_docs_cas_exec_file_and_schema() {
-    let (_dir, sock_path, work_root, hub, shutdown_tx, server_task) =
-        start_standalone_hub_with_herdr().await;
+    let (_dir, sock_path, work_root, cloud, shutdown_tx, server_task) =
+        start_standalone_cloud_with_herdr().await;
 
     let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
     let (r, mut w) = tokio::io::split(stream);
@@ -443,7 +443,7 @@ async fn plain_mode_status_docs_cas_exec_file_and_schema() {
 
     // Unrelated store namespace must not appear in doc.list
     let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::LocalIpc, 0);
-    let _ = hub
+    let _ = cloud
         .dispatch(
             &ctx,
             RpcRequest::new(
@@ -514,14 +514,14 @@ async fn plain_mode_status_docs_cas_exec_file_and_schema() {
     assert_eq!(fr["result"]["content"], "hello herdr\n");
 
     let _ = shutdown_tx.send(true);
-    hub.shutdown();
+    cloud.shutdown();
     let _ = server_task.await;
 }
 
 #[tokio::test]
 async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
-    let (_dir, sock_path, _work_root, hub, shutdown_tx, server_task) =
-        start_standalone_hub_with_herdr().await;
+    let (_dir, sock_path, _work_root, cloud, shutdown_tx, server_task) =
+        start_standalone_cloud_with_herdr().await;
 
     let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
     let (r, mut w) = tokio::io::split(stream);
@@ -603,9 +603,9 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
             .unwrap();
     }
 
-    // Also write an unrelated store namespace directly on Hub (must be filtered out)
+    // Also write an unrelated store namespace directly on Cloud (must be filtered out)
     let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::LocalIpc, 0);
-    let _ = hub
+    let _ = cloud
         .dispatch(
             &ctx,
             RpcRequest::new(
@@ -818,18 +818,18 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
     assert_eq!(kill_resp["result"]["ok"], true);
 
     let _ = shutdown_tx.send(true);
-    hub.shutdown();
+    cloud.shutdown();
     let _ = server_task.await;
 }
 
 #[tokio::test]
-async fn silent_framed_herdr_client_survives_hub_keepalive_eviction_window() {
+async fn silent_framed_herdr_client_survives_cloud_keepalive_eviction_window() {
     let dir = TempDir::new().unwrap();
-    let hub = HubRuntime::start(
-        HubConfig {
-            role: HubRole::Hub,
-            state_dir: dir.path().join("hub"),
-            ..HubConfig::default()
+    let cloud = CloudRuntime::start(
+        CloudConfig {
+            role: CloudRole::Cloud,
+            state_dir: dir.path().join("cloud"),
+            ..CloudConfig::default()
         },
         None,
         None,
@@ -845,7 +845,7 @@ async fn silent_framed_herdr_client_survives_hub_keepalive_eviction_window() {
     let sess = spawn_framed_session(
         PrincipalRecord::local_admin(),
         transport,
-        hub.clone(),
+        cloud.clone(),
         SessionRegistry::new(),
         SessionConfig {
             is_initiator: false,
@@ -865,7 +865,7 @@ async fn silent_framed_herdr_client_survives_hub_keepalive_eviction_window() {
     let leaked_frame = tokio::time::timeout(Duration::from_millis(600), frame_r.next()).await;
     assert!(
         leaked_frame.is_err(),
-        "herdr client must not receive any Hub system.ping frames"
+        "herdr client must not receive any Cloud system.ping frames"
     );
     assert!(
         !sess.is_closed(),
@@ -888,13 +888,13 @@ async fn silent_framed_herdr_client_survives_hub_keepalive_eviction_window() {
     assert!(resp.get("error").is_none());
 
     sess.close();
-    hub.shutdown();
+    cloud.shutdown();
 }
 
 #[tokio::test]
 async fn cli_herdr_connect_stdio_bridge_herdr_schema_and_put_abort() {
-    let (_dir, sock_path, _work_root, hub, shutdown_tx, server_task) =
-        start_standalone_hub_with_herdr().await;
+    let (_dir, sock_path, _work_root, cloud, shutdown_tx, server_task) =
+        start_standalone_cloud_with_herdr().await;
     let bin = sheepcote_bin();
 
     // 1. Verify scripts/hc --version outputs `hc ...` prefix expected by herdr-app / hc machine add
@@ -1038,15 +1038,15 @@ async fn cli_herdr_connect_stdio_bridge_herdr_schema_and_put_abort() {
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 
     let _ = shutdown_tx.send(true);
-    hub.shutdown();
+    cloud.shutdown();
     let _ = server_task.await;
 }
 
 #[tokio::test]
 async fn terminal_run_without_cwd_uses_allowed_default_and_second_space_inherits_valid_cwd() {
-    // 1. Restricted sandbox (home not in machine_allowed_roots): defaults to work_root, never Hub's cwd
-    let (_dir, sock_path, work_root, hub, shutdown_tx, server_task) =
-        start_standalone_hub_with_herdr().await;
+    // 1. Restricted sandbox (home not in machine_allowed_roots): defaults to work_root, never Cloud's cwd
+    let (_dir, sock_path, work_root, cloud, shutdown_tx, server_task) =
+        start_standalone_cloud_with_herdr().await;
     let work_root_canon = std::fs::canonicalize(&work_root)
         .unwrap_or_else(|_| work_root.clone())
         .to_string_lossy()
@@ -1088,7 +1088,7 @@ async fn terminal_run_without_cwd_uses_allowed_default_and_second_space_inherits
     assert_eq!(second["result"]["cwd"], work_root_canon);
 
     let _ = shutdown_tx.send(true);
-    hub.shutdown();
+    cloud.shutdown();
     let _ = server_task.await;
 
     // 2. When user's home directory is permitted in machine_allowed_roots, omitting cwd enters home
@@ -1098,16 +1098,16 @@ async fn terminal_run_without_cwd_uses_allowed_default_and_second_space_inherits
         .filter(|p| p.is_dir())
     {
         let dir2 = TempDir::new().expect("tempdir");
-        let hub_state = dir2.path().join("hub");
+        let cloud_state = dir2.path().join("cloud");
         let worker_state = dir2.path().join("worker");
         let other_root = dir2.path().join("other");
         std::fs::create_dir_all(&other_root).unwrap();
 
-        let hub2 = HubRuntime::start(
-            HubConfig {
-                role: HubRole::Standalone,
-                state_dir: hub_state,
-                ..HubConfig::default()
+        let hub2 = CloudRuntime::start(
+            CloudConfig {
+                role: CloudRole::Standalone,
+                state_dir: cloud_state,
+                ..CloudConfig::default()
             },
             None,
             None,
@@ -1199,8 +1199,8 @@ async fn terminal_run_without_cwd_uses_allowed_default_and_second_space_inherits
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn foreground_cwd_change_emits_herdr_foreground_event_and_updates_terminal_record() {
-    let (_dir, sock_path, work_root, hub, shutdown_tx, server_task) =
-        start_standalone_hub_with_herdr().await;
+    let (_dir, sock_path, work_root, cloud, shutdown_tx, server_task) =
+        start_standalone_cloud_with_herdr().await;
     let sub_dir = work_root.join("project-alpha");
     std::fs::create_dir_all(&sub_dir).unwrap();
     let sub_dir_canon = std::fs::canonicalize(&sub_dir)
@@ -1366,6 +1366,6 @@ async fn foreground_cwd_change_emits_herdr_foreground_event_and_updates_terminal
         .await;
 
     let _ = shutdown_tx.send(true);
-    hub.shutdown();
+    cloud.shutdown();
     let _ = server_task.await;
 }

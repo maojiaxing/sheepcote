@@ -11,8 +11,8 @@ use std::collections::{HashMap, VecDeque};
 
 /// Per-upload state held strictly for the duration of an active `terminal.put_*` session.
 pub struct ActiveHerdrUpload {
-    /// Upload ID issued by `HubRuntime` (`filesystem.upload_begin`), used for `upload_finish`/`upload_abort`.
-    pub hub_upload_id: String,
+    /// Upload ID issued by `CloudRuntime` (`filesystem.upload_begin`), used for `upload_finish`/`upload_abort`.
+    pub cloud_upload_id: String,
     pub channel: u32,
     pub machine: Option<String>,
     pub hasher: Sha256,
@@ -26,9 +26,9 @@ pub struct ActiveHerdrUpload {
 }
 
 impl ActiveHerdrUpload {
-    pub fn new(hub_upload_id: String, channel: u32, machine: Option<String>) -> Self {
+    pub fn new(cloud_upload_id: String, channel: u32, machine: Option<String>) -> Self {
         Self {
-            hub_upload_id,
+            cloud_upload_id,
             channel,
             machine,
             hasher: Sha256::new(),
@@ -95,14 +95,14 @@ impl HerdrUploadRegistry {
     pub fn register_aliased(
         &mut self,
         client_id: String,
-        hub_upload_id: String,
+        cloud_upload_id: String,
         channel: u32,
         machine: Option<String>,
     ) {
         self.by_channel.insert(channel, client_id.clone());
         self.by_upload_id.insert(
             client_id,
-            ActiveHerdrUpload::new(hub_upload_id, channel, machine),
+            ActiveHerdrUpload::new(cloud_upload_id, channel, machine),
         );
     }
 
@@ -182,7 +182,7 @@ mod tests {
             assert!(up.drain_ready_frames().is_empty());
         }
 
-        // Hub grants 64 KiB credit -> remaining Data chunk, then Close, then Ch 0 upload_finish!
+        // Cloud grants 64 KiB credit -> remaining Data chunk, then Close, then Ch 0 upload_finish!
         let drained = reg.on_credit(2, 64 * 1024);
         assert_eq!(drained.len(), 3);
         assert_eq!(drained[0].kind, FrameKind::Data);

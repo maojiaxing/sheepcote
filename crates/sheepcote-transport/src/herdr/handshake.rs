@@ -80,10 +80,10 @@ where
                             );
                             ctx.is_framed = false;
 
-                            let hub_resp = dispatcher.dispatch(&ctx, fwd).await;
-                            let ok = hub_resp.error.is_none();
+                            let cloud_resp = dispatcher.dispatch(&ctx, fwd).await;
+                            let ok = cloud_resp.error.is_none();
                             let out_val = translate_response_with_addresses(
-                                hub_resp,
+                                cloud_resp,
                                 kind,
                                 None,
                                 &cfg.core_id,

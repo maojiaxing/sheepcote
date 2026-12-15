@@ -1,4 +1,4 @@
-//! Embedded `russh` server (Hub), outbound `russh` client, and `--via` external pipe transport.
+//! Embedded `russh` server (Cloud), outbound `russh` client, and `--via` external pipe transport.
 
 #[cfg(feature = "ssh-client")]
 pub mod client;

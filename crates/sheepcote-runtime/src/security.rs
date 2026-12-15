@@ -1,5 +1,5 @@
-//! Authoritative `HubPolicyEngine` (single ACL source of truth) and `WorkerLocalSandbox`
-//! (unconditional local capability ceiling even against a compromised Hub).
+//! Authoritative `CloudPolicyEngine` (single ACL source of truth) and `WorkerLocalSandbox`
+//! (unconditional local capability ceiling even against a compromised Cloud).
 
 #[cfg(feature = "cloud")]
 mod cloud_policy {
@@ -28,11 +28,11 @@ pub const BASELINE_METHODS: &[&str] = &[
     "system.status",
 ];
 
-/// Hub-side authoritative policy engine for all principal-scoped ACL decisions.
+/// Cloud-side authoritative policy engine for all principal-scoped ACL decisions.
 #[derive(Debug, Default, Clone)]
-pub struct HubPolicyEngine;
+pub struct CloudPolicyEngine;
 
-impl HubPolicyEngine {
+impl CloudPolicyEngine {
     pub fn new() -> Self {
         Self
     }
@@ -43,7 +43,7 @@ impl HubPolicyEngine {
         principal: &PrincipalRecord,
         method: &str,
     ) -> Result<(), RpcError> {
-        // Security red line (§8.1.2): internal Hub->Worker `agent._worker_*` methods MUST NEVER
+        // Security red line (§8.1.2): internal Cloud->Worker `agent._worker_*` methods MUST NEVER
         // be callable from any external RPC channel, including `admin`.
         if method.starts_with("agent._worker_") {
             return Err(RpcError::from_kind(
@@ -424,7 +424,7 @@ fn principal_matches_acl_list(principal: &PrincipalRecord, entries: &[String]) -
 }
 
 #[cfg(feature = "cloud")]
-pub use cloud_policy::{HubPolicyEngine, ADMIN_ONLY_METHODS, BASELINE_METHODS};
+pub use cloud_policy::{CloudPolicyEngine, ADMIN_ONLY_METHODS, BASELINE_METHODS};
 
 // ---- Worker Local Capability Ceiling Sandbox ----
 

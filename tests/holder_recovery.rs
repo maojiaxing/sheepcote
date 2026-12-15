@@ -1,4 +1,4 @@
-//! Stage 3 PTY holder survival, StreamGap redraw, Hub restart ownership preservation,
+//! Stage 3 PTY holder survival, StreamGap redraw, Cloud restart ownership preservation,
 //! and complete process-tree termination tests (`holder_recovery`).
 
 #![cfg(unix)]
@@ -6,11 +6,11 @@
 mod common;
 
 use serde_json::json;
-use sheepcote_core::config::{HubConfig, HubRole, WorkerConfig};
+use sheepcote_core::config::{CloudConfig, CloudRole, WorkerConfig};
 use sheepcote_core::ports::{CallContext, PrincipalRecord, RpcDispatcher, TransportKind};
 use sheepcote_proto::methods::TerminalStatus;
 use sheepcote_proto::rpc::{RpcId, RpcRequest};
-use sheepcote_runtime::{HubRuntime, WorkerRuntime};
+use sheepcote_runtime::{CloudRuntime, WorkerRuntime};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -53,9 +53,9 @@ fn pid_is_alive(pid: u32) -> bool {
 }
 
 #[tokio::test]
-async fn holder_auto_spawn_survives_core_and_hub_restart_stream_gap_and_tree_kill() {
+async fn holder_auto_spawn_survives_core_and_cloud_restart_stream_gap_and_tree_kill() {
     let bin = sheepcote_bin();
-    let hub_dir = TempDir::new().unwrap();
+    let cloud_dir = TempDir::new().unwrap();
     let worker_dir = TempDir::new().unwrap();
     let work_root = TempDir::new().unwrap();
 
@@ -67,14 +67,14 @@ async fn holder_auto_spawn_survives_core_and_hub_restart_stream_gap_and_tree_kil
         ..WorkerConfig::default()
     };
 
-    // ---- 1. Start Hub + Standalone Worker #1 -> auto-spawns detached `sheepcote holder` ----
+    // ---- 1. Start Cloud + Standalone Worker #1 -> auto-spawns detached `sheepcote holder` ----
     let child_pid_file = work_root.path().join("grandchild.pid");
     let (terminal_id, orig_pty_pid, grandchild_pid) = {
-        let hub1 = HubRuntime::start(
-            HubConfig {
-                role: HubRole::Standalone,
-                state_dir: hub_dir.path().to_path_buf(),
-                ..HubConfig::default()
+        let hub1 = CloudRuntime::start(
+            CloudConfig {
+                role: CloudRole::Standalone,
+                state_dir: cloud_dir.path().to_path_buf(),
+                ..CloudConfig::default()
             },
             None,
             None,
@@ -189,7 +189,7 @@ async fn holder_auto_spawn_survives_core_and_hub_restart_stream_gap_and_tree_kil
             .to_string();
         let gpid: u32 = gpid_str.parse().unwrap();
 
-        // Simulate `core` AND `hub` crash/restart by dropping BOTH WorkerRuntime #1 and HubRuntime #1!
+        // Simulate `core` AND `cloud` crash/restart by dropping BOTH WorkerRuntime #1 and CloudRuntime #1!
         drop(worker1);
         drop(hub1);
         (tid, pid, gpid)
@@ -197,12 +197,12 @@ async fn holder_auto_spawn_survives_core_and_hub_restart_stream_gap_and_tree_kil
 
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // ---- 2. Start fresh Hub #2 + fresh Worker #2 -> MUST reconnect surviving `holder`! ----
-    let hub2 = HubRuntime::start(
-        HubConfig {
-            role: HubRole::Standalone,
-            state_dir: hub_dir.path().to_path_buf(),
-            ..HubConfig::default()
+    // ---- 2. Start fresh Cloud #2 + fresh Worker #2 -> MUST reconnect surviving `holder`! ----
+    let hub2 = CloudRuntime::start(
+        CloudConfig {
+            role: CloudRole::Standalone,
+            state_dir: cloud_dir.path().to_path_buf(),
+            ..CloudConfig::default()
         },
         None,
         None,
@@ -229,7 +229,7 @@ async fn holder_auto_spawn_survives_core_and_hub_restart_stream_gap_and_tree_kil
         .unwrap();
     assert_eq!(rec.pid, Some(orig_pty_pid));
 
-    // Hub ownership persisted in `redb::terminals_active` across Hub restart:
+    // Cloud ownership persisted in `redb::terminals_active` across Cloud restart:
     // Bob MUST be forbidden from touching Alice's surviving terminal!
     let ctx_bob = CallContext::new(
         PrincipalRecord {

@@ -1,4 +1,4 @@
-//! Stage 2 built-in stub/echo Hub & Worker services driving `parity_stage2_stub` and
+//! Stage 2 built-in stub/echo Cloud & Worker services driving `parity_stage2_stub` and
 //! `backpressure_relay` before Stage 3 real kernel services are wired.
 
 use anyhow::Result;
@@ -18,7 +18,7 @@ use sheepcote_proto::methods::{
 use sheepcote_proto::rpc::{ErrorKind, RpcError, RpcRequest, RpcResponse};
 use sheepcote_runtime::{
     await_stream_barrier, is_cross_machine_stream_method, spawn_framed_session, ConnectedMachine,
-    HubRelay, SessionConfig, SessionHandle, SessionHandler, SessionRegistry,
+    CloudRelay, SessionConfig, SessionHandle, SessionHandler, SessionRegistry,
     STREAM_BARRIER_TIMEOUT,
 };
 use std::collections::HashMap;
@@ -27,11 +27,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot};
 
-/// Stub Hub combining `HubRelay`, `SessionRegistry`, event broadcast, and auth map.
+/// Stub Cloud combining `CloudRelay`, `SessionRegistry`, event broadcast, and auth map.
 #[derive(Clone)]
 pub struct StubHub {
     pub epoch_id: String,
-    pub relay: HubRelay,
+    pub relay: CloudRelay,
     pub registry: SessionRegistry,
     pub principals_by_pubkey: Arc<Mutex<HashMap<String, PrincipalRecord>>>,
     pub principals_by_token: Arc<Mutex<HashMap<String, PrincipalRecord>>>,
@@ -46,7 +46,7 @@ impl StubHub {
         let (event_tx, _) = broadcast::channel(1024);
         Self {
             epoch_id: format!("ep-{}", ulid::Ulid::new()),
-            relay: HubRelay::new(global_relay_limit_bytes),
+            relay: CloudRelay::new(global_relay_limit_bytes),
             registry: SessionRegistry::new(),
             principals_by_pubkey: Arc::new(Mutex::new(HashMap::new())),
             principals_by_token: Arc::new(Mutex::new(HashMap::new())),
@@ -122,7 +122,7 @@ impl StubHub {
             "system.status" => RpcResponse::ok(
                 req.id,
                 json!({
-                    "role": "hub",
+                    "role": "cloud",
                     "uptime_s": self.started_at.elapsed().as_secs(),
                     "active_sessions": self.registry.count(),
                     "active_tunnels": self.relay.active_tunnels_count(),
@@ -197,7 +197,7 @@ impl StubHub {
                 RpcResponse::ok(req.id, json!({ "channel": ch }))
             }
             method => {
-                // Route machine-targeted RPCs through HubRelay
+                // Route machine-targeted RPCs through CloudRelay
                 let machine_id = req
                     .params
                     .get("machine")
@@ -337,7 +337,7 @@ impl HealthMetricsSource for StubHub {
     fn health_status(&self) -> HealthSnapshot {
         HealthSnapshot {
             ok: true,
-            role: "hub-stub".into(),
+            role: "cloud-stub".into(),
             uptime_s: self.started_at.elapsed().as_secs(),
             active_sessions: self.registry.count(),
             active_tunnels: self.relay.active_tunnels_count(),

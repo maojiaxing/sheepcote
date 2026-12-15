@@ -1,4 +1,4 @@
-//! Unified `HubRuntime` and `WorkerRuntime` routers implementing all `sheepcote-core`
+//! Unified `CloudRuntime` and `WorkerRuntime` routers implementing all `sheepcote-core`
 //! inbound traits (`RpcDispatcher`, `SessionAcceptor`, `Authenticator`, `EventStreamSource`,
 //! `HealthMetricsSource`) and `SessionHandler`.
 
@@ -15,11 +15,11 @@ use crate::harness::{
 #[cfg(feature = "worker")]
 use crate::holder_client::{HolderClient, HolderSpawner};
 #[cfg(all(feature = "cloud", feature = "worker"))]
-use crate::hub_relay::ConnectedMachine;
+use crate::cloud_relay::ConnectedMachine;
 #[cfg(feature = "cloud")]
-use crate::hub_relay::{is_cross_machine_stream_method, is_hub_local_stream_method, HubRelay};
+use crate::cloud_relay::{is_cross_machine_stream_method, is_cloud_local_stream_method, CloudRelay};
 #[cfg(feature = "cloud")]
-use crate::security::HubPolicyEngine;
+use crate::security::CloudPolicyEngine;
 #[cfg(feature = "worker")]
 use crate::security::WorkerLocalSandbox;
 #[cfg(feature = "cloud")]
@@ -32,7 +32,7 @@ use crate::services::filesystem::FilesystemService;
 use crate::services::inbox::InboxService;
 #[cfg(feature = "cloud")]
 use crate::services::machine::{
-    hub_machine_add, hub_machine_list, hub_machine_remove, hub_register_tunnel,
+    cloud_machine_add, cloud_machine_list, cloud_machine_remove, cloud_register_tunnel,
     spawn_via_machine_supervisor,
 };
 #[cfg(feature = "worker")]
@@ -62,7 +62,7 @@ use serde::Serialize;
 use serde_json::json;
 use serde_json::Value;
 #[cfg(feature = "cloud")]
-use sheepcote_core::config::{HubConfig, HubRole};
+use sheepcote_core::config::{CloudConfig, CloudRole};
 #[cfg(feature = "worker")]
 use sheepcote_core::config::WorkerConfig;
 use sheepcote_core::ports::{
@@ -100,7 +100,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "cloud")]
-const HUB_IDEMPOTENT_METHODS: &[&str] = &[
+const CLOUD_IDEMPOTENT_METHODS: &[&str] = &[
     "inbox.send",
     "store.put",
     "store.delete",
@@ -146,12 +146,12 @@ impl Drop for InProgressIdemGuard {
 const MAX_FORWARD_LATENCIES: usize = 4096;
 
 // ============================================================================
-// HubRuntime
+// CloudRuntime
 // ============================================================================
 
 #[cfg(feature = "cloud")]
-struct HubLifecycleGuard {
-    relay: HubRelay,
+struct CloudLifecycleGuard {
+    relay: CloudRelay,
     registry: SessionRegistry,
     bg_aborts: Mutex<Vec<tokio::task::AbortHandle>>,
     #[cfg(feature = "worker")]
@@ -159,7 +159,7 @@ struct HubLifecycleGuard {
 }
 
 #[cfg(feature = "cloud")]
-impl HubLifecycleGuard {
+impl CloudLifecycleGuard {
     fn shutdown_all(&self) {
         for h in self.bg_aborts.lock().unwrap().drain(..) {
             h.abort();
@@ -172,31 +172,31 @@ impl HubLifecycleGuard {
 }
 
 #[cfg(feature = "cloud")]
-impl Drop for HubLifecycleGuard {
+impl Drop for CloudLifecycleGuard {
     fn drop(&mut self) {
         self.shutdown_all();
     }
 }
 
 #[cfg(feature = "cloud")]
-struct WeakHubSessionHandler(Weak<HubRuntime>);
+struct WeakCloudSessionHandler(Weak<CloudRuntime>);
 
 #[cfg(feature = "cloud")]
 #[async_trait]
-impl SessionHandler for WeakHubSessionHandler {
+impl SessionHandler for WeakCloudSessionHandler {
     async fn handle_request(&self, session: SessionHandle, req: RpcRequest) -> RpcResponse {
         match self.0.upgrade() {
-            Some(hub) => hub.handle_request(session, req).await,
+            Some(cloud) => cloud.handle_request(session, req).await,
             None => RpcResponse::err(
                 Some(req.id),
-                RpcError::from_kind(ErrorKind::Unavailable, "hub shutting down"),
+                RpcError::from_kind(ErrorKind::Unavailable, "cloud shutting down"),
             ),
         }
     }
 
     async fn handle_notification(&self, session: SessionHandle, notif: RpcNotification) {
-        if let Some(hub) = self.0.upgrade() {
-            hub.handle_notification(session, notif).await;
+        if let Some(cloud) = self.0.upgrade() {
+            cloud.handle_notification(session, notif).await;
         }
     }
 
@@ -207,30 +207,30 @@ impl SessionHandler for WeakHubSessionHandler {
     ) -> Option<Frame> {
         self.0
             .upgrade()
-            .and_then(|hub| hub.relay.intercept_frame(session, frame))
+            .and_then(|cloud| cloud.relay.intercept_frame(session, frame))
     }
 
     async fn on_session_closed(&self, conn_id: u64, principal_id: &str) {
-        if let Some(hub) = self.0.upgrade() {
-            hub.on_session_closed(conn_id, principal_id).await;
+        if let Some(cloud) = self.0.upgrade() {
+            cloud.on_session_closed(conn_id, principal_id).await;
         }
     }
 }
 
-/// Authoritative Hub runtime assembling storage, blobs, relay, policy, audit, and 8 services.
+/// Authoritative Cloud runtime assembling storage, blobs, relay, policy, audit, and 8 services.
 #[cfg(feature = "cloud")]
 #[derive(Clone)]
-pub struct HubRuntime {
-    pub config: Arc<RwLock<HubConfig>>,
+pub struct CloudRuntime {
+    pub config: Arc<RwLock<CloudConfig>>,
     pub storage: StorageHandle,
     pub blobs: BlobManager,
-    pub relay: HubRelay,
+    pub relay: CloudRelay,
     pub registry: SessionRegistry,
     pub events: EventBus,
     pub agents: AgentService,
     pub store: StoreService,
     pub inbox: InboxService,
-    pub policy: HubPolicyEngine,
+    pub policy: CloudPolicyEngine,
     pub audit: AuditLogger,
     dialer: Arc<RwLock<Option<Arc<dyn TransportDialer>>>>,
     reloader: Arc<RwLock<Option<Arc<dyn ConfigReloader>>>>,
@@ -238,23 +238,23 @@ pub struct HubRuntime {
     rpc_rate: Arc<Mutex<SlidingWindowRateLimiter>>,
     started_at: Instant,
     forward_latencies_us: Arc<Mutex<VecDeque<u64>>>,
-    self_weak: Arc<RwLock<Weak<HubRuntime>>>,
-    lifecycle: Arc<HubLifecycleGuard>,
+    self_weak: Arc<RwLock<Weak<CloudRuntime>>>,
+    lifecycle: Arc<CloudLifecycleGuard>,
 }
 
 #[cfg(feature = "cloud")]
-impl HubRuntime {
-    /// Initializes a Hub runtime from `HubConfig`, runs bootstrap principals if DB empty,
+impl CloudRuntime {
+    /// Initializes a Cloud runtime from `CloudConfig`, runs bootstrap principals if DB empty,
     /// and starts background maintenance tasks (1s leases, 15s heartbeats, 60s expiry/GC, 15m scan).
     pub async fn start(
-        cfg: HubConfig,
+        cfg: CloudConfig,
         dialer: Option<Arc<dyn TransportDialer>>,
         reloader: Option<Arc<dyn ConfigReloader>>,
     ) -> Result<Arc<Self>> {
         cfg.validate()?;
         let storage = StorageHandle::open(&cfg.state_dir, cfg.group_commit_max_batch)?;
         let blobs = BlobManager::new(storage.clone());
-        let relay = HubRelay::new(cfg.global_relay_buffer_limit_bytes()?);
+        let relay = CloudRelay::new(cfg.global_relay_buffer_limit_bytes()?);
         let registry = SessionRegistry::new();
         let events = EventBus::new(storage.clone(), cfg.event_bus_ring_capacity);
         let agents = AgentService::new(
@@ -286,14 +286,14 @@ impl HubRuntime {
                 .await;
         }
 
-        let lifecycle = Arc::new(HubLifecycleGuard {
+        let lifecycle = Arc::new(CloudLifecycleGuard {
             relay: relay.clone(),
             registry: registry.clone(),
             bg_aborts: Mutex::new(Vec::new()),
             #[cfg(feature = "worker")]
             local_workers: Mutex::new(Vec::new()),
         });
-        let hub = Arc::new(Self {
+        let cloud = Arc::new(Self {
             config: Arc::new(RwLock::new(cfg.clone())),
             storage,
             blobs,
@@ -303,7 +303,7 @@ impl HubRuntime {
             agents,
             store,
             inbox,
-            policy: HubPolicyEngine::new(),
+            policy: CloudPolicyEngine::new(),
             audit,
             dialer: Arc::new(RwLock::new(dialer.clone())),
             reloader: Arc::new(RwLock::new(reloader)),
@@ -314,33 +314,33 @@ impl HubRuntime {
             self_weak: Arc::new(RwLock::new(Weak::new())),
             lifecycle,
         });
-        *hub.self_weak.write().unwrap() = Arc::downgrade(&hub);
+        *cloud.self_weak.write().unwrap() = Arc::downgrade(&cloud);
 
         // Start persisted `--via` machine supervisors if a dialer is configured
         if let Some(d) = dialer {
-            if let Ok(machines) = hub.storage.list_machines() {
+            if let Ok(machines) = cloud.storage.list_machines() {
                 for m in machines {
                     spawn_via_machine_supervisor(
                         m,
-                        hub.storage.clone(),
-                        hub.relay.clone(),
+                        cloud.storage.clone(),
+                        cloud.relay.clone(),
                         Arc::clone(&d),
-                        hub.weak_session_handler(),
-                        hub.registry.clone(),
-                        hub.events.clone(),
-                        hub.agents.clone(),
+                        cloud.weak_session_handler(),
+                        cloud.registry.clone(),
+                        cloud.events.clone(),
+                        cloud.agents.clone(),
                     );
                 }
             }
         }
 
         // Background maintenance loops
-        hub.spawn_background_tasks();
-        Ok(hub)
+        cloud.spawn_background_tasks();
+        Ok(cloud)
     }
 
     fn weak_session_handler(&self) -> Arc<dyn SessionHandler> {
-        Arc::new(WeakHubSessionHandler(
+        Arc::new(WeakCloudSessionHandler(
             self.self_weak.read().unwrap().clone(),
         ))
     }
@@ -375,8 +375,8 @@ impl HubRuntime {
         q.push_back(dur.as_micros() as u64);
     }
 
-    /// Applies hot-reloaded Hub quotas/parameters (never overwrites `redb::principals`).
-    pub fn apply_reloaded_config(&self, new_cfg: HubConfig) -> Result<Vec<String>> {
+    /// Applies hot-reloaded Cloud quotas/parameters (never overwrites `redb::principals`).
+    pub fn apply_reloaded_config(&self, new_cfg: CloudConfig) -> Result<Vec<String>> {
         new_cfg.validate()?;
         let relay_limit = new_cfg.global_relay_buffer_limit_bytes()?;
         let max_blob = new_cfg.max_blob_size_bytes()?;
@@ -392,17 +392,17 @@ impl HubRuntime {
         self.inbox.update_config(&new_cfg);
         *self.config.write().unwrap() = new_cfg;
         Ok(vec![
-            "hub.global_relay_buffer_limit".into(),
-            "hub.agent_heartbeat_timeout_s".into(),
-            "hub.max_blob_size".into(),
-            "hub.total_blobs_quota".into(),
-            "hub.inbox_*".into(),
-            "hub.rpc_rate_limit_per_principal_min".into(),
+            "cloud.global_relay_buffer_limit".into(),
+            "cloud.agent_heartbeat_timeout_s".into(),
+            "cloud.max_blob_size".into(),
+            "cloud.total_blobs_quota".into(),
+            "cloud.inbox_*".into(),
+            "cloud.rpc_rate_limit_per_principal_min".into(),
         ])
     }
 
     /// Attaches an in-process `"local"` `WorkerRuntime` via `InMemoryTransport::pair`
-    /// (`Standalone` / `--with-local-worker` mode), routing both Ch 0 and `Ch >= 1` through `HubRelay`.
+    /// (`Standalone` / `--with-local-worker` mode), routing both Ch 0 and `Ch >= 1` through `CloudRelay`.
     #[cfg(feature = "worker")]
     pub fn attach_local_worker(self: &Arc<Self>, worker: Arc<WorkerRuntime>) {
         self.lifecycle
@@ -410,7 +410,7 @@ impl HubRuntime {
             .lock()
             .unwrap()
             .push(Arc::clone(&worker));
-        let (hub_side, worker_side) =
+        let (cloud_side, worker_side) =
             InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 256);
 
         let worker_sess = spawn_framed_session(
@@ -433,9 +433,9 @@ impl HubRuntime {
         worker_sess.set_negotiated_features(negotiated.clone());
         worker.bind_upstream_session(worker_sess);
 
-        let hub_sess = spawn_framed_session(
+        let cloud_sess = spawn_framed_session(
             PrincipalRecord::local_admin(),
-            hub_side,
+            cloud_side,
             self.weak_session_handler(),
             self.registry.clone(),
             SessionConfig {
@@ -444,11 +444,11 @@ impl HubRuntime {
                 ..SessionConfig::server_default(64, 16)
             },
         );
-        hub_sess.set_negotiated_features(negotiated.clone());
+        cloud_sess.set_negotiated_features(negotiated.clone());
         self.relay.register_machine(ConnectedMachine {
             machine_id: "local".to_string(),
-            conn_id: hub_sess.conn_id(),
-            session: hub_sess,
+            conn_id: cloud_sess.conn_id(),
+            session: cloud_sess,
             capabilities: negotiated,
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
@@ -465,61 +465,61 @@ impl HubRuntime {
     fn spawn_background_tasks(self: &Arc<Self>) {
         let mut aborts = self.lifecycle.bg_aborts.lock().unwrap();
 
-        // 1s lease expiry sweeper (holds Weak<HubRuntime> so dropping Hub drops StorageHandle immediately)
-        let hub_1s = Arc::downgrade(self);
+        // 1s lease expiry sweeper (holds Weak<CloudRuntime> so dropping Cloud drops StorageHandle immediately)
+        let cloud_1s = Arc::downgrade(self);
         aborts.push(
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    let Some(hub) = hub_1s.upgrade() else {
+                    let Some(cloud) = cloud_1s.upgrade() else {
                         break;
                     };
-                    hub.inbox.sweep_expired_leases().await;
+                    cloud.inbox.sweep_expired_leases().await;
                 }
             })
             .abort_handle(),
         );
 
         // 15s agent heartbeat timeout sweeper
-        let hub_15s = Arc::downgrade(self);
+        let cloud_15s = Arc::downgrade(self);
         aborts.push(
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(15));
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    let Some(hub) = hub_15s.upgrade() else {
+                    let Some(cloud) = cloud_15s.upgrade() else {
                         break;
                     };
-                    hub.agents.sweep_stale_heartbeats();
+                    cloud.agents.sweep_stale_heartbeats();
                 }
             })
             .abort_handle(),
         );
 
         // 60s periodic maintenance + GC Phase 2
-        let hub_60s = Arc::downgrade(self);
+        let cloud_60s = Arc::downgrade(self);
         aborts.push(
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(60));
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    let Some(hub) = hub_60s.upgrade() else {
+                    let Some(cloud) = cloud_60s.upgrade() else {
                         break;
                     };
-                    let now = hub.storage.now_ms();
+                    let now = cloud.storage.now_ms();
                     let (arch_ms, closed_sess_ms) = {
-                        let c = hub.config.read().unwrap();
+                        let c = cloud.config.read().unwrap();
                         (
                             c.inbox_archive_retention_days.saturating_mul(86_400_000),
                             c.agent_closed_session_retention_days
                                 .saturating_mul(86_400_000),
                         )
                     };
-                    if let Ok(stale_tmps) = hub
+                    if let Ok(stale_tmps) = cloud
                         .storage
                         .sweep_periodic_maintenance_with_agent_retention(
                             now,
@@ -532,25 +532,25 @@ impl HubRuntime {
                             let _ = tokio::fs::remove_file(p).await;
                         }
                     }
-                    let _ = hub.blobs.gc_reclaim_expired(now, DEFAULT_GC_GRACE_MS).await;
+                    let _ = cloud.blobs.gc_reclaim_expired(now, DEFAULT_GC_GRACE_MS).await;
                 }
             })
             .abort_handle(),
         );
 
         // 15m disk blob GC Phase 1 scan
-        let hub_15m = Arc::downgrade(self);
+        let cloud_15m = Arc::downgrade(self);
         aborts.push(
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(15 * 60));
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    let Some(hub) = hub_15m.upgrade() else {
+                    let Some(cloud) = cloud_15m.upgrade() else {
                         break;
                     };
-                    let now = hub.storage.now_ms();
-                    let _ = hub.blobs.gc_scan_disk_blobs(now).await;
+                    let now = cloud.storage.now_ms();
+                    let _ = cloud.blobs.gc_scan_disk_blobs(now).await;
                 }
             })
             .abort_handle(),
@@ -626,7 +626,7 @@ impl HubRuntime {
         // Reject streaming methods on non-framed connections (e.g. POST /v1/rpc)
         if !ctx.is_framed
             && (is_cross_machine_stream_method(&req.method)
-                || is_hub_local_stream_method(&req.method)
+                || is_cloud_local_stream_method(&req.method)
                 || req.method == "agent.turn_attach")
         {
             return RpcResponse::err(
@@ -641,10 +641,10 @@ impl HubRuntime {
             );
         }
 
-        // Prepare Hub authoritative write idempotency (in-memory `in_progress` Busy lock + 24h redb commit)
+        // Prepare Cloud authoritative write idempotency (in-memory `in_progress` Busy lock + 24h redb commit)
         let mut _idem_guard: Option<InProgressIdemGuard> = None;
         let idem_commit: Option<IdempotencyCommit> =
-            if HUB_IDEMPOTENT_METHODS.contains(&req.method.as_str()) {
+            if CLOUD_IDEMPOTENT_METHODS.contains(&req.method.as_str()) {
                 if let Some(idem_key) = meta
                     .as_ref()
                     .and_then(|m| m.idempotency_key.clone())
@@ -762,7 +762,7 @@ impl HubRuntime {
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
 
-            // ---- store (Hub authoritative) ----
+            // ---- store (Cloud authoritative) ----
             "store.list" => match parse_params(&req.params) {
                 Ok(p) => match self.store.list(&ctx.principal, p) {
                     Ok(r) => ok_json(req.id, r),
@@ -855,7 +855,7 @@ impl HubRuntime {
                 (_, Err(e)) => RpcResponse::err(Some(req.id), e),
             },
 
-            // ---- agent (Hub authoritative) ----
+            // ---- agent (Cloud authoritative) ----
             "agent.register" => match parse_params(&req.params) {
                 Ok(p) => match self
                     .agents
@@ -997,7 +997,7 @@ impl HubRuntime {
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
 
-            // ---- inbox (Hub authoritative) ----
+            // ---- inbox (Cloud authoritative) ----
             "inbox.send" => match parse_params(&req.params) {
                 Ok(p) => match self
                     .inbox
@@ -1093,7 +1093,7 @@ impl HubRuntime {
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
 
-            // ---- events (Hub authoritative) ----
+            // ---- events (Cloud authoritative) ----
             "events.subscribe" => match (session, parse_params(&req.params)) {
                 (Some(s), Ok(p)) => match self.events.handle_subscribe_framed(s, p) {
                     Ok(r) => ok_json(req.id, r),
@@ -1113,11 +1113,11 @@ impl HubRuntime {
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
 
-            // ---- machine (Hub management) ----
+            // ---- machine (Cloud management) ----
             "machine.add" => match parse_params(&req.params) {
                 Ok(p) => {
                     let d = self.dialer.read().unwrap().clone();
-                    match hub_machine_add(
+                    match cloud_machine_add(
                         &self.storage,
                         &self.relay,
                         d.as_ref(),
@@ -1137,7 +1137,7 @@ impl HubRuntime {
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
             "machine.remove" => match parse_params(&req.params) {
-                Ok(p) => match hub_machine_remove(
+                Ok(p) => match cloud_machine_remove(
                     &self.storage,
                     &self.relay,
                     &self.events,
@@ -1152,13 +1152,13 @@ impl HubRuntime {
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
             "machine.list" => {
-                match hub_machine_list(&self.storage, &self.relay, &self.policy, &ctx.principal) {
+                match cloud_machine_list(&self.storage, &self.relay, &self.policy, &ctx.principal) {
                     Ok(r) => ok_json(req.id, r),
                     Err(e) => RpcResponse::err(Some(req.id), e),
                 }
             }
             "machine.register_tunnel" => match (session, parse_params(&req.params)) {
-                (Some(s), Ok(p)) => match hub_register_tunnel(
+                (Some(s), Ok(p)) => match cloud_register_tunnel(
                     s,
                     &self.storage,
                     &self.relay,
@@ -1236,7 +1236,7 @@ impl HubRuntime {
             return RpcResponse::err(Some(req.id), err);
         }
 
-        // Hub-authoritative terminal ownership check BEFORE forwarding to Worker!
+        // Cloud-authoritative terminal ownership check BEFORE forwarding to Worker!
         let method = req.method.clone();
         if method.starts_with("terminal.")
             && !matches!(method.as_str(), "terminal.run" | "terminal.list")
@@ -1277,7 +1277,7 @@ impl HubRuntime {
         let (mut resp, dur) = self.relay.forward_rpc(session, &machine_id, req).await;
         self.record_forward_latency(dur);
 
-        // Post-forward response hooks syncing Hub `redb::terminals_active` & multi-user filtering!
+        // Post-forward response hooks syncing Cloud `redb::terminals_active` & multi-user filtering!
         if resp.error.is_none() {
             match method.as_str() {
                 "terminal.run" => {
@@ -1344,7 +1344,7 @@ impl HubRuntime {
                     }
                 }
                 "terminal.list" => {
-                    // Overlay Hub authoritative ownership & filter for non-admin principals!
+                    // Overlay Cloud authoritative ownership & filter for non-admin principals!
                     if let Some(items) = resp
                         .result
                         .as_mut()
@@ -1422,19 +1422,19 @@ impl HubRuntime {
         match machine {
             Some(mid) if !mid.is_empty() => Ok(mid.to_string()),
             _ => {
-                if self.config.read().unwrap().role == HubRole::Standalone {
+                if self.config.read().unwrap().role == CloudRole::Standalone {
                     Ok("local".to_string())
                 } else {
                     Err(RpcError::from_kind(
                         ErrorKind::NotFound,
-                        "pure Hub has no local worker; specify `machine`",
+                        "pure Cloud has no local worker; specify `machine`",
                     ))
                 }
             }
         }
     }
 
-    /// Two-phase cross-machine idempotency Hub pre-check (`agent.turn_start`, `agent.session_fork`).
+    /// Two-phase cross-machine idempotency Cloud pre-check (`agent.turn_start`, `agent.session_fork`).
     fn precheck_idempotency(
         &self,
         req_id: &sheepcote_proto::rpc::RpcId,
@@ -1464,7 +1464,7 @@ impl HubRuntime {
         }
     }
 
-    /// Resolves `McpServerSpec` items from Hub `store` (`system:mcp/<name>`) for a target
+    /// Resolves `McpServerSpec` items from Cloud `store` (`system:mcp/<name>`) for a target
     /// `(machine_id, profile_id)` based on Worker-declared `profile.mcp_refs`.
     async fn resolve_profile_mcp_servers(
         &self,
@@ -1516,7 +1516,7 @@ impl HubRuntime {
                         RpcError::from_kind(
                             ErrorKind::NotFound,
                             format!(
-                                "referenced MCP server `system:mcp/{name}` not found in Hub store"
+                                "referenced MCP server `system:mcp/{name}` not found in Cloud store"
                             ),
                         )
                     } else {
@@ -1612,7 +1612,7 @@ impl HubRuntime {
         idem_commit: Option<IdempotencyCommit>,
         trace_id: Option<String>,
     ) -> RpcResponse {
-        // Phase 1: Hub idempotency pre-check BEFORE forwarding to Worker (R1)
+        // Phase 1: Cloud idempotency pre-check BEFORE forwarding to Worker (R1)
         if let Some(replay) = self.precheck_idempotency(&req_id, idem_commit.as_ref()) {
             return replay;
         }
@@ -1783,7 +1783,7 @@ impl HubRuntime {
     ) -> RpcResponse {
         let closed = match self
             .agents
-            .session_close_hub(&ctx.principal, params, trace_id)
+            .session_close_cloud(&ctx.principal, params, trace_id)
             .await
         {
             Ok(c) => c,
@@ -1815,7 +1815,7 @@ impl HubRuntime {
         params: AgentTurnStartParams,
         idem_commit: Option<IdempotencyCommit>,
     ) -> RpcResponse {
-        // Phase 1: Hub idempotency pre-check BEFORE forwarding to Worker (R1)
+        // Phase 1: Cloud idempotency pre-check BEFORE forwarding to Worker (R1)
         if let Some(replay) = self.precheck_idempotency(&req_id, idem_commit.as_ref()) {
             return replay;
         }
@@ -1920,7 +1920,7 @@ impl HubRuntime {
             );
         }
 
-        // Phase 3: Commit Hub idempotency key via `RecordIdempotencyOnly` (R1)
+        // Phase 3: Commit Cloud idempotency key via `RecordIdempotencyOnly` (R1)
         if let Some(idem) = idem_commit {
             let _ = self
                 .storage
@@ -2046,7 +2046,7 @@ impl HubRuntime {
 
 #[cfg(feature = "cloud")]
 #[async_trait]
-impl RpcDispatcher for HubRuntime {
+impl RpcDispatcher for CloudRuntime {
     async fn dispatch(&self, ctx: &CallContext, req: RpcRequest) -> RpcResponse {
         let arc = Arc::new(self.clone());
         arc.dispatch_inner(None, ctx, req).await
@@ -2055,7 +2055,7 @@ impl RpcDispatcher for HubRuntime {
 
 #[cfg(feature = "cloud")]
 #[async_trait]
-impl SessionAcceptor for HubRuntime {
+impl SessionAcceptor for CloudRuntime {
     async fn accept_session(
         &self,
         principal: PrincipalRecord,
@@ -2081,7 +2081,7 @@ impl SessionAcceptor for HubRuntime {
 
 #[cfg(feature = "cloud")]
 #[async_trait]
-impl SessionHandler for HubRuntime {
+impl SessionHandler for CloudRuntime {
     async fn handle_request(&self, session: SessionHandle, req: RpcRequest) -> RpcResponse {
         let ctx = session.call_context();
         let arc = Arc::new(self.clone());
@@ -2147,7 +2147,7 @@ impl SessionHandler for HubRuntime {
 
 #[cfg(feature = "cloud")]
 #[async_trait]
-impl Authenticator for HubRuntime {
+impl Authenticator for CloudRuntime {
     async fn verify_ssh_pubkey(&self, fp: &str) -> Result<Option<PrincipalRecord>> {
         Ok(self.storage.verify_ssh_pubkey(fp))
     }
@@ -2231,7 +2231,7 @@ impl Authenticator for HubRuntime {
 
 #[cfg(feature = "cloud")]
 #[async_trait]
-impl EventStreamSource for HubRuntime {
+impl EventStreamSource for CloudRuntime {
     async fn subscribe_events(
         &self,
         principal: &PrincipalRecord,
@@ -2246,7 +2246,7 @@ impl EventStreamSource for HubRuntime {
 }
 
 #[cfg(feature = "cloud")]
-impl HealthMetricsSource for HubRuntime {
+impl HealthMetricsSource for CloudRuntime {
     fn health_status(&self) -> HealthSnapshot {
         let role = self.config.read().unwrap().role.as_str().to_string();
         let active_terminals = self
@@ -2465,14 +2465,14 @@ impl WorkerRuntime {
         *worker.self_weak.write().unwrap() = Arc::downgrade(&worker);
 
         // Wire unified WorkerEvent emission for BOTH TerminalService and HarnessManager
-        // to BOTH upstream Hub tunnel (`events.emit`) AND local `--via` subscribers!
+        // to BOTH upstream Cloud tunnel (`events.emit`) AND local `--via` subscribers!
         let w_weak = Arc::downgrade(&worker);
         let unified_event_cb: Arc<dyn Fn(WorkerEvent) + Send + Sync> =
             Arc::new(move |ev: WorkerEvent| {
                 let Some(w) = w_weak.upgrade() else {
                     return;
                 };
-                // 1) Forward upstream via `events.emit` notification if connected to Hub
+                // 1) Forward upstream via `events.emit` notification if connected to Cloud
                 if let Some(sess) = w.upstream_session.lock().unwrap().clone() {
                     let _ = sess.send_notification(
                         "events.emit",
@@ -2804,7 +2804,7 @@ impl WorkerRuntime {
         dialer: Arc<dyn TransportDialer>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        // Reconnect to any surviving `sheepcote-holder` PTYs before registering with Hub!
+        // Reconnect to any surviving `sheepcote-holder` PTYs before registering with Cloud!
         let _ = self.terminals.reconcile_existing_holder().await;
 
         let backoffs = [1u64, 2, 5, 15, 30];
@@ -3509,7 +3509,7 @@ impl WorkerRuntime {
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
 
-            // ---- Local events.subscribe (for `--via` Hub event bridge & embedded ewe) ----
+            // ---- Local events.subscribe (for `--via` Cloud event bridge & embedded ewe) ----
             "events.subscribe" => match session {
                 Some(s) => {
                     let scopes = parse_params::<EventsSubscribeParams>(&req.params)

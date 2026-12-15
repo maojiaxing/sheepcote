@@ -4,8 +4,8 @@
 //! and native `sheepcote_proto::methods` contracts.
 //!
 //! Holds no persistent business state; maintains only connection-scoped translation state:
-//! - `pending_rpcs`: correlates Hub `RpcResponse` (`id`) back to originating `PendingRpcKind`
-//! - `event_channels`: bridges Hub `Ch >= 1` `EventEnvelope` streams to `HerdrEvent` NDJSON lines + `Credit`
+//! - `pending_rpcs`: correlates Cloud `RpcResponse` (`id`) back to originating `PendingRpcKind`
+//! - `event_channels`: bridges Cloud `Ch >= 1` `EventEnvelope` streams to `HerdrEvent` NDJSON lines + `Credit`
 //! - `known_terminals`: caches connection-seen `HerdrTerminal` snapshots for `kill`/`attach`
 //! - `uploads`: Phase 2 `terminal.put_*` -> `filesystem.upload_*` (`TerminalStaging`) bridge
 
@@ -156,12 +156,12 @@ pub enum PendingRpcKind {
 
 /// Outcome of translating an inbound `herdr-core` JSON-RPC request.
 pub enum TranslatedRequest {
-    /// Forward the translated native `RpcRequest` to `HubRuntime` and rewrite the response using `kind`.
+    /// Forward the translated native `RpcRequest` to `CloudRuntime` and rewrite the response using `kind`.
     Forward {
         req: RpcRequest,
         kind: PendingRpcKind,
     },
-    /// Reply directly to the client without hitting `HubRuntime` (e.g. `template.*`, `templates.list`, `rpc.discover`, errors).
+    /// Reply directly to the client without hitting `CloudRuntime` (e.g. `template.*`, `templates.list`, `rpc.discover`, errors).
     LocalResponse(Value),
     /// Handled by the Framed upload bridge (`terminal.put_chunk` / `put_finish` / `put_abort`).
     UploadAction(UploadAction),
@@ -708,7 +708,7 @@ pub fn translate_request_with_shell(
             let mut features: Vec<FeatureFlag> = p
                 .features
                 .into_iter()
-                // Strip ExecStderrFrame so Hub never emits FrameKind::Stderr (kind = 7) to herdr clients.
+                // Strip ExecStderrFrame so Cloud never emits FrameKind::Stderr (kind = 7) to herdr clients.
                 .filter(|f| f != "exec_stderr_frame")
                 .map(|f| {
                     if f == "framed" {
@@ -1623,7 +1623,7 @@ pub fn translate_request_with_shell(
     }
 }
 
-/// Translates a `HubRuntime` native `RpcResponse` back into the strongly-typed `herdr-core`
+/// Translates a `CloudRuntime` native `RpcResponse` back into the strongly-typed `herdr-core`
 /// wire JSON envelope according to the originating `PendingRpcKind`.
 pub fn translate_response(
     resp: RpcResponse,
@@ -1688,7 +1688,7 @@ pub(super) fn translate_response_with_addresses(
     let result = resp.result.unwrap_or(Value::Null);
     let rewritten: Value = match kind {
         PendingRpcKind::Hello { framed } => {
-            let hub: HelloResult = serde_json::from_value(result).unwrap_or_else(|_| HelloResult {
+            let cloud: HelloResult = serde_json::from_value(result).unwrap_or_else(|_| HelloResult {
                 server_version: env!("CARGO_PKG_VERSION").to_string(),
                 protocol_generation: 1,
                 features: Vec::new(),
@@ -1696,7 +1696,7 @@ pub(super) fn translate_response_with_addresses(
             });
             let out = HerdrHelloResult {
                 generation: HERDR_PROTOCOL_GENERATION,
-                version: hub.server_version.clone(),
+                version: cloud.server_version.clone(),
                 core: HerdrCoreInfo {
                     id: core_id.to_string(),
                     name: core_name.to_string(),
@@ -1708,18 +1708,18 @@ pub(super) fn translate_response_with_addresses(
                     .collect(),
                 features: HERDR_FEATURES.iter().map(|s| (*s).to_string()).collect(),
                 server: "sheepcote".to_string(),
-                epoch_id: hub.epoch_id,
+                epoch_id: cloud.epoch_id,
                 keeps_running_after_logout: None,
                 logout_linger_user: None,
-                server_version: Some(hub.server_version),
-                protocol_generation: Some(hub.protocol_generation),
+                server_version: Some(cloud.server_version),
+                protocol_generation: Some(cloud.protocol_generation),
             };
             serde_json::to_value(out).unwrap_or(Value::Null)
         }
         PendingRpcKind::ServerStatus => {
             let st: StatusResult =
                 serde_json::from_value(result).unwrap_or_else(|_| StatusResult {
-                    role: "hub".to_string(),
+                    role: "cloud".to_string(),
                     uptime_s: 0,
                     active_sessions: 0,
                     active_tunnels: 0,
@@ -2143,16 +2143,16 @@ pub(super) fn translate_response_with_addresses(
             client_transfer,
         } => {
             let beg: Option<FilesystemUploadBeginResult> = serde_json::from_value(result).ok();
-            let (hub_upload_id, channel) = match beg {
+            let (cloud_upload_id, channel) = match beg {
                 Some(b) => (b.upload_id, Some(b.channel)),
                 None => (String::new(), None),
             };
-            let client_id = client_transfer.unwrap_or_else(|| hub_upload_id.clone());
+            let client_id = client_transfer.unwrap_or_else(|| cloud_upload_id.clone());
             if let (Some(ch), Some(st)) = (channel, conn_state) {
-                if !hub_upload_id.is_empty() {
+                if !cloud_upload_id.is_empty() {
                     st.lock().unwrap().uploads.register_aliased(
                         client_id.clone(),
-                        hub_upload_id,
+                        cloud_upload_id,
                         ch,
                         machine,
                     );
@@ -2345,7 +2345,7 @@ pub fn format_herdr_event_line(event: HerdrEvent) -> Option<Vec<u8>> {
 }
 
 /// Translates a `sheepcote` `EventEnvelope` into a `herdr-core` `Ch >= 1` event JSON line.
-/// Returns `None` for non-herdr internal Hub events (e.g. `AgentPresenceChanged`, `Inbox*`).
+/// Returns `None` for non-herdr internal Cloud events (e.g. `AgentPresenceChanged`, `Inbox*`).
 pub fn translate_event_to_herdr_line(env: &EventEnvelope, seq: u64) -> Option<Vec<u8>> {
     translate_event_to_herdr_line_with_addresses(env, seq, None)
 }
@@ -2426,9 +2426,9 @@ where
             self.cfg.terminal_addresses.clone(),
         )));
 
-        // Dedicated socket writer pump so both HerdrFrameWriter (Hub -> client) and
+        // Dedicated socket writer pump so both HerdrFrameWriter (Cloud -> client) and
         // HerdrFrameReader (direct local replies like `not_supported` / `put_chunk` ack)
-        // can write & flush to the client immediately without deadlocking on HubRuntime.
+        // can write & flush to the client immediately without deadlocking on CloudRuntime.
         tokio::spawn(async move {
             let mut sink = FramedWrite::new(write_half, herdr_wire_codec());
             while let Some(cmd) = wire_out_rx.recv().await {
@@ -2496,7 +2496,7 @@ impl<R> HerdrFrameReader<R> {
         let parsed = match RpcMessage::parse_slice(&frame.payload) {
             Ok(m) => m,
             Err(_) => {
-                // Forward malformed payload to HubRuntime so standard JSON-RPC parse error is emitted
+                // Forward malformed payload to CloudRuntime so standard JSON-RPC parse error is emitted
                 self.local_queue.push_back(frame);
                 return;
             }
@@ -2570,7 +2570,7 @@ impl<R> HerdrFrameReader<R> {
                                 let sha256 = up.current_sha256_hex();
                                 let finish_params = FilesystemUploadFinishParams {
                                     machine: up.machine.clone(),
-                                    upload_id: up.hub_upload_id.clone(),
+                                    upload_id: up.cloud_upload_id.clone(),
                                     sha256,
                                 };
                                 let finish_req = RpcRequest::new(
@@ -2596,13 +2596,13 @@ impl<R> HerdrFrameReader<R> {
                             }
                         }
                         UploadAction::Abort { id, client_id } => {
-                            let (machine, hub_upload_id) = {
+                            let (machine, cloud_upload_id) = {
                                 let mut st = self.state.lock().unwrap();
                                 let info = st
                                     .uploads
                                     .get_mut(&client_id)
-                                    .map(|u| (u.machine.clone(), u.hub_upload_id.clone()));
-                                let Some((machine, hub_id)) = info else {
+                                    .map(|u| (u.machine.clone(), u.cloud_upload_id.clone()));
+                                let Some((machine, cloud_id)) = info else {
                                     drop(st);
                                     self.send_direct_client_json(&not_found_response(
                                         &id,
@@ -2616,11 +2616,11 @@ impl<R> HerdrFrameReader<R> {
                                         client_id: client_id.clone(),
                                     },
                                 );
-                                (machine, hub_id)
+                                (machine, cloud_id)
                             };
                             let abort_params = FilesystemUploadAbortParams {
                                 machine,
-                                upload_id: hub_upload_id,
+                                upload_id: cloud_upload_id,
                             };
                             let abort_req = RpcRequest::new(
                                 id,
@@ -2664,7 +2664,7 @@ impl<R: AsyncRead + Unpin + Send + 'static> FrameReader for HerdrFrameReader<R> 
                                 self.handle_inbound_ch0(frame);
                             } else {
                                 // Swallow client Credit frames on event_channels because HerdrFrameWriter
-                                // returns exact original Hub byte credit when translating event lines.
+                                // returns exact original Cloud byte credit when translating event lines.
                                 let is_event_ch = self
                                     .state
                                     .lock()
@@ -2804,7 +2804,7 @@ impl FrameWriter for HerdrFrameWriter {
             if let Ok(msg) = RpcMessage::parse_slice(&frame.payload) {
                 match msg {
                     RpcMessage::Request(req) if req.method == "system.ping" => {
-                        // Intercept Hub 15s keepalive ping and reply locally so standard
+                        // Intercept Cloud 15s keepalive ping and reply locally so standard
                         // herdr-core clients are never evicted after 45s.
                         let reply = RpcResponse::ok(req.id, json!({ "ts_ms": now_unix_ms() }));
                         if let Ok(bytes) = RpcMessage::Response(reply).to_vec() {
@@ -2822,7 +2822,7 @@ impl FrameWriter for HerdrFrameWriter {
                         };
                         let is_ok = resp.error.is_none();
 
-                        // Enrich async responses that need Hub state (`events.subscribe`, `terminal.attach`)
+                        // Enrich async responses that need Cloud state (`events.subscribe`, `terminal.attach`)
                         match &kind {
                             PendingRpcKind::EventsSubscribe if is_ok => {
                                 let terminals = self.fetch_live_terminals().await;
@@ -2968,7 +2968,7 @@ impl FrameWriter for HerdrFrameWriter {
             return self.send_wire(frame);
         }
 
-        // Translate Hub `events.subscribe` channel frames (`Ch >= 1` EventEnvelope -> `Ch >= 1` HerdrEvent NDJSON line + Hub Credit return)
+        // Translate Cloud `events.subscribe` channel frames (`Ch >= 1` EventEnvelope -> `Ch >= 1` HerdrEvent NDJSON line + Cloud Credit return)
         let is_event_ch = self
             .state
             .lock()
@@ -3021,7 +3021,7 @@ impl FrameWriter for HerdrFrameWriter {
             return Ok(());
         }
 
-        // Intercept Hub `Credit` / `Close` frames on internal `terminal.put_*` upload channels
+        // Intercept Cloud `Credit` / `Close` frames on internal `terminal.put_*` upload channels
         let is_upload_ch = self
             .state
             .lock()
@@ -3100,7 +3100,7 @@ mod tests {
         assert_eq!(fwd_h.params["features"], json!(["framed_binary"]));
         assert!(fwd_h.params.get("framed").is_none());
 
-        let hub_resp = RpcResponse::ok(
+        let cloud_resp = RpcResponse::ok(
             RpcId::Number(1),
             json!({
                 "server_version": "0.1.0",
@@ -3109,7 +3109,7 @@ mod tests {
                 "epoch_id": "ep_test"
             }),
         );
-        let out = translate_response(hub_resp, kind, None, TEST_CORE_ID, TEST_CORE_NAME);
+        let out = translate_response(cloud_resp, kind, None, TEST_CORE_ID, TEST_CORE_NAME);
         assert_eq!(out["result"]["generation"], 1);
         assert_eq!(out["result"]["version"], "0.1.0");
         assert_eq!(out["result"]["framed"], true);
@@ -3278,7 +3278,7 @@ mod tests {
         writer.write_frame(ping_frame).await.unwrap();
         writer.flush().await.unwrap();
 
-        // Reader must immediately yield the synthetic ping reply back to HubRuntime
+        // Reader must immediately yield the synthetic ping reply back to CloudRuntime
         let reply_frame =
             tokio::time::timeout(std::time::Duration::from_secs(1), reader.next_frame())
                 .await
@@ -3302,6 +3302,6 @@ mod tests {
         )
         .await
         .is_err();
-        assert!(timed_out, "client stream must not receive Hub system.ping");
+        assert!(timed_out, "client stream must not receive Cloud system.ping");
     }
 }

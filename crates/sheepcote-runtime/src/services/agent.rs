@@ -1,6 +1,6 @@
 //! `agent` namespace service (authoritative registry + zero-disk in-memory presence/heartbeat).
 
-use crate::security::HubPolicyEngine;
+use crate::security::CloudPolicyEngine;
 use crate::services::events::EventBus;
 use crate::services::paginate_sorted;
 use sheepcote_core::ports::PrincipalRecord;
@@ -34,13 +34,13 @@ struct SessionTurnOverlay {
     last_turn_id: Option<String>,
 }
 
-/// Hub-authoritative logical agent registry, managed agent session metadata service,
+/// Cloud-authoritative logical agent registry, managed agent session metadata service,
 /// and zero-disk in-memory presence/active-turn state.
 #[derive(Clone)]
 pub struct AgentService {
     storage: StorageHandle,
     events: EventBus,
-    policy: HubPolicyEngine,
+    policy: CloudPolicyEngine,
     presence: Arc<Mutex<HashMap<String, PresenceEntry>>>,
     heartbeat_timeout_ms: Arc<AtomicU64>,
     session_turns: Arc<Mutex<HashMap<String, SessionTurnOverlay>>>,
@@ -52,7 +52,7 @@ impl AgentService {
         Self {
             storage,
             events,
-            policy: HubPolicyEngine::new(),
+            policy: CloudPolicyEngine::new(),
             presence: Arc::new(Mutex::new(HashMap::new())),
             heartbeat_timeout_ms: Arc::new(AtomicU64::new(heartbeat_timeout_s * 1000)),
             session_turns: Arc::new(Mutex::new(HashMap::new())),
@@ -427,7 +427,7 @@ impl AgentService {
         rec
     }
 
-    /// `agent.session_open`: pure Hub validation + persistence (does not require Worker online).
+    /// `agent.session_open`: pure Cloud validation + persistence (does not require Worker online).
     pub async fn session_open(
         &self,
         principal: &PrincipalRecord,
@@ -601,9 +601,9 @@ impl AgentService {
         Ok(AgentSessionListResult { items, next_cursor })
     }
 
-    /// Marks session `Closed` in Hub storage, clears in-memory turn overlay, and returns the record
+    /// Marks session `Closed` in Cloud storage, clears in-memory turn overlay, and returns the record
     /// so the router can notify Worker `agent._worker_session_close`.
-    pub async fn session_close_hub(
+    pub async fn session_close_cloud(
         &self,
         principal: &PrincipalRecord,
         params: AgentSessionCloseParams,
@@ -651,7 +651,7 @@ impl AgentService {
         Ok(closed)
     }
 
-    /// Records a newly started turn in Hub's zero-disk in-memory overlay.
+    /// Records a newly started turn in Cloud's zero-disk in-memory overlay.
     pub fn record_turn_started(&self, machine_id: &str, session_id: &str, turn_id: &str) {
         let mut map = self.session_turns.lock().unwrap();
         let entry = map
@@ -755,7 +755,7 @@ impl AgentService {
         );
     }
 
-    /// Reconciles Hub's in-memory active turns for `machine_id` against Worker's live `active_turn_ids`
+    /// Reconciles Cloud's in-memory active turns for `machine_id` against Worker's live `active_turn_ids`
     /// upon tunnel reconnect or `--via` connect (R4: preserves turns across brief disconnects, clears
     /// stale entries after Worker restart).
     pub fn reconcile_machine_active_turns(&self, machine_id: &str, live_turn_ids: &[String]) {

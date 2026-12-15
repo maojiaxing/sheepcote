@@ -8,7 +8,7 @@ use crate::methods::terminal::{TerminalForeground, TerminalStatus};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Event stream cursor bound to an in-memory Hub boot `epoch_id`.
+/// Event stream cursor bound to an in-memory Cloud boot `epoch_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EventCursor {
     pub epoch_id: String,

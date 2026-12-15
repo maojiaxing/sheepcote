@@ -458,7 +458,7 @@ impl HarnessManager {
         )
     }
 
-    /// Validates cwd, extra_dirs, prompt LocalFile paths, effective env, and Hub + local MCP specs.
+    /// Validates cwd, extra_dirs, prompt LocalFile paths, effective env, and Cloud + local MCP specs.
     fn validate_and_resolve_context(
         &self,
         profile: &AgentProfileConfig,
@@ -466,7 +466,7 @@ impl HarnessManager {
         raw_extra_dirs: &[String],
         raw_prompt: &[AgentPromptBlock],
         requested_access: AgentAccessLevel,
-        hub_mcp_servers: &[McpServerSpec],
+        cloud_mcp_servers: &[McpServerSpec],
     ) -> Result<ResolvedTurnContext, RpcError> {
         let sb = self.inner.sandbox.read().unwrap();
 
@@ -522,16 +522,16 @@ impl HarnessManager {
             env.remove(*nested);
         }
 
-        // R6 hard defense: Hub-injected MCPs MUST be allowlisted in `profile.mcp_refs`,
-        // and any Hub-injected `Stdio` MCP MUST pass `validate_exec` & `strip_env_prefixes`!
+        // R6 hard defense: Cloud-injected MCPs MUST be allowlisted in `profile.mcp_refs`,
+        // and any Cloud-injected `Stdio` MCP MUST pass `validate_exec` & `strip_env_prefixes`!
         let mut mcp_by_name: BTreeMap<String, McpServerSpec> = BTreeMap::new();
-        for spec in hub_mcp_servers {
+        for spec in cloud_mcp_servers {
             let name = spec.name();
             if !profile.mcp_refs.iter().any(|r| r == name) {
                 return Err(RpcError::from_kind(
                     ErrorKind::Forbidden,
                     format!(
-                        "Hub-injected MCP `{name}` is not declared in worker profile `{}` mcp_refs",
+                        "Cloud-injected MCP `{name}` is not declared in worker profile `{}` mcp_refs",
                         profile.preset.as_deref().unwrap_or("custom")
                     ),
                 ));
@@ -568,7 +568,7 @@ impl HarnessManager {
             }
         }
 
-        // Local profile static MCP definitions override/augment Hub MCPs (still strip_env_prefixes).
+        // Local profile static MCP definitions override/augment Cloud MCPs (still strip_env_prefixes).
         for (local_key, spec) in &profile.mcp_servers {
             let sanitized = match spec {
                 McpServerSpec::Stdio {

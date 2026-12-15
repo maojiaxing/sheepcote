@@ -22,7 +22,7 @@ use tokio::net::TcpStream;
 pub struct SshEnrollmentOutcome {
     pub principal_id: String,
     pub bearer_token: Option<String>,
-    pub hub_ssh_fingerprint: String,
+    pub cloud_ssh_fingerprint: String,
 }
 
 #[derive(Serialize)]
@@ -65,10 +65,10 @@ pub fn load_or_generate_identity_key(path: &Path) -> Result<PrivateKey> {
 }
 
 /// Parses `ssh://host:port` into `host:port`.
-pub fn parse_ssh_addr(hub_url: &str) -> Result<String> {
-    let stripped = hub_url
+pub fn parse_ssh_addr(cloud_url: &str) -> Result<String> {
+    let stripped = cloud_url
         .strip_prefix("ssh://")
-        .unwrap_or(hub_url)
+        .unwrap_or(cloud_url)
         .trim_end_matches('/');
     if stripped.is_empty() {
         return Err(anyhow!("empty SSH target address"));
@@ -82,13 +82,13 @@ pub fn parse_ssh_addr(hub_url: &str) -> Result<String> {
 
 /// Opens a direct framed SSH session (`sheepcote-connect`).
 pub async fn connect_ssh_direct(
-    hub_url: &str,
+    cloud_url: &str,
     user: &str,
     key: PrivateKey,
     expected_fingerprint: Option<&str>,
 ) -> Result<Box<dyn SessionTransport>> {
     connect_ssh_subsystem(
-        hub_url,
+        cloud_url,
         user,
         key,
         expected_fingerprint,
@@ -100,14 +100,14 @@ pub async fn connect_ssh_direct(
 
 /// Opens a Worker outbound reverse tunnel (`sheepcote-tunnel`) using an on-disk Ed25519 key.
 pub async fn connect_ssh_tunnel(
-    hub_url: &str,
+    cloud_url: &str,
     user: &str,
     key_path: &Path,
     expected_fingerprint: Option<&str>,
 ) -> Result<Box<dyn SessionTransport>> {
     let key = load_or_generate_identity_key(key_path)?;
     connect_ssh_subsystem(
-        hub_url,
+        cloud_url,
         user,
         key,
         expected_fingerprint,
@@ -119,13 +119,13 @@ pub async fn connect_ssh_tunnel(
 
 /// Opens a Worker outbound reverse tunnel using an in-memory `PrivateKey`.
 pub async fn connect_ssh_tunnel_with_key(
-    hub_url: &str,
+    cloud_url: &str,
     user: &str,
     key: PrivateKey,
     expected_fingerprint: Option<&str>,
 ) -> Result<Box<dyn SessionTransport>> {
     connect_ssh_subsystem(
-        hub_url,
+        cloud_url,
         user,
         key,
         expected_fingerprint,
@@ -136,17 +136,17 @@ pub async fn connect_ssh_tunnel_with_key(
 }
 
 async fn connect_ssh_subsystem(
-    hub_url: &str,
+    cloud_url: &str,
     user: &str,
     key: PrivateKey,
     expected_fingerprint: Option<&str>,
     subsystem: &str,
     kind: TransportKind,
 ) -> Result<Box<dyn SessionTransport>> {
-    let addr = parse_ssh_addr(hub_url)?;
+    let addr = parse_ssh_addr(cloud_url)?;
     let tcp = TcpStream::connect(&addr)
         .await
-        .with_context(|| format!("failed TCP connect to SSH hub {addr}"))?;
+        .with_context(|| format!("failed TCP connect to SSH cloud {addr}"))?;
     tcp.set_nodelay(true)?;
 
     let seen_fp = Arc::new(Mutex::new(None));
@@ -171,7 +171,7 @@ async fn connect_ssh_subsystem(
         .await
         .context("SSH publickey auth failed")?;
     if !authed {
-        return Err(anyhow!("SSH publickey authentication rejected by hub"));
+        return Err(anyhow!("SSH publickey authentication rejected by cloud"));
     }
 
     let channel = handle
@@ -198,7 +198,7 @@ async fn connect_ssh_subsystem(
 /// Performs one-time SSH enrollment (`username = "enroll"`, password = `<short_token>`,
 /// subsystem = `sheepcote-enroll`).
 pub async fn enroll_over_ssh(
-    hub_url: &str,
+    cloud_url: &str,
     short_token: &str,
     machine_id: &str,
     ssh_pubkey_openssh: &str,
@@ -207,14 +207,14 @@ pub async fn enroll_over_ssh(
 ) -> Result<SshEnrollmentOutcome> {
     if expected_fingerprint.is_none() && !trust_on_first_use {
         return Err(anyhow!(
-            "SSH enrollment requires either --hub-fingerprint or --trust-on-first-use"
+            "SSH enrollment requires either --cloud-fingerprint or --trust-on-first-use"
         ));
     }
 
-    let addr = parse_ssh_addr(hub_url)?;
+    let addr = parse_ssh_addr(cloud_url)?;
     let tcp = TcpStream::connect(&addr)
         .await
-        .with_context(|| format!("failed TCP connect to SSH hub {addr}"))?;
+        .with_context(|| format!("failed TCP connect to SSH cloud {addr}"))?;
     tcp.set_nodelay(true)?;
 
     let observed = Arc::new(Mutex::new(None));
@@ -273,7 +273,7 @@ pub async fn enroll_over_ssh(
             .principal_id
             .ok_or_else(|| anyhow!("missing principal_id in enroll response"))?,
         bearer_token: resp.bearer_token,
-        hub_ssh_fingerprint: fp,
+        cloud_ssh_fingerprint: fp,
     })
 }
 

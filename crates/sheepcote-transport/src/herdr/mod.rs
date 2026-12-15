@@ -42,7 +42,7 @@ pub struct HerdrConfig {
     pub core_name: String,
     /// Synthetic OS-user-gated local principal attributed to incoming connections.
     pub local_principal: PrincipalRecord,
-    /// Maximum inbound `Ch >= 1` frame chunk size forwarded to `HubRuntime` (default: 64 KiB).
+    /// Maximum inbound `Ch >= 1` frame chunk size forwarded to `CloudRuntime` (default: 64 KiB).
     pub max_stream_chunk_len: usize,
     /// Optional interactive default shell argv for `terminal.run` without argv/cmd/line.
     pub default_shell: Option<Vec<String>>,

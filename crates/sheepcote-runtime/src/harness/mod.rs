@@ -260,7 +260,7 @@ pub trait Harness: Send + Sync {
 }
 
 // ============================================================================
-// Internal Hub -> Worker RPC Payloads (`agent._worker_*`, never in OpenRPC)
+// Internal Cloud -> Worker RPC Payloads (`agent._worker_*`, never in OpenRPC)
 // ============================================================================
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

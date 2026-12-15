@@ -1,4 +1,4 @@
-//! All 8 kernel OpenRPC namespace services and unified `HubRuntime` / `WorkerRuntime` routers.
+//! All 8 kernel OpenRPC namespace services and unified `CloudRuntime` / `WorkerRuntime` routers.
 
 #[cfg(feature = "cloud")]
 pub mod agent;
@@ -20,7 +20,7 @@ use base64::Engine;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-/// Shared 60-second sliding-window rate limiter used by Hub RPC and Inbox services.
+/// Shared 60-second sliding-window rate limiter used by Cloud RPC and Inbox services.
 #[derive(Default)]
 pub struct SlidingWindowRateLimiter {
     windows: HashMap<String, VecDeque<Instant>>,

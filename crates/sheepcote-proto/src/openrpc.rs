@@ -306,7 +306,7 @@ fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) 
         desc::<StoreStreamPutBeginParams, StoreStreamPutBeginResult>(
             &mut gen,
             "store.stream_put_begin",
-            "Begin a framed streaming upload to Hub content-addressed blob storage",
+            "Begin a framed streaming upload to Cloud content-addressed blob storage",
             vec![InvalidParams, Unauthorized, Forbidden, UnsupportedMode, QuotaExceeded, Busy],
         ),
         desc::<StoreStreamPutFinishParams, StoreObjectMeta>(
@@ -324,7 +324,7 @@ fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) 
         desc::<StoreStreamGetBeginParams, StoreStreamGetBeginResult>(
             &mut gen,
             "store.stream_get_begin",
-            "Begin a framed streaming download from Hub store; supports msg_id implicit read auth",
+            "Begin a framed streaming download from Cloud store; supports msg_id implicit read auth",
             vec![InvalidParams, Unauthorized, Forbidden, NotFound, UnsupportedMode, Busy],
         ),
         desc::<StoreStreamGetAbortParams, StoreAbortResult>(
@@ -373,7 +373,7 @@ fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) 
         desc::<AgentSessionOpenParams, AgentSessionRecord>(
             &mut gen,
             "agent.session_open",
-            "Create a managed agent session record on Hub (deferred process launch)",
+            "Create a managed agent session record on Cloud (deferred process launch)",
             vec![InvalidParams, Unauthorized, Forbidden, NotFound, Conflict, Busy, Internal],
         ),
         desc::<AgentSessionForkParams, AgentSessionRecord>(
