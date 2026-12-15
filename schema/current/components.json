@@ -1286,6 +1286,25 @@
         }
       ]
     },
+    "AgentTurnDelivery": {
+      "description": "Delivery behaviour for `agent.turn_steer` (UI: Enter vs Ctrl+Enter).",
+      "oneOf": [
+        {
+          "description": "Steer / Send now: cancel the running turn, then run this prompt on the same native session.",
+          "enum": [
+            "steer"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Queue: do not interrupt; run this prompt as soon as the running turn finishes.",
+          "enum": [
+            "queue"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "AgentTurnPhase": {
       "enum": [
         "spawning",
@@ -1390,6 +1409,146 @@
         "failed"
       ],
       "type": "string"
+    },
+    "AgentTurnSteerMode": {
+      "description": "How `agent.turn_steer` delivered the prompt.",
+      "oneOf": [
+        {
+          "description": "Injected into the running turn by a backend that supports native mid-turn steer.",
+          "enum": [
+            "native"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The running turn was superseded; the replacement turn already started (its id is returned).",
+          "enum": [
+            "restarted"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "No turn was running, so this behaved like `agent.turn_start`.",
+          "enum": [
+            "started"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Accepted into the session FIFO queue and started once the running turn finished; the caller learns the new `turn_id` from `agent.turn_state` events / `agent.session_get`.",
+          "enum": [
+            "queued"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "AgentTurnSteerParams": {
+      "properties": {
+        "access": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/AgentAccessLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "approval_mode": {
+          "$ref": "#/schemas/ApprovalMode",
+          "default": "hybrid"
+        },
+        "config_overrides": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "delivery": {
+          "$ref": "#/schemas/AgentTurnDelivery",
+          "default": "steer"
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permission_timeout_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "prompt": {
+          "items": {
+            "$ref": "#/schemas/AgentPromptBlock"
+          },
+          "type": "array"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "prompt",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "AgentTurnSteerResult": {
+      "properties": {
+        "interrupted_turn_id": {
+          "description": "Turn that got superseded, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/schemas/AgentTurnSteerMode"
+        },
+        "queue_position": {
+          "description": "FIFO position (1 = next) when `mode = queued`.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "turn_id": {
+          "description": "`None` when the prompt was queued (`mode = queued`) and will start later.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "mode",
+        "session_id"
+      ],
+      "type": "object"
     },
     "AgentTurnStreamEnvelope": {
       "description": "Sequenced downlink envelope sent on `agent.turn_attach` `Ch >= 1`.",

@@ -2250,6 +2250,284 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
     mgr.shutdown().await;
 }
 
+/// `agent.turn_steer` semantics: a running turn is superseded (`stop_reason = "steered"`) and the
+/// replacement prompt runs on the same native session instead of being rejected with `Busy`.
+#[tokio::test]
+async fn worker_turn_steer_supersedes_running_turn_instead_of_busy() {
+    use sheepcote_proto::methods::{AgentTurnDelivery, AgentTurnSteerMode, WorkerEvent};
+    use sheepcote_runtime::harness::{WorkerTurnStartParams, WorkerTurnSteerParams};
+    use sheepcote_runtime::HarnessManager;
+    use std::sync::Mutex as StdMutex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_mock_acp_script(dir.path());
+    let workdir = dir.path().join("steer_work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert("mock".into(), make_mock_profile(&script));
+    let cfg = WorkerConfig {
+        state_dir: dir.path().join("steer_state"),
+        machine_allowed_roots: vec![workdir.clone()],
+        agent_profiles: profiles,
+        ..Default::default()
+    };
+    let sandbox = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+        cfg.machine_allowed_roots.clone(),
+        cfg.allowed_exec_prefixes.clone(),
+        cfg.strip_env_prefixes.clone(),
+    )));
+    let mgr = HarnessManager::new("w_steer".into(), &cfg, sandbox);
+
+    type TurnStateLog = Arc<StdMutex<Vec<(String, String, Option<String>)>>>;
+    let seen: TurnStateLog = Arc::new(StdMutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    mgr.set_event_callback(Arc::new(move |ev: WorkerEvent| {
+        if let WorkerEvent::AgentTurnStateChanged {
+            turn_id,
+            state,
+            stop_reason,
+            ..
+        } = ev
+        {
+            seen_cb
+                .lock()
+                .unwrap()
+                .push((turn_id, format!("{state:?}"), stop_reason));
+        }
+    }));
+
+    let base = |turn_id: &str, text: &str| WorkerTurnStartParams {
+        turn_id: turn_id.into(),
+        session_id: "ags_steer".into(),
+        profile_id: "mock".into(),
+        native_session_id: None,
+        cwd: Some(workdir.to_string_lossy().into_owned()),
+        extra_dirs: vec![],
+        prompt: vec![AgentPromptBlock::Text { text: text.into() }],
+        model: None,
+        effort: None,
+        mode: None,
+        config_overrides: BTreeMap::new(),
+        access: AgentAccessLevel::Workspace,
+        approval_mode: ApprovalMode::Policy,
+        permission_timeout_ms: None,
+        mcp_servers: vec![],
+        principal_id: Some("alice".into()),
+        idempotency_key: None,
+    };
+
+    // 1) Steer with no running turn behaves like `turn_start`.
+    let first = mgr
+        .turn_start(base("agt_steer_1", "CMD:SLOW"))
+        .await
+        .unwrap();
+    assert_eq!(first.turn_id, "agt_steer_1");
+    // Wait until the turn reports Running (turn_start is asynchronous).
+    for _ in 0..40 {
+        if !mgr.active_turn_ids().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 2) Steer while it is running: the old turn is cancelled and superseded, never `Busy`.
+    let steer_params = WorkerTurnSteerParams {
+        interrupt_turn_id: Some("agt_steer_1".into()),
+        delivery: AgentTurnDelivery::Steer,
+        session_id: "ags_steer".into(),
+        profile_id: "mock".into(),
+        native_session_id: None,
+        cwd: Some(workdir.to_string_lossy().into_owned()),
+        extra_dirs: vec![],
+        prompt: vec![AgentPromptBlock::Text {
+            text: "steered prompt".into(),
+        }],
+        model: None,
+        effort: None,
+        mode: None,
+        config_overrides: BTreeMap::new(),
+        access: AgentAccessLevel::Workspace,
+        approval_mode: ApprovalMode::Policy,
+        permission_timeout_ms: None,
+        mcp_servers: vec![],
+        principal_id: Some("alice".into()),
+        idempotency_key: None,
+    };
+    let steer = mgr.turn_steer(steer_params).await.unwrap();
+    assert_eq!(steer.interrupted_turn_id.as_deref(), Some("agt_steer_1"));
+    assert_ne!(steer.turn_id.as_deref(), Some("agt_steer_1"));
+    assert_eq!(steer.mode, AgentTurnSteerMode::Restarted);
+
+    // The superseded turn must report `steered`, not `cancelled`.
+    let stopped = seen.lock().unwrap().iter().any(|(tid, state, reason)| {
+        tid == "agt_steer_1" && state == "Cancelled" && reason.as_deref() == Some("steered")
+    });
+    assert!(
+        stopped,
+        "superseded turn must report stop_reason=steered: {seen:?}"
+    );
+
+    // Replacement turn actually ran the new prompt.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if mgr.active_turn_ids().is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replacement turn never settled"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let replacement = steer.turn_id.clone().expect("replacement turn id");
+    let completed_ok = seen.lock().unwrap().iter().any(|(tid, state, reason)| {
+        *tid == replacement && state == "Completed" && reason.as_deref() == Some("end_turn")
+    });
+    assert!(
+        completed_ok,
+        "replacement turn {replacement} must complete normally: {seen:?}"
+    );
+
+    mgr.shutdown().await;
+}
+
+/// `agent.turn_steer` with `delivery = queue` must not interrupt the running turn; the queued prompt
+/// starts on its own once the running turn finishes.
+#[tokio::test]
+async fn worker_turn_steer_queue_waits_for_running_turn() {
+    use sheepcote_proto::methods::{AgentTurnDelivery, AgentTurnSteerMode, WorkerEvent};
+    use sheepcote_runtime::harness::{WorkerTurnStartParams, WorkerTurnSteerParams};
+    use sheepcote_runtime::HarnessManager;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_mock_acp_script(dir.path());
+    let workdir = dir.path().join("queue_work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert("mock".into(), make_mock_profile(&script));
+    let cfg = WorkerConfig {
+        state_dir: dir.path().join("queue_state"),
+        machine_allowed_roots: vec![workdir.clone()],
+        agent_profiles: profiles,
+        ..Default::default()
+    };
+    let sandbox = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+        cfg.machine_allowed_roots.clone(),
+        cfg.allowed_exec_prefixes.clone(),
+        cfg.strip_env_prefixes.clone(),
+    )));
+    let mgr = HarnessManager::new("w_queue".into(), &cfg, sandbox);
+
+    type TurnStateLog = Arc<std::sync::Mutex<Vec<(String, String, Option<String>)>>>;
+    let states: TurnStateLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let states_cb = Arc::clone(&states);
+    mgr.set_event_callback(Arc::new(move |ev: WorkerEvent| {
+        if let WorkerEvent::AgentTurnStateChanged {
+            turn_id,
+            state,
+            stop_reason,
+            ..
+        } = ev
+        {
+            states_cb
+                .lock()
+                .unwrap()
+                .push((turn_id, format!("{state:?}"), stop_reason));
+        }
+    }));
+
+    let start = |turn_id: &str, text: &str| WorkerTurnStartParams {
+        turn_id: turn_id.into(),
+        session_id: "ags_queue".into(),
+        profile_id: "mock".into(),
+        native_session_id: None,
+        cwd: Some(workdir.to_string_lossy().into_owned()),
+        extra_dirs: vec![],
+        prompt: vec![AgentPromptBlock::Text { text: text.into() }],
+        model: None,
+        effort: None,
+        mode: None,
+        config_overrides: BTreeMap::new(),
+        access: AgentAccessLevel::Workspace,
+        approval_mode: ApprovalMode::Policy,
+        permission_timeout_ms: None,
+        mcp_servers: vec![],
+        principal_id: Some("alice".into()),
+        idempotency_key: None,
+    };
+
+    mgr.turn_start(start("agt_q1", "CMD:SLOW")).await.unwrap();
+    for _ in 0..40 {
+        if !mgr.active_turn_ids().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let steer = mgr
+        .turn_steer(WorkerTurnSteerParams {
+            interrupt_turn_id: Some("agt_q1".into()),
+            delivery: AgentTurnDelivery::Queue,
+            session_id: "ags_queue".into(),
+            profile_id: "mock".into(),
+            native_session_id: None,
+            cwd: Some(workdir.to_string_lossy().into_owned()),
+            extra_dirs: vec![],
+            prompt: vec![AgentPromptBlock::Text {
+                text: "queued prompt".into(),
+            }],
+            model: None,
+            effort: None,
+            mode: None,
+            config_overrides: BTreeMap::new(),
+            access: AgentAccessLevel::Workspace,
+            approval_mode: ApprovalMode::Policy,
+            permission_timeout_ms: None,
+            mcp_servers: vec![],
+            principal_id: Some("alice".into()),
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(steer.mode, AgentTurnSteerMode::Queued);
+    assert_eq!(steer.queue_position, Some(1));
+    assert!(steer.turn_id.is_none());
+    assert!(
+        steer.interrupted_turn_id.is_none(),
+        "queue must not interrupt"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if mgr.active_turn_ids().is_empty() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "turns never settled");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let snapshot = states.lock().unwrap().clone();
+    let first_ok = snapshot.iter().any(|(tid, state, reason)| {
+        tid == "agt_q1" && state == "Completed" && reason.as_deref() == Some("end_turn")
+    });
+    assert!(
+        first_ok,
+        "running turn must complete normally: {snapshot:?}"
+    );
+    let completed = snapshot
+        .iter()
+        .filter(|(_, state, _)| state == "Completed")
+        .count();
+    assert_eq!(
+        completed, 2,
+        "queued prompt must run once after the running turn: {snapshot:?}"
+    );
+
+    mgr.shutdown().await;
+}
+
 #[cfg(unix)]
 fn pid_is_alive(pid: u32) -> bool {
     if pid == 0 {

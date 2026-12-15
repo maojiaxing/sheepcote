@@ -445,6 +445,21 @@ fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) 
             "Request graceful cancellation of an active agent turn",
             vec![InvalidParams, Unauthorized, Forbidden, NotFound, Unavailable],
         ),
+        desc::<AgentTurnSteerParams, AgentTurnSteerResult>(
+            &mut gen,
+            "agent.turn_steer",
+            "Deliver a prompt into a running agent turn (native mid-turn steer, falling back to a restarted turn)",
+            vec![
+                InvalidParams,
+                Unauthorized,
+                Forbidden,
+                NotFound,
+                Conflict,
+                Busy,
+                Unavailable,
+                Internal,
+            ],
+        ),
         // ---- inbox ----
         desc::<InboxSendParams, InboxSendResult>(
             &mut gen,

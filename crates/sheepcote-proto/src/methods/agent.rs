@@ -527,6 +527,67 @@ pub struct AgentTurnCancelResult {
     pub cancelled: bool,
 }
 
+/// How `agent.turn_steer` delivered the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTurnSteerMode {
+    /// Injected into the running turn by a backend that supports native mid-turn steer.
+    Native,
+    /// The running turn was superseded; the replacement turn already started (its id is returned).
+    Restarted,
+    /// No turn was running, so this behaved like `agent.turn_start`.
+    Started,
+    /// Accepted into the session FIFO queue and started once the running turn finished;
+    /// the caller learns the new `turn_id` from `agent.turn_state` events / `agent.session_get`.
+    Queued,
+}
+
+/// Delivery behaviour for `agent.turn_steer` (UI: Enter vs Ctrl+Enter).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTurnDelivery {
+    /// Steer / Send now: cancel the running turn, then run this prompt on the same native session.
+    #[default]
+    Steer,
+    /// Queue: do not interrupt; run this prompt as soon as the running turn finishes.
+    Queue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentTurnSteerParams {
+    pub session_id: String,
+    pub prompt: Vec<AgentPromptBlock>,
+    #[serde(default)]
+    pub delivery: AgentTurnDelivery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub config_overrides: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<AgentAccessLevel>,
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentTurnSteerResult {
+    /// `None` when the prompt was queued (`mode = queued`) and will start later.
+    pub turn_id: Option<String>,
+    pub session_id: String,
+    /// Turn that got superseded, if any.
+    pub interrupted_turn_id: Option<String>,
+    pub mode: AgentTurnSteerMode,
+    /// FIFO position (1 = next) when `mode = queued`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<u32>,
+}
+
 // ---- `agent.turn_attach` Bidirectional Framed Stream Protocol ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

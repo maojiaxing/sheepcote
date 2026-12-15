@@ -543,6 +543,53 @@
       },
       "summary": "Request graceful cancellation of an active agent turn",
       "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
+          "$ref": "./components.json#/errors/conflict"
+        },
+        {
+          "$ref": "./components.json#/errors/busy"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "agent.turn_steer",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentTurnSteerParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentTurnSteerResult"
+        }
+      },
+      "summary": "Deliver a prompt into a running agent turn (native mid-turn steer, falling back to a restarted turn)",
+      "x-notification": false
     }
   ],
   "namespace": "agent"

@@ -16,7 +16,7 @@ use crate::harness::manager::HarnessManager;
 #[cfg(feature = "cloud")]
 use crate::harness::{
     ForkSessionResult, WorkerProfileListParams, WorkerSessionCloseParams, WorkerSessionForkParams,
-    WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnStartParams,
+    WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnStartParams, WorkerTurnSteerParams,
 };
 #[cfg(feature = "worker")]
 use crate::holder_client::{HolderClient, HolderSpawner};
@@ -126,6 +126,35 @@ fn ok_json<T: Serialize>(id: sheepcote_proto::rpc::RpcId, val: T) -> RpcResponse
             Some(id),
             RpcError::from_kind(ErrorKind::Internal, format!("serialize response: {e}")),
         ),
+    }
+}
+
+/// Builds the Worker-side steer payload from the OpenRPC params plus the session record.
+#[cfg(feature = "worker")]
+fn worker_turn_steer_params(
+    p: &AgentTurnSteerParams,
+    rec: &AgentSessionRecord,
+    ctx: &CallContext,
+) -> crate::harness::WorkerTurnSteerParams {
+    crate::harness::WorkerTurnSteerParams {
+        interrupt_turn_id: rec.active_turn_id.clone(),
+        delivery: p.delivery,
+        session_id: rec.session_id.clone(),
+        profile_id: rec.profile_id.clone(),
+        native_session_id: rec.native_session_id.clone(),
+        cwd: rec.cwd.clone(),
+        extra_dirs: rec.extra_dirs.clone(),
+        prompt: p.prompt.clone(),
+        model: p.model.clone().or_else(|| rec.model.clone()),
+        effort: p.effort.clone(),
+        mode: p.mode.clone(),
+        config_overrides: p.config_overrides.clone(),
+        access: p.access.unwrap_or(rec.access),
+        approval_mode: p.approval_mode,
+        permission_timeout_ms: p.permission_timeout_ms,
+        mcp_servers: Vec::new(),
+        principal_id: Some(ctx.principal.id.clone()),
+        idempotency_key: None,
     }
 }
 
@@ -999,6 +1028,10 @@ impl CloudRuntime {
             }
             "agent.turn_cancel" => match parse_params::<AgentTurnCancelParams>(&req.params) {
                 Ok(p) => self.handle_agent_turn_cancel(ctx, req.id, p).await,
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.turn_steer" => match parse_params::<AgentTurnSteerParams>(&req.params) {
+                Ok(p) => self.handle_agent_turn_steer(ctx, req.id, p).await,
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
 
@@ -2046,6 +2079,112 @@ impl CloudRuntime {
             .forward_rpc(None, &sess_rec.machine_id, worker_req)
             .await;
         resp
+    }
+
+    async fn handle_agent_turn_steer(
+        &self,
+        ctx: &CallContext,
+        req_id: sheepcote_proto::rpc::RpcId,
+        params: AgentTurnSteerParams,
+    ) -> RpcResponse {
+        let sess_rec = match self.storage.get_agent_session(&params.session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        format!("agent session `{}` not found", params.session_id),
+                    ),
+                );
+            }
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+        if let Err(e) = self.policy.check_agent_session_owner_with_user(
+            &ctx.principal,
+            &sess_rec.owner_principal_id,
+            sess_rec.owner_user_id.as_deref(),
+        ) {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_machine_allowed(&ctx.principal, &sess_rec.machine_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_agent_profile_allowed(&ctx.principal, &sess_rec.profile_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if sess_rec.state != AgentSessionState::Active {
+            return RpcResponse::err(
+                Some(req_id),
+                RpcError::from_kind(
+                    ErrorKind::Conflict,
+                    format!("agent session `{}` is closed", sess_rec.session_id),
+                ),
+            );
+        }
+
+        let mcp_servers = match self
+            .resolve_profile_mcp_servers(&sess_rec.machine_id, &sess_rec.profile_id)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+        let worker_payload = WorkerTurnSteerParams {
+            interrupt_turn_id: sess_rec.active_turn_id.clone(),
+            delivery: params.delivery,
+            session_id: sess_rec.session_id.clone(),
+            profile_id: sess_rec.profile_id.clone(),
+            native_session_id: sess_rec.native_session_id.clone(),
+            cwd: sess_rec.cwd.clone(),
+            extra_dirs: sess_rec.extra_dirs.clone(),
+            prompt: params.prompt,
+            model: params.model.or(sess_rec.model),
+            effort: params.effort,
+            mode: params.mode,
+            config_overrides: params.config_overrides,
+            access: params.access.unwrap_or(sess_rec.access),
+            approval_mode: params.approval_mode,
+            permission_timeout_ms: params.permission_timeout_ms,
+            mcp_servers,
+            principal_id: Some(ctx.principal.id.clone()),
+            idempotency_key: None,
+        };
+        let worker_req = RpcRequest::new(
+            req_id.clone(),
+            "agent._worker_turn_steer",
+            serde_json::to_value(&worker_payload).unwrap_or(Value::Null),
+        );
+        let (resp, dur) = self
+            .relay
+            .forward_rpc(None, &sess_rec.machine_id, worker_req)
+            .await;
+        self.record_forward_latency(dur);
+
+        if resp.error.is_some() {
+            return resp;
+        }
+        let Some(res_val) = resp.result.clone() else {
+            return RpcResponse::err(
+                Some(req_id),
+                RpcError::from_kind(ErrorKind::Internal, "missing worker turn_steer result"),
+            );
+        };
+
+        if let Ok(parsed) = serde_json::from_value::<AgentTurnSteerResult>(res_val.clone()) {
+            if let Some(tid) = parsed.turn_id.as_deref() {
+                self.agents
+                    .record_turn_started(&sess_rec.machine_id, &sess_rec.session_id, tid);
+            }
+        }
+
+        RpcResponse::ok(req_id, res_val)
     }
 }
 
@@ -3455,6 +3594,28 @@ impl WorkerRuntime {
                 },
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
+            "agent.turn_steer" => match parse_params::<AgentTurnSteerParams>(&req.params) {
+                Ok(p) => match self.local_sessions.get(&p.session_id) {
+                    None => RpcResponse::err(
+                        Some(req.id),
+                        RpcError::from_kind(
+                            ErrorKind::NotFound,
+                            format!("session `{}` not found", p.session_id),
+                        ),
+                    ),
+                    Some(rec) => {
+                        match self
+                            .harness
+                            .turn_steer(worker_turn_steer_params(&p, &rec, ctx))
+                            .await
+                        {
+                            Ok(r) => ok_json(req.id, r),
+                            Err(e) => RpcResponse::err(Some(req.id), e),
+                        }
+                    }
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
 
             // ---- Internal Managed Agent Harness RPCs (`agent._worker_*`) ----
             "agent._worker_profile_list" => {
@@ -3485,6 +3646,13 @@ impl WorkerRuntime {
             },
             "agent._worker_turn_start" => match parse_params(&req.params) {
                 Ok(p) => match self.harness.turn_start(p).await {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent._worker_turn_steer" => match parse_params(&req.params) {
+                Ok(p) => match self.harness.turn_steer(p).await {
                     Ok(r) => ok_json(req.id, r),
                     Err(e) => RpcResponse::err(Some(req.id), e),
                 },

@@ -14,7 +14,7 @@ use crate::harness::{
     now_unix_ms, ForkSessionRequest, ForkSessionResult, Harness, HarnessError, HostBridges,
     ResolvedPromptBlock, TurnOutcome, TurnRequest, WorkerActiveTurnsResult,
     WorkerSessionCloseParams, WorkerSessionForkParams, WorkerTurnAttachParams,
-    WorkerTurnCancelParams, WorkerTurnStartParams,
+    WorkerTurnCancelParams, WorkerTurnStartParams, WorkerTurnSteerParams,
 };
 use crate::security::WorkerLocalSandbox;
 use crate::session::SessionHandle;
@@ -23,11 +23,12 @@ use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind};
 use sheepcote_proto::methods::{
     AgentAccessLevel, AgentProfileInfo, AgentProfileListResult, AgentPromptBlock,
     AgentSessionCloseResult, AgentTurnAttachResult, AgentTurnCancelResult, AgentTurnClientFrame,
-    AgentTurnStartResult, AgentTurnState, AgentTurnStreamEnvelope, AgentTurnStreamEvent,
-    ApprovalMode, McpServerSpec, WorkerEvent,
+    AgentTurnDelivery, AgentTurnStartResult, AgentTurnState, AgentTurnSteerMode,
+    AgentTurnSteerResult, AgentTurnStreamEnvelope, AgentTurnStreamEvent, ApprovalMode,
+    McpServerSpec, WorkerEvent,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -55,6 +56,9 @@ struct ManagedTurn {
     log: Arc<TurnEventLog>,
     pending_perms: Arc<PendingPermissionRegistry>,
     cancel: CancellationToken,
+    /// Set when `turn_steer` supersedes this turn, so the terminal state is reported as
+    /// `stop_reason = "steered"` instead of `"cancelled"`.
+    steered: std::sync::atomic::AtomicBool,
     active_attach: Mutex<Option<ActiveAttachSlot>>,
     created_at: Instant,
     completed_at: Mutex<Option<Instant>>,
@@ -140,8 +144,13 @@ struct ManagerInner {
     concurrency_sem: RwLock<Arc<Semaphore>>,
     session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     turns: Mutex<HashMap<String, Arc<ManagedTurn>>>,
+    /// FIFO prompts accepted by `agent.turn_steer` with `delivery = queue`, drained when the
+    /// session's running turn reaches a terminal state.
+    steer_queue: Mutex<HashMap<String, VecDeque<WorkerTurnStartParams>>>,
     turn_start_dedup: Mutex<HashMap<(String, String, String), DedupEntry<AgentTurnStartResult>>>,
     fork_dedup: Mutex<HashMap<(String, String, String), DedupEntry<ForkSessionResult>>>,
+    /// Serializes queue drain so two finishing turns never start the same queued prompt twice.
+    steer_drain: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     total_buffer_bytes: Arc<AtomicUsize>,
     next_attach_id: AtomicU64,
     event_cb: RwLock<Option<WorkerEventCallback>>,
@@ -174,8 +183,10 @@ impl HarnessManager {
                 concurrency_sem: RwLock::new(sem),
                 session_locks: Mutex::new(HashMap::new()),
                 turns: Mutex::new(HashMap::new()),
+                steer_queue: Mutex::new(HashMap::new()),
                 turn_start_dedup: Mutex::new(HashMap::new()),
                 fork_dedup: Mutex::new(HashMap::new()),
+                steer_drain: Mutex::new(HashMap::new()),
                 total_buffer_bytes: Arc::new(AtomicUsize::new(0)),
                 next_attach_id: AtomicU64::new(1),
                 event_cb: RwLock::new(None),
@@ -267,6 +278,8 @@ impl HarnessManager {
         for t in turns {
             t.cancel.cancel();
         }
+        // Shutdown never resumes queued `turn_steer` prompts.
+        self.inner.steer_queue.lock().unwrap().clear();
         // Force-kill all active & retired ACP process groups immediately
         for p in self.inner.profiles.read().unwrap().values() {
             p.harness.force_kill_all_sync();
@@ -288,6 +301,7 @@ impl HarnessManager {
         for t in turns {
             t.cancel.cancel();
         }
+        self.inner.steer_queue.lock().unwrap().clear();
         let harnesses: Vec<Arc<AcpHarness>> = self
             .inner
             .profiles
@@ -775,6 +789,7 @@ impl HarnessManager {
             log: Arc::clone(&log),
             pending_perms: Arc::clone(&pending_perms),
             cancel: cancel.clone(),
+            steered: std::sync::atomic::AtomicBool::new(false),
             active_attach: Mutex::new(None),
             created_at: Instant::now(),
             completed_at: Mutex::new(None),
@@ -929,8 +944,13 @@ impl HarnessManager {
             watchdog_handle.abort();
 
             let refused = refused_actions.lock().unwrap().clone();
+            let steered = turn.steered.load(Ordering::SeqCst);
+            let cancelled_reason = if steered { "steered" } else { "cancelled" };
             match res {
                 Ok(mut outcome) => {
+                    if steered && outcome.stop_reason == "cancelled" {
+                        outcome.stop_reason = cancelled_reason.to_string();
+                    }
                     outcome.refused_actions = refused;
                     let final_state = if outcome.stop_reason == "cancelled" {
                         AgentTurnState::Cancelled
@@ -955,10 +975,10 @@ impl HarnessManager {
                         stop_reason: Some(outcome.stop_reason),
                     });
                 }
-                Err(HarnessError::Cancelled(reason)) => {
+                Err(HarnessError::Cancelled(_)) => {
                     turn.log.push(AgentTurnStreamEvent::TurnCompleted {
                         native_session_id: None,
-                        stop_reason: "cancelled".to_string(),
+                        stop_reason: cancelled_reason.to_string(),
                         final_text: String::new(),
                         final_text_truncated: false,
                         usage: None,
@@ -971,7 +991,7 @@ impl HarnessManager {
                         session_id: turn.session_id.clone(),
                         turn_id: turn.turn_id.clone(),
                         state: AgentTurnState::Cancelled,
-                        stop_reason: Some(reason),
+                        stop_reason: Some(cancelled_reason.to_string()),
                     });
                 }
                 Err(err) => {
@@ -1001,6 +1021,8 @@ impl HarnessManager {
 
             // Enforce global buffer budget across retained turns
             mgr.enforce_global_buffer_budget();
+            // Start the next queued `turn_steer` prompt for this session, if any.
+            mgr.drain_steer_queue(&turn.session_id);
         });
 
         Ok(start_result)
@@ -1255,6 +1277,165 @@ impl HarnessManager {
         Ok(AgentTurnCancelResult { cancelled: true })
     }
 
+    /// Delivers a prompt into a running turn (`agent._worker_turn_steer`).
+    ///
+    /// ACP v1 has no mid-turn steer, so a running turn is superseded: it is cancelled (gracefully by
+    /// the backend pool, without killing the agent process) and the replacement turn is queued on the
+    /// per-session lock, so it starts as soon as the cancelled turn settles. The superseded turn
+    /// reports `stop_reason = "steered"` so clients can tell it apart from a user cancel.
+    pub async fn turn_steer(
+        &self,
+        params: WorkerTurnSteerParams,
+    ) -> Result<AgentTurnSteerResult, RpcError> {
+        let pending_session_id = params.session_id.clone();
+        let running: Vec<Arc<ManagedTurn>> = self
+            .inner
+            .turns
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|t| t.session_id == params.session_id && !t.current_state().is_terminal())
+            .cloned()
+            .collect();
+
+        // Prefer the turn Cloud believes is running so a stale local turn is never reported.
+        let target = params
+            .interrupt_turn_id
+            .as_deref()
+            .and_then(|tid| running.iter().find(|t| t.turn_id == tid).cloned())
+            .or_else(|| running.first().cloned());
+
+        // Queue: never interrupt, just backlog the prompt behind the running turn.
+        if params.delivery == AgentTurnDelivery::Queue {
+            if target.is_some() {
+                let position = {
+                    let mut q = self.inner.steer_queue.lock().unwrap();
+                    let backlog = q.entry(params.session_id.clone()).or_default();
+                    backlog
+                        .push_back(params.into_start_params(format!("at_{}", ulid::Ulid::new())));
+                    backlog.len()
+                };
+                return Ok(AgentTurnSteerResult {
+                    session_id: pending_session_id,
+                    turn_id: None,
+                    interrupted_turn_id: None,
+                    mode: AgentTurnSteerMode::Queued,
+                    queue_position: Some(position as u32),
+                });
+            }
+            let turn_id = format!("at_{}", ulid::Ulid::new());
+            let session_id = params.session_id.clone();
+            let started = self.turn_start(params.into_start_params(turn_id)).await?;
+            return Ok(AgentTurnSteerResult {
+                turn_id: Some(started.turn_id),
+                session_id,
+                interrupted_turn_id: None,
+                mode: AgentTurnSteerMode::Started,
+                queue_position: None,
+            });
+        }
+
+        let interrupted_turn_id = target.as_ref().map(|t| t.turn_id.clone());
+        if let Some(t) = target {
+            t.steered.store(true, Ordering::SeqCst);
+            t.cancel.cancel();
+            // Cancellation is cooperative (`session/cancel` + grace), so the per-session turn lock is
+            // still held. Wait for the superseded turn to settle, otherwise the replacement below
+            // would be rejected with `Busy`. The ACP backend never kills a gracefully cancelled
+            // process, so the pooled session (and its native session id) stays warm.
+            let grace = Duration::from_secs(self.inner.limits.read().unwrap().agent_cancel_grace_s);
+            let deadline = Instant::now() + grace + Duration::from_secs(5);
+            while !t.current_state().is_terminal() {
+                if Instant::now() >= deadline {
+                    return Err(RpcError::from_kind(
+                        ErrorKind::Busy,
+                        format!(
+                            "turn `{}` did not settle after cancel; retry the steer",
+                            t.turn_id
+                        ),
+                    )
+                    .with_retry_after(500));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        // Per-session turn lock makes the replacement turn wait for the cancelled one to settle.
+        let turn_id = format!("at_{}", ulid::Ulid::new());
+        let started = self.turn_start(params.into_start_params(turn_id)).await?;
+
+        Ok(AgentTurnSteerResult {
+            mode: if interrupted_turn_id.is_some() {
+                AgentTurnSteerMode::Restarted
+            } else {
+                AgentTurnSteerMode::Started
+            },
+            turn_id: Some(started.turn_id),
+            session_id: started.session_id,
+            interrupted_turn_id,
+            queue_position: None,
+        })
+    }
+
+    /// Drains one queued `turn_steer` prompt for `session_id` after its running turn settled.
+    ///
+    /// Serialized per session so two finishing turns cannot start the same queued prompt twice.
+    fn drain_steer_queue(&self, session_id: &str) {
+        let drain_lock = {
+            let mut map = self.inner.steer_drain.lock().unwrap();
+            Arc::clone(
+                map.entry(session_id.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let mgr = self.clone();
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            let _guard = drain_lock.try_lock();
+            if _guard.is_err() {
+                // Another drain already owns this session's queue.
+                return;
+            }
+            if !mgr.active_turns_for(&sid).is_empty() {
+                return;
+            }
+            let next = {
+                let mut q = mgr.inner.steer_queue.lock().unwrap();
+                match q.get_mut(&sid) {
+                    Some(backlog) => backlog.pop_front(),
+                    None => None,
+                }
+            };
+            if let Some(start_params) = next {
+                // The finishing turn still holds the session lock until its task exits; wait it out
+                // so `turn_start`'s non-blocking lock acquisition below does not return `Busy`.
+                {
+                    let _sess = mgr.session_lock(&sid).lock_owned().await;
+                }
+                if mgr.turn_start(start_params).await.is_err() {
+                    // Session closed / profile removed while queued: drop the prompt instead of
+                    // silently retrying forever.
+                    mgr.inner.steer_queue.lock().unwrap().remove(&sid);
+                }
+            }
+        });
+    }
+
+    fn active_turns_for(&self, session_id: &str) -> Vec<String> {
+        self.inner
+            .turns
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|t| {
+                t.session_id == session_id
+                    && !t.current_state().is_terminal()
+                    && !t.steered.load(Ordering::SeqCst)
+            })
+            .map(|t| t.turn_id.clone())
+            .collect()
+    }
+
     /// Closes a session on the worker (`agent._worker_session_close`): cancels active turns
     /// for `session_id` and terminates any pooled ACP process.
     pub async fn session_close(
@@ -1273,6 +1454,12 @@ impl HarnessManager {
         for t in matching_turns {
             t.cancel.cancel();
         }
+        // Drop prompts still queued for this session; the session is going away.
+        self.inner
+            .steer_queue
+            .lock()
+            .unwrap()
+            .remove(&params.session_id);
         if let Ok((_, harness)) = self.get_profile(&params.profile_id) {
             harness.close_session(&params.session_id).await;
         }

@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use sheepcote_proto::methods::{
     AgentAccessLevel, AgentConfigOption, AgentHarnessCapabilities, AgentModeState, AgentModelState,
     AgentPermissionOption, AgentProfileInfo, AgentPromptBlock, AgentRefusedAction,
-    AgentToolCallLocation, AgentTurnStreamEvent, AgentUsageInfo, ApprovalMode, McpServerSpec,
+    AgentToolCallLocation, AgentTurnDelivery, AgentTurnStreamEvent, AgentUsageInfo, ApprovalMode,
+    McpServerSpec,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use std::collections::BTreeMap;
@@ -293,6 +294,70 @@ pub struct WorkerSessionForkParams {
     pub principal_id: Option<String>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerTurnSteerParams {
+    /// Turn id for the running turn being superseded (empty when no turn is active).
+    #[serde(default)]
+    pub interrupt_turn_id: Option<String>,
+    /// `steer` cancels the running turn; `queue` waits for it to finish.
+    #[serde(default)]
+    pub delivery: AgentTurnDelivery,
+    pub session_id: String,
+    pub profile_id: String,
+    #[serde(default)]
+    pub native_session_id: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub extra_dirs: Vec<String>,
+    pub prompt: Vec<AgentPromptBlock>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub config_overrides: BTreeMap<String, String>,
+    pub access: AgentAccessLevel,
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
+    #[serde(default)]
+    pub permission_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerSpec>,
+    #[serde(default)]
+    pub principal_id: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+impl WorkerTurnSteerParams {
+    /// The replacement turn is queued on the same per-session lock, so it must not reuse the
+    /// idempotency key of the turn it supersedes nor its turn id.
+    pub fn into_start_params(self, turn_id: String) -> WorkerTurnStartParams {
+        WorkerTurnStartParams {
+            turn_id,
+            session_id: self.session_id,
+            profile_id: self.profile_id,
+            native_session_id: self.native_session_id,
+            cwd: self.cwd,
+            extra_dirs: self.extra_dirs,
+            prompt: self.prompt,
+            model: self.model,
+            effort: self.effort,
+            mode: self.mode,
+            config_overrides: self.config_overrides,
+            access: self.access,
+            approval_mode: self.approval_mode,
+            permission_timeout_ms: self.permission_timeout_ms,
+            mcp_servers: self.mcp_servers,
+            principal_id: self.principal_id,
+            idempotency_key: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
