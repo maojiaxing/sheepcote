@@ -254,29 +254,32 @@ impl EventBus {
                 }
             }
             loop {
-                match brx.recv().await {
-                    Ok(env) => {
-                        if env.seq <= last_sent_seq {
-                            continue;
+                tokio::select! {
+                    _ = out_tx.closed() => break,
+                    res = brx.recv() => match res {
+                        Ok(env) => {
+                            if env.seq <= last_sent_seq {
+                                continue;
+                            }
+                            last_sent_seq = env.seq;
+                            if Self::matches_scopes(&scopes, &env.payload)
+                                && Self::matches_store_filter(store_filter.as_ref(), &env.payload)
+                                && bus.is_visible(&principal, &env.payload)
+                                && out_tx.send(env).await.is_err()
+                            {
+                                break;
+                            }
                         }
-                        last_sent_seq = env.seq;
-                        if Self::matches_scopes(&scopes, &env.payload)
-                            && Self::matches_store_filter(store_filter.as_ref(), &env.payload)
-                            && bus.is_visible(&principal, &env.payload)
-                            && out_tx.send(env).await.is_err()
-                        {
-                            break;
+                        Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                            let cur = bus.current_seq();
+                            last_sent_seq = cur;
+                            let sentinel = bus.make_resync_envelope(cur, dropped);
+                            if out_tx.send(sentinel).await.is_err() {
+                                break;
+                            }
                         }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(broadcast::error::RecvError::Lagged(dropped)) => {
-                        let cur = bus.current_seq();
-                        last_sent_seq = cur;
-                        let sentinel = bus.make_resync_envelope(cur, dropped);
-                        if out_tx.send(sentinel).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });

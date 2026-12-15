@@ -152,27 +152,36 @@ pub async fn serve_http(
                 }
                 let acceptor = tls_acceptor.clone();
                 let app = router.clone();
+                let mut conn_sd = shutdown.clone();
                 tokio::spawn(async move {
-                    let Some(acceptor) = acceptor else {
-                        serve_connection(tcp, app, ClientCertFingerprint::default(), peer).await;
-                        return;
-                    };
-                    let tls_stream = match acceptor.accept(tcp).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::debug!(%peer, error = %e, "TLS handshake failed");
+                    let conn_fut = async move {
+                        let Some(acceptor) = acceptor else {
+                            serve_connection(tcp, app, ClientCertFingerprint::default(), peer)
+                                .await;
                             return;
-                        }
-                    };
+                        };
+                        let tls_stream = match acceptor.accept(tcp).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::debug!(%peer, error = %e, "TLS handshake failed");
+                                return;
+                            }
+                        };
 
-                    // Extract client leaf certificate DER SHA-256 fingerprint if mTLS was presented.
-                    let client_fp = tls_stream
-                        .get_ref()
-                        .1
-                        .peer_certificates()
-                        .and_then(|certs| certs.first())
-                        .map(|leaf| cert_der_sha256_hex(leaf.as_ref()));
-                    serve_connection(tls_stream, app, ClientCertFingerprint(client_fp), peer).await;
+                        // Extract client leaf certificate DER SHA-256 fingerprint if mTLS was presented.
+                        let client_fp = tls_stream
+                            .get_ref()
+                            .1
+                            .peer_certificates()
+                            .and_then(|certs| certs.first())
+                            .map(|leaf| cert_der_sha256_hex(leaf.as_ref()));
+                        serve_connection(tls_stream, app, ClientCertFingerprint(client_fp), peer)
+                            .await;
+                    };
+                    tokio::select! {
+                        _ = conn_fut => {}
+                        _ = conn_sd.wait_for(|&v| v) => {}
+                    }
                 });
             }
         }

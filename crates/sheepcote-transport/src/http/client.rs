@@ -401,7 +401,14 @@ pub async fn connect_sse(
     tokio::spawn(async move {
         let mut body = resp.into_body();
         let mut line_buf = String::new();
-        while let Some(Ok(frame)) = body.frame().await {
+        loop {
+            let next_frame = tokio::select! {
+                _ = tx.closed() => return,
+                frame = body.frame() => frame,
+            };
+            let Some(Ok(frame)) = next_frame else {
+                break;
+            };
             if let Ok(data) = frame.into_data() {
                 line_buf.push_str(&String::from_utf8_lossy(&data));
                 while let Some(pos) = line_buf.find('\n') {

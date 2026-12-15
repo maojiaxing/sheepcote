@@ -231,7 +231,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     let h_ipc_dir = hub_dir.path().to_path_buf();
     let h_c = Arc::clone(&hub);
     let sd = shutdown_rx.clone();
-    tokio::spawn(async move {
+    let ipc_task = tokio::spawn(async move {
         let _ = serve_local_ipc(&h_ipc_dir, h_c.clone(), h_c, sd).await;
     });
 
@@ -239,7 +239,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     let ssh_addr = ssh_listener.local_addr().unwrap();
     let h_c = Arc::clone(&hub);
     let sd = shutdown_rx.clone();
-    tokio::spawn(async move {
+    let ssh_task = tokio::spawn(async move {
         let _ = serve_ssh(ssh_listener, hub_ssh_key, h_c.clone(), h_c, sd).await;
     });
 
@@ -255,7 +255,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         health: hub.clone(),
     };
     let sd = shutdown_rx.clone();
-    tokio::spawn(async move {
+    let https_task = tokio::spawn(async move {
         let _ = serve_https(https_listener, tls_cfg, app_state, sd).await;
     });
 
@@ -1232,9 +1232,24 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     user_a_ssh.close();
     w_ssh_sess.close();
     w_ws_sess.close();
+    drop(sse_rx);
+    hub.shutdown();
     let _ = shutdown_tx.send(true);
+    let _ = tokio::join!(ipc_task, ssh_task, https_task);
+    let hub_weak = Arc::downgrade(&hub);
     drop(hub);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    for _ in 0..40 {
+        if hub_weak.strong_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        hub_weak.strong_count(),
+        0,
+        "HubRuntime still referenced after shutdown"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let db_path = hub_dir.path().join("state.redb");
     let dump_out = std::process::Command::new(&bin)
@@ -1256,6 +1271,8 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         !dump_str.contains(&sha256_hex(admin_token.as_bytes())),
         "offline db-dump leaked token_hash!"
     );
+    // Also proves the exclusive redb file lock was released on all OSes (flock on Unix, LockFileEx on Windows).
+    sheepcote_storage::compact_database(&db_path).expect("redb lock still held after hub shutdown");
 }
 
 /// Optional cross-OS matrix test (design §31 & `.github/workflows/ci.yml`).

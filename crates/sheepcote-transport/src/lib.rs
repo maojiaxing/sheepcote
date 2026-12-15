@@ -182,9 +182,15 @@ pub async fn serve_local_ipc(
                     Ok(stream) => {
                         let d = Arc::clone(&dispatcher);
                         let a = Arc::clone(&acceptor);
+                        let mut conn_sd = shutdown.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_local_ipc_connection(stream, d, a).await {
-                                tracing::debug!(error = %e, "LocalIpc connection ended");
+                            tokio::select! {
+                                res = handle_local_ipc_connection(stream, d, a) => {
+                                    if let Err(e) = res {
+                                        tracing::debug!(error = %e, "LocalIpc connection ended");
+                                    }
+                                }
+                                _ = conn_sd.wait_for(|&v| v) => {}
                             }
                         });
                     }

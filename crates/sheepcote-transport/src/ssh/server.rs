@@ -107,24 +107,31 @@ pub async fn serve_ssh(
                 let cfg_c = Arc::clone(&cfg);
                 let auth_c = Arc::clone(&authenticator);
                 let acc_c = Arc::clone(&acceptor);
+                let mut conn_sd = shutdown.clone();
                 tokio::spawn(async move {
-                    let handler = SshServerHandler {
-                        peer,
-                        authenticator: auth_c,
-                        acceptor: acc_c,
-                        authenticated_principal: None,
-                        enroll_token: None,
-                        channels: HashMap::new(),
-                    };
-                    match russh::server::run_stream(cfg_c, tcp, handler).await {
-                        Ok(session) => {
-                            if let Err(e) = session.await {
-                                tracing::debug!(%peer, error = %e, "SSH session ended with error");
+                    let conn_fut = async move {
+                        let handler = SshServerHandler {
+                            peer,
+                            authenticator: auth_c,
+                            acceptor: acc_c,
+                            authenticated_principal: None,
+                            enroll_token: None,
+                            channels: HashMap::new(),
+                        };
+                        match russh::server::run_stream(cfg_c, tcp, handler).await {
+                            Ok(session) => {
+                                if let Err(e) = session.await {
+                                    tracing::debug!(%peer, error = %e, "SSH session ended with error");
+                                }
+                            }
+                            Err(e) => {
+                                tracing::debug!(%peer, error = %e, "SSH handshake failed");
                             }
                         }
-                        Err(e) => {
-                            tracing::debug!(%peer, error = %e, "SSH handshake failed");
-                        }
+                    };
+                    tokio::select! {
+                        _ = conn_fut => {}
+                        _ = conn_sd.wait_for(|&v| v) => {}
                     }
                 });
             }
