@@ -13,6 +13,8 @@ pub mod foreground;
 pub mod harness;
 #[cfg(feature = "worker")]
 pub mod holder_client;
+#[cfg(feature = "worker")]
+mod local_sessions;
 pub mod scheduler;
 pub mod security;
 pub mod services;

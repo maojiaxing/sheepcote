@@ -2400,6 +2400,7 @@ dependencies = [
  "libghostty-vt",
  "nix 0.29.0",
  "rand 0.8.8",
+ "redb",
  "serde",
  "serde_json",
  "sha2",

@@ -389,6 +389,11 @@ async fn probe_binary_version(bin_path: &Path) -> Option<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let output = tokio::time::timeout(Duration::from_millis(1500), cmd.output())
         .await
         .ok()?

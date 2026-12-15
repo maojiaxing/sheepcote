@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = ["worker", "cloud"]
-worker = ["dep:libghostty-vt", "dep:dunce"]
+worker = ["dep:libghostty-vt", "dep:dunce", "dep:redb"]
 cloud = ["dep:sheepcote-storage"]
 
 [dependencies]
@@ -20,6 +20,7 @@ futures = { workspace = true }
 hex = { workspace = true }
 libghostty-vt = { workspace = true, optional = true }
 rand = { workspace = true }
+redb = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

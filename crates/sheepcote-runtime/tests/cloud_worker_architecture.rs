@@ -42,7 +42,7 @@ async fn worker_offline_local_agent_facade_and_event_ring_poll() {
         machine_allowed_roots: vec![dir.path().to_path_buf()],
         ..WorkerConfig::default()
     };
-    let worker = WorkerRuntime::new("m_offline_1".into(), cfg, None, None).unwrap();
+    let worker = WorkerRuntime::new("m_offline_1".into(), cfg.clone(), None, None).unwrap();
     let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::LocalIpc, 1);
 
     // 1. Offline `agent.profile_list` works directly on WorkerRuntime without Cloud
@@ -117,6 +117,65 @@ async fn worker_offline_local_agent_facade_and_event_ring_poll() {
     ));
 
     worker.shutdown();
+    drop(worker);
+
+    // 4. Persisted sessions survive WorkerRuntime restart via worker_sessions.redb
+    let worker2 = WorkerRuntime::new("m_offline_1".into(), cfg.clone(), None, None).unwrap();
+    let get_resp = worker2
+        .dispatch(
+            &ctx,
+            RpcRequest::new(
+                RpcId::Number(6),
+                "agent.session_get",
+                json!({ "session_id": opened.session_id }),
+            ),
+        )
+        .await;
+    assert!(
+        get_resp.error.is_none(),
+        "session_get after restart failed: {:?}",
+        get_resp.error
+    );
+    let recovered: AgentSessionRecord = serde_json::from_value(get_resp.result.unwrap()).unwrap();
+    assert_eq!(recovered.session_id, opened.session_id);
+    assert_eq!(recovered.profile_id, "pi");
+    assert_eq!(recovered.state, AgentSessionState::Active);
+    assert_eq!(worker2.active_local_sessions().len(), 1);
+
+    let close_resp = worker2
+        .dispatch(
+            &ctx,
+            RpcRequest::new(
+                RpcId::Number(7),
+                "agent.session_close",
+                json!({ "session_id": opened.session_id }),
+            ),
+        )
+        .await;
+    assert!(
+        close_resp.error.is_none(),
+        "session_close failed: {:?}",
+        close_resp.error
+    );
+    worker2.shutdown();
+    drop(worker2);
+
+    let worker3 = WorkerRuntime::new("m_offline_1".into(), cfg, None, None).unwrap();
+    let get_closed = worker3
+        .dispatch(
+            &ctx,
+            RpcRequest::new(
+                RpcId::Number(8),
+                "agent.session_get",
+                json!({ "session_id": opened.session_id }),
+            ),
+        )
+        .await;
+    let closed_rec: AgentSessionRecord =
+        serde_json::from_value(get_closed.result.unwrap()).unwrap();
+    assert_eq!(closed_rec.state, AgentSessionState::Closed);
+    assert!(worker3.active_local_sessions().is_empty());
+    worker3.shutdown();
 }
 
 #[cfg(unix)]

@@ -146,6 +146,13 @@ impl AcpConn {
             cmd.process_group(0);
         }
 
+        #[cfg(windows)]
+        {
+            // Prevent GUI hosts (e.g. embedded in ewe) from flashing a cmd console window.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
         let mut child = cmd.spawn().map_err(|e| {
             HarnessError::Unavailable(format!("failed to spawn ACP process `{program}`: {e}"))
         })?;
