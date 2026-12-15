@@ -3,6 +3,12 @@
 //! `HealthMetricsSource`) and `SessionHandler`.
 
 use crate::audit::AuditLogger;
+#[cfg(all(feature = "cloud", feature = "worker"))]
+use crate::cloud_relay::ConnectedMachine;
+#[cfg(feature = "cloud")]
+use crate::cloud_relay::{
+    is_cloud_local_stream_method, is_cross_machine_stream_method, CloudRelay,
+};
 #[cfg(feature = "worker")]
 use crate::harness::bridge::spawn_inbox_bridges_for_session;
 #[cfg(feature = "worker")]
@@ -14,10 +20,6 @@ use crate::harness::{
 };
 #[cfg(feature = "worker")]
 use crate::holder_client::{HolderClient, HolderSpawner};
-#[cfg(all(feature = "cloud", feature = "worker"))]
-use crate::cloud_relay::ConnectedMachine;
-#[cfg(feature = "cloud")]
-use crate::cloud_relay::{is_cross_machine_stream_method, is_cloud_local_stream_method, CloudRelay};
 #[cfg(feature = "cloud")]
 use crate::security::CloudPolicyEngine;
 #[cfg(feature = "worker")]
@@ -39,12 +41,12 @@ use crate::services::machine::{
 use crate::services::machine::{worker_machine_exec, worker_machine_exec_stream};
 #[cfg(feature = "cloud")]
 use crate::services::store::StoreService;
-use crate::services::system::{handle_hello, handle_ping, handle_reload};
 #[cfg(feature = "cloud")]
 use crate::services::system::{
     generate_random_token, handle_inspect, handle_principal_list, handle_principal_revoke,
     handle_principal_upsert, handle_status, handle_token_create,
 };
+use crate::services::system::{handle_hello, handle_ping, handle_reload};
 #[cfg(feature = "worker")]
 use crate::services::terminal::TerminalService;
 #[cfg(feature = "cloud")]
@@ -61,29 +63,29 @@ use serde::Serialize;
 #[cfg(feature = "worker")]
 use serde_json::json;
 use serde_json::Value;
-#[cfg(feature = "cloud")]
-use sheepcote_core::config::{CloudConfig, CloudRole};
 #[cfg(feature = "worker")]
 use sheepcote_core::config::WorkerConfig;
-use sheepcote_core::ports::{
-    CallContext, ConfigReloader, PrincipalRecord, RpcDispatcher, SessionAcceptor, SessionTransport,
-};
+#[cfg(feature = "cloud")]
+use sheepcote_core::config::{CloudConfig, CloudRole};
+#[cfg(all(feature = "worker", not(feature = "cloud")))]
+use sheepcote_core::ports::TransportDialer;
 #[cfg(feature = "cloud")]
 use sheepcote_core::ports::{
     Authenticator, EnrollmentResult, EventReceiver, EventStreamSource, HealthMetricsSource,
     HealthSnapshot, TransportDialer,
 };
+use sheepcote_core::ports::{
+    CallContext, ConfigReloader, PrincipalRecord, RpcDispatcher, SessionAcceptor, SessionTransport,
+};
 #[cfg(all(feature = "cloud", feature = "worker"))]
 use sheepcote_core::ports::{InMemoryTransport, TransportKind};
-#[cfg(all(feature = "worker", not(feature = "cloud")))]
-use sheepcote_core::ports::TransportDialer;
 use sheepcote_proto::frame::Frame;
 use sheepcote_proto::methods::*;
 #[cfg(feature = "cloud")]
 use sheepcote_proto::rpc::canonical_params_bytes;
-use sheepcote_proto::rpc::{strip_meta, ErrorKind, RpcError, RpcRequest, RpcResponse};
 #[cfg(feature = "cloud")]
 use sheepcote_proto::rpc::RpcNotification;
+use sheepcote_proto::rpc::{strip_meta, ErrorKind, RpcError, RpcRequest, RpcResponse};
 #[cfg(feature = "cloud")]
 use sheepcote_storage::{
     sha256_hex, ActiveTerminalOwnership, BlobManager, CommandResult, IdempotencyCommit,
@@ -532,7 +534,10 @@ impl CloudRuntime {
                             let _ = tokio::fs::remove_file(p).await;
                         }
                     }
-                    let _ = cloud.blobs.gc_reclaim_expired(now, DEFAULT_GC_GRACE_MS).await;
+                    let _ = cloud
+                        .blobs
+                        .gc_reclaim_expired(now, DEFAULT_GC_GRACE_MS)
+                        .await;
                 }
             })
             .abort_handle(),
@@ -3170,7 +3175,10 @@ impl WorkerRuntime {
                 let refresh = parse_params::<AgentProfileListParams>(&req.params)
                     .map(|p| p.refresh)
                     .unwrap_or(false);
-                ok_json(req.id, self.harness.profile_list_with_refresh(refresh).await)
+                ok_json(
+                    req.id,
+                    self.harness.profile_list_with_refresh(refresh).await,
+                )
             }
             "agent.session_open" => match parse_params::<AgentSessionOpenParams>(&req.params) {
                 Ok(p) => {
@@ -3206,7 +3214,13 @@ impl WorkerRuntime {
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
             "agent.session_get" => match parse_params::<AgentSessionGetParams>(&req.params) {
-                Ok(p) => match self.local_sessions.lock().unwrap().get(&p.session_id).cloned() {
+                Ok(p) => match self
+                    .local_sessions
+                    .lock()
+                    .unwrap()
+                    .get(&p.session_id)
+                    .cloned()
+                {
                     Some(rec) => ok_json(req.id, rec),
                     None => RpcResponse::err(
                         Some(req.id),
@@ -3226,7 +3240,9 @@ impl WorkerRuntime {
                         .unwrap()
                         .values()
                         .filter(|s| {
-                            p.profile_id.as_deref().is_none_or(|pid| s.profile_id == pid)
+                            p.profile_id
+                                .as_deref()
+                                .is_none_or(|pid| s.profile_id == pid)
                                 && p.state.is_none_or(|st| s.state == st)
                                 && p.bound_agent_id
                                     .as_deref()
@@ -3415,28 +3431,30 @@ impl WorkerRuntime {
                 }
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
-            "agent.turn_attach" => match (session, parse_params::<AgentTurnAttachParams>(&req.params)) {
-                (Some(s), Ok(p)) => match self
-                    .harness
-                    .turn_attach(
-                        s,
-                        crate::harness::WorkerTurnAttachParams {
-                            session_id: p.session_id,
-                            turn_id: p.turn_id,
-                            after_seq: p.after_seq,
-                        },
-                    )
-                    .await
-                {
-                    Ok(r) => ok_json(req.id, r),
-                    Err(e) => RpcResponse::err(Some(req.id), e),
-                },
-                (None, _) => RpcResponse::err(
-                    Some(req.id),
-                    RpcError::from_kind(ErrorKind::UnsupportedMode, "requires framed session"),
-                ),
-                (_, Err(e)) => RpcResponse::err(Some(req.id), e),
-            },
+            "agent.turn_attach" => {
+                match (session, parse_params::<AgentTurnAttachParams>(&req.params)) {
+                    (Some(s), Ok(p)) => match self
+                        .harness
+                        .turn_attach(
+                            s,
+                            crate::harness::WorkerTurnAttachParams {
+                                session_id: p.session_id,
+                                turn_id: p.turn_id,
+                                after_seq: p.after_seq,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(r) => ok_json(req.id, r),
+                        Err(e) => RpcResponse::err(Some(req.id), e),
+                    },
+                    (None, _) => RpcResponse::err(
+                        Some(req.id),
+                        RpcError::from_kind(ErrorKind::UnsupportedMode, "requires framed session"),
+                    ),
+                    (_, Err(e)) => RpcResponse::err(Some(req.id), e),
+                }
+            }
             "agent.turn_cancel" => match parse_params::<AgentTurnCancelParams>(&req.params) {
                 Ok(p) => match self
                     .harness
@@ -3460,7 +3478,10 @@ impl WorkerRuntime {
                     .get("refresh")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                ok_json(req.id, self.harness.profile_list_with_refresh(refresh).await)
+                ok_json(
+                    req.id,
+                    self.harness.profile_list_with_refresh(refresh).await,
+                )
             }
             "agent._worker_active_turns" => ok_json(req.id, self.harness.active_turns_result()),
             "agent._worker_session_fork" => match parse_params(&req.params) {

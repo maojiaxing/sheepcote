@@ -1688,12 +1688,13 @@ pub(super) fn translate_response_with_addresses(
     let result = resp.result.unwrap_or(Value::Null);
     let rewritten: Value = match kind {
         PendingRpcKind::Hello { framed } => {
-            let cloud: HelloResult = serde_json::from_value(result).unwrap_or_else(|_| HelloResult {
-                server_version: env!("CARGO_PKG_VERSION").to_string(),
-                protocol_generation: 1,
-                features: Vec::new(),
-                epoch_id: String::new(),
-            });
+            let cloud: HelloResult =
+                serde_json::from_value(result).unwrap_or_else(|_| HelloResult {
+                    server_version: env!("CARGO_PKG_VERSION").to_string(),
+                    protocol_generation: 1,
+                    features: Vec::new(),
+                    epoch_id: String::new(),
+                });
             let out = HerdrHelloResult {
                 generation: HERDR_PROTOCOL_GENERATION,
                 version: cloud.server_version.clone(),
@@ -3302,6 +3303,9 @@ mod tests {
         )
         .await
         .is_err();
-        assert!(timed_out, "client stream must not receive Cloud system.ping");
+        assert!(
+            timed_out,
+            "client stream must not receive Cloud system.ping"
+        );
     }
 }

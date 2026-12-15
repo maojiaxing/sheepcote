@@ -61,9 +61,9 @@ pub async fn run(config_path: Option<&Path>, args: ConnectArgs) -> Result<()> {
         return run_stdio_bridge(&state_dir).await;
     }
 
-    let cloud_url = args
-        .cloud_url
-        .ok_or_else(|| anyhow!("missing <cloud_url> (e.g. ssh://cloud:2222 or wss://cloud:8443)"))?;
+    let cloud_url = args.cloud_url.ok_or_else(|| {
+        anyhow!("missing <cloud_url> (e.g. ssh://cloud:2222 or wss://cloud:8443)")
+    })?;
     let token = args
         .token
         .ok_or_else(|| anyhow!("missing --token <short_token>"))?;
@@ -220,7 +220,9 @@ pub async fn call_local_ipc_once(
 
 pub async fn run_rpc(config_path: Option<&Path>, args: RpcArgs) -> Result<()> {
     let cfg = load_config(config_path)?;
-    let state_dir = args.state_dir.unwrap_or_else(|| cfg.cloud.state_dir.clone());
+    let state_dir = args
+        .state_dir
+        .unwrap_or_else(|| cfg.cloud.state_dir.clone());
     let params: serde_json::Value = match args.params {
         Some(raw) => serde_json::from_str(&raw).context("invalid JSON params")?,
         None => serde_json::json!({}),

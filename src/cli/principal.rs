@@ -91,7 +91,9 @@ pub enum TokenAction {
 
 pub async fn run_principal(config_path: Option<&Path>, args: PrincipalArgs) -> Result<()> {
     let cfg = load_config(config_path)?;
-    let state_dir = args.state_dir.unwrap_or_else(|| cfg.cloud.state_dir.clone());
+    let state_dir = args
+        .state_dir
+        .unwrap_or_else(|| cfg.cloud.state_dir.clone());
 
     if args.offline {
         let db_path = args
@@ -269,7 +271,9 @@ async fn run_principal_offline(storage: &StorageHandle, action: PrincipalAction)
 
 pub async fn run_token(config_path: Option<&Path>, args: TokenArgs) -> Result<()> {
     let cfg = load_config(config_path)?;
-    let state_dir = args.state_dir.unwrap_or_else(|| cfg.cloud.state_dir.clone());
+    let state_dir = args
+        .state_dir
+        .unwrap_or_else(|| cfg.cloud.state_dir.clone());
 
     match args.action {
         TokenAction::Create {

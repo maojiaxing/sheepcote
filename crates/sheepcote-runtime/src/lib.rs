@@ -6,13 +6,13 @@
 //! - All 8 kernel OpenRPC services (`CloudRuntime` & `WorkerRuntime`)
 
 pub mod audit;
+#[cfg(feature = "cloud")]
+pub mod cloud_relay;
 #[cfg(feature = "worker")]
 pub mod foreground;
 pub mod harness;
 #[cfg(feature = "worker")]
 pub mod holder_client;
-#[cfg(feature = "cloud")]
-pub mod cloud_relay;
 pub mod scheduler;
 pub mod security;
 pub mod services;
@@ -21,15 +21,15 @@ pub mod session;
 pub mod vt;
 
 pub use audit::AuditLogger;
-#[cfg(feature = "worker")]
-pub use harness::manager::HarnessManager;
-#[cfg(feature = "worker")]
-pub use holder_client::{HolderClient, HolderClientEvent, HolderSpawner};
 #[cfg(feature = "cloud")]
 pub use cloud_relay::{
     is_cloud_local_stream_method, is_cross_machine_stream_method, CloudRelay, ConnectedMachine,
     RELAY_RESERVATION_PER_CHANNEL,
 };
+#[cfg(feature = "worker")]
+pub use harness::manager::HarnessManager;
+#[cfg(feature = "worker")]
+pub use holder_client::{HolderClient, HolderClientEvent, HolderSpawner};
 pub use scheduler::{classify_method, ConcurrencyTier, InboundConcurrency, OutboundScheduler};
 #[cfg(feature = "cloud")]
 pub use security::CloudPolicyEngine;

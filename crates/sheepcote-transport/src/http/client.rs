@@ -42,7 +42,9 @@ pub fn is_plain_http_url(cloud_url: &str) -> bool {
 
 /// Whether the URL selects an HTTP-based transport.
 pub fn is_http_url(cloud_url: &str) -> bool {
-    is_plain_http_url(cloud_url) || cloud_url.starts_with("https://") || cloud_url.starts_with("wss://")
+    is_plain_http_url(cloud_url)
+        || cloud_url.starts_with("https://")
+        || cloud_url.starts_with("wss://")
 }
 
 /// Parses an HTTP(S) or WS(S) URL into `(host, port, host_header)`.
@@ -189,8 +191,13 @@ pub async fn post_enroll(
     if is_plain_http_url(cloud_url) && trust_on_first_use {
         return Err(anyhow!("trust on first use requires https:// or wss://"));
     }
-    let (stream, authority, fp) =
-        connect_http(cloud_url, expected_tls_fingerprint, trust_on_first_use, None).await?;
+    let (stream, authority, fp) = connect_http(
+        cloud_url,
+        expected_tls_fingerprint,
+        trust_on_first_use,
+        None,
+    )
+    .await?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
     tokio::spawn(async move {

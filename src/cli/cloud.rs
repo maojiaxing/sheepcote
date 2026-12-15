@@ -114,8 +114,14 @@ pub async fn run(config_path: Option<&Path>, args: CloudArgs) -> Result<()> {
     let cloud_ssh = Arc::clone(&cloud);
     let sd_ssh = shutdown_rx.clone();
     let ssh_task = tokio::spawn(async move {
-        if let Err(e) =
-            serve_ssh(ssh_listener, ssh_host_key, cloud_ssh.clone(), cloud_ssh, sd_ssh).await
+        if let Err(e) = serve_ssh(
+            ssh_listener,
+            ssh_host_key,
+            cloud_ssh.clone(),
+            cloud_ssh,
+            sd_ssh,
+        )
+        .await
         {
             tracing::error!(error = %e, "Cloud SSH server exited with error");
         }
@@ -149,7 +155,8 @@ pub async fn run(config_path: Option<&Path>, args: CloudArgs) -> Result<()> {
         let cloud_herdr = Arc::clone(&cloud);
         let sd_herdr = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            if let Err(e) = serve_herdr(herdr_cfg, cloud_herdr.clone(), cloud_herdr, sd_herdr).await {
+            if let Err(e) = serve_herdr(herdr_cfg, cloud_herdr.clone(), cloud_herdr, sd_herdr).await
+            {
                 tracing::error!(error = %e, "Cloud herdr compat listener exited with error");
             }
         }))

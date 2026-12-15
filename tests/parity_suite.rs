@@ -17,7 +17,8 @@ use sheepcote_proto::methods::{
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcId, RpcRequest};
 use sheepcote_runtime::{
-    spawn_framed_session, CloudRuntime, SessionConfig, SessionHandle, SessionRegistry, WorkerRuntime,
+    spawn_framed_session, CloudRuntime, SessionConfig, SessionHandle, SessionRegistry,
+    WorkerRuntime,
 };
 use sheepcote_transport::http::client::{
     connect_sse, connect_ws_direct, connect_ws_tunnel, get_raw, post_enroll, post_rpc,
@@ -167,7 +168,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         bootstrap_principals: vec![
             BootstrapPrincipal {
                 id: "admin".into(),
-            owner_user_id: None,
+                owner_user_id: None,
                 roles: vec!["admin".into()],
                 pubkey_fingerprints: vec![admin_ssh_fp.clone()],
                 cert_sha256_fingerprints: vec![],
@@ -179,7 +180,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
             },
             BootstrapPrincipal {
                 id: "user-a".into(),
-            owner_user_id: None,
+                owner_user_id: None,
                 roles: vec!["member".into()],
                 pubkey_fingerprints: vec![user_a_ssh_fp.clone()],
                 cert_sha256_fingerprints: vec![],
@@ -191,7 +192,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
             },
             BootstrapPrincipal {
                 id: "user-b".into(),
-            owner_user_id: None,
+                owner_user_id: None,
                 roles: vec!["member".into()],
                 pubkey_fingerprints: vec![user_b_ssh_fp.clone()],
                 cert_sha256_fingerprints: vec![],
@@ -267,7 +268,8 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     let https_url = format!("https://{https_addr}");
 
     // Connect Admin over SSH, User A over SSH, User B over WebSocket
-    let admin_ssh = connect_client_ssh(&ssh_url, "admin", admin_ssh_key.clone(), &cloud_ssh_fp).await;
+    let admin_ssh =
+        connect_client_ssh(&ssh_url, "admin", admin_ssh_key.clone(), &cloud_ssh_fp).await;
     let user_a_ssh =
         connect_client_ssh(&ssh_url, "user-a", user_a_ssh_key.clone(), &cloud_ssh_fp).await;
     let user_b_ws = connect_client_ws(&https_url, user_b_token, &tls.fingerprint_sha256).await;
@@ -1275,7 +1277,8 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         "offline db-dump leaked token_hash!"
     );
     // Also proves the exclusive redb file lock was released on all OSes (flock on Unix, LockFileEx on Windows).
-    sheepcote_storage::compact_database(&db_path).expect("redb lock still held after cloud shutdown");
+    sheepcote_storage::compact_database(&db_path)
+        .expect("redb lock still held after cloud shutdown");
 }
 
 /// Optional cross-OS matrix test (design §31 & `.github/workflows/ci.yml`).

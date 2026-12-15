@@ -301,7 +301,8 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
     );
 
     // Verify global relay cap (`Busy`) + abrupt Client A disconnect RAII cleanup
-    cloud.relay
+    cloud
+        .relay
         .update_global_limit(2 * INITIAL_CHANNEL_CREDIT as u64);
     let c1 = client_a
         .call_rpc(

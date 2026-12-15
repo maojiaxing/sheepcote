@@ -736,7 +736,10 @@ mod tests {
     fn omitted_state_dirs_use_separate_sheepcote_subdirectories() {
         for toml in ["", "[hub]\n[worker]\n", "[cloud]\n[worker]\n"] {
             let cfg = SheepcoteConfig::from_toml_str(toml).unwrap();
-            assert_eq!(cfg.cloud.state_dir, PathBuf::from("./state/sheepcote/cloud"));
+            assert_eq!(
+                cfg.cloud.state_dir,
+                PathBuf::from("./state/sheepcote/cloud")
+            );
             assert_eq!(
                 cfg.worker.state_dir,
                 PathBuf::from("./state/sheepcote/worker")

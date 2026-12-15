@@ -95,7 +95,7 @@ async fn holder_auto_spawn_survives_core_and_cloud_restart_stream_gap_and_tree_k
         let ctx_user = CallContext::new(
             PrincipalRecord {
                 id: "owner-alice".into(),
-            owner_user_id: None,
+                owner_user_id: None,
                 roles: vec!["member".into()],
                 allowed_methods: vec!["*".into()],
                 allowed_machines: vec!["*".into()],

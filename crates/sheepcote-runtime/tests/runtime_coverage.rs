@@ -20,8 +20,8 @@ use sheepcote_proto::methods::{
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcId, RpcRequest, RpcResponse};
 use sheepcote_runtime::{
-    await_stream_barrier, classify_method, spawn_framed_session, AuditLogger, ConcurrencyTier,
-    HolderClient, CloudPolicyEngine, CloudRuntime, OutboundScheduler, SessionConfig, SessionHandle,
+    await_stream_barrier, classify_method, spawn_framed_session, AuditLogger, CloudPolicyEngine,
+    CloudRuntime, ConcurrencyTier, HolderClient, OutboundScheduler, SessionConfig, SessionHandle,
     SessionHandler, SessionRegistry, SnapshotMode, VtActorHandle, WorkerLocalSandbox,
     WorkerRuntime,
 };
@@ -455,7 +455,7 @@ async fn comprehensive_cloud_worker_relay_terminal_fs_inbox_store_security_audit
         bootstrap_principals: vec![
             BootstrapPrincipal {
                 id: "admin".into(),
-            owner_user_id: None,
+                owner_user_id: None,
                 roles: vec!["admin".into()],
                 pubkey_fingerprints: vec!["SHA256:adm".into()],
                 cert_sha256_fingerprints: vec!["DEAD".into()],
@@ -467,7 +467,7 @@ async fn comprehensive_cloud_worker_relay_terminal_fs_inbox_store_security_audit
             },
             BootstrapPrincipal {
                 id: "m1".into(),
-            owner_user_id: None,
+                owner_user_id: None,
                 roles: vec!["member".into()],
                 pubkey_fingerprints: vec!["SHA256:m1".into()],
                 cert_sha256_fingerprints: vec![],
@@ -479,7 +479,7 @@ async fn comprehensive_cloud_worker_relay_terminal_fs_inbox_store_security_audit
             },
             BootstrapPrincipal {
                 id: "node-1".into(),
-            owner_user_id: None,
+                owner_user_id: None,
                 roles: vec!["node".into()],
                 pubkey_fingerprints: vec![],
                 cert_sha256_fingerprints: vec![],
@@ -610,9 +610,17 @@ async fn comprehensive_cloud_worker_relay_terminal_fs_inbox_store_security_audit
         .is_none());
 
     // Authenticator & HealthMetricsSource & EventStreamSource trait coverage
-    assert!(cloud.verify_ssh_pubkey("SHA256:adm").await.unwrap().is_some());
+    assert!(cloud
+        .verify_ssh_pubkey("SHA256:adm")
+        .await
+        .unwrap()
+        .is_some());
     assert!(cloud.verify_mtls_cert("dead").await.unwrap().is_some());
-    assert!(cloud.verify_bearer_token(admin_tok).await.unwrap().is_some());
+    assert!(cloud
+        .verify_bearer_token(admin_tok)
+        .await
+        .unwrap()
+        .is_some());
     assert!(cloud.verify_bearer_token("nope").await.unwrap().is_none());
     let snap = cloud.health_status();
     assert_eq!(snap.role, "standalone");
@@ -1478,7 +1486,7 @@ async fn deep_branch_coverage_pass2() {
             bootstrap_principals: vec![
                 BootstrapPrincipal {
                     id: "admin".into(),
-            owner_user_id: None,
+                    owner_user_id: None,
                     roles: vec!["admin".into()],
                     token_hashes: vec![sha256_hex(b"adm")],
                     allowed_methods: vec!["*".into()],
@@ -1490,7 +1498,7 @@ async fn deep_branch_coverage_pass2() {
                 },
                 BootstrapPrincipal {
                     id: "u1".into(),
-            owner_user_id: None,
+                    owner_user_id: None,
                     roles: vec!["member".into()],
                     token_hashes: vec![sha256_hex(b"u1")],
                     allowed_methods: vec!["*".into()],
@@ -1502,7 +1510,7 @@ async fn deep_branch_coverage_pass2() {
                 },
                 BootstrapPrincipal {
                     id: "u2".into(),
-            owner_user_id: None,
+                    owner_user_id: None,
                     roles: vec!["member".into()],
                     token_hashes: vec![sha256_hex(b"u2")],
                     allowed_methods: vec!["*".into()],
@@ -2179,7 +2187,9 @@ impl TransportDialer for MockRevDialer {
         }
         let (cloud_side, worker_side) =
             InMemoryTransport::pair(TransportKind::SshDirect, TransportKind::SshDirect, 64);
-        self.cloud.accept_session(self.admin.clone(), cloud_side).await;
+        self.cloud
+            .accept_session(self.admin.clone(), cloud_side)
+            .await;
         Ok(worker_side)
     }
 
@@ -2227,7 +2237,7 @@ async fn deep_branch_coverage_pass3() {
             bootstrap_principals: vec![
                 BootstrapPrincipal {
                     id: "admin".into(),
-            owner_user_id: None,
+                    owner_user_id: None,
                     roles: vec!["admin".into()],
                     token_hashes: vec![sha256_hex(b"adm3")],
                     allowed_methods: vec!["*".into()],
@@ -2239,7 +2249,7 @@ async fn deep_branch_coverage_pass3() {
                 },
                 BootstrapPrincipal {
                     id: "u1".into(),
-            owner_user_id: None,
+                    owner_user_id: None,
                     roles: vec!["member".into()],
                     token_hashes: vec![sha256_hex(b"u1_3")],
                     allowed_methods: vec!["*".into()],
@@ -2251,7 +2261,7 @@ async fn deep_branch_coverage_pass3() {
                 },
                 BootstrapPrincipal {
                     id: "u2".into(),
-            owner_user_id: None,
+                    owner_user_id: None,
                     roles: vec!["member".into()],
                     token_hashes: vec![sha256_hex(b"u2_3")],
                     allowed_methods: vec!["*".into()],
@@ -3030,7 +3040,10 @@ async fn libghostty_vt_runtime_acceptance_matrix() {
     });
     cloud.set_dialer(dialer);
 
-    async fn connect_client(cloud: &Arc<CloudRuntime>, features: Vec<FeatureFlag>) -> SessionHandle {
+    async fn connect_client(
+        cloud: &Arc<CloudRuntime>,
+        features: Vec<FeatureFlag>,
+    ) -> SessionHandle {
         let (c_side, h_side) = InMemoryTransport::pair(
             TransportKind::WebSocketDirect,
             TransportKind::WebSocketDirect,

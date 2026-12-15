@@ -141,9 +141,7 @@ impl CloudRelay {
                 if existing_uid != caller_uid {
                     return Err(RpcError::from_kind(
                         ErrorKind::Forbidden,
-                        format!(
-                            "machine `{machine_id}` is already registered to another user"
-                        ),
+                        format!("machine `{machine_id}` is already registered to another user"),
                     ));
                 }
             }
@@ -172,7 +170,10 @@ impl CloudRelay {
                         if p_uid != m_uid {
                             return false;
                         }
-                    } else if policy.check_machine_allowed(principal, &m.machine_id).is_err() {
+                    } else if policy
+                        .check_machine_allowed(principal, &m.machine_id)
+                        .is_err()
+                    {
                         return false;
                     }
                 }
@@ -204,7 +205,7 @@ impl CloudRelay {
             })
             .collect();
         // Deterministic ordering: prefer most recently connected (`conn_id` descending)
-        candidates.sort_by(|a, b| b.conn_id.cmp(&a.conn_id));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.conn_id));
         candidates.first().map(|m| m.machine_id.clone())
     }
 

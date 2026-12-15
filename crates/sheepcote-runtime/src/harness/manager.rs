@@ -326,7 +326,10 @@ impl HarnessManager {
 
     /// Lists configured + auto-discovered profiles, forcing a re-scan when `refresh` is true.
     pub async fn profile_list_with_refresh(&self, refresh: bool) -> AgentProfileListResult {
-        let (configured_harnesses, configured_ids): (Vec<Arc<AcpHarness>>, std::collections::HashSet<String>) = {
+        let (configured_harnesses, configured_ids): (
+            Vec<Arc<AcpHarness>>,
+            std::collections::HashSet<String>,
+        ) = {
             let guard = self.inner.profiles.read().unwrap();
             (
                 guard.values().map(|p| Arc::clone(&p.harness)).collect(),
@@ -377,7 +380,16 @@ impl HarnessManager {
                         limits.agent_max_image_bytes,
                     ));
                     infos.push(info.clone());
-                    new_map.insert(id, (RegisteredProfile { config: cfg, harness }, info));
+                    new_map.insert(
+                        id,
+                        (
+                            RegisteredProfile {
+                                config: cfg,
+                                harness,
+                            },
+                            info,
+                        ),
+                    );
                 }
                 let changed = {
                     let mut guard = self.inner.discovered.write().unwrap();

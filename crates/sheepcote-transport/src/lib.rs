@@ -48,9 +48,17 @@ pub struct NodeTokenFile {
     pub principal_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "hub_ssh_fingerprint")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "hub_ssh_fingerprint"
+    )]
     pub cloud_ssh_fingerprint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "hub_tls_fingerprint")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "hub_tls_fingerprint"
+    )]
     pub cloud_tls_fingerprint: Option<String>,
 }
 
@@ -359,7 +367,9 @@ impl TransportDialer for DefaultTransportDialer {
         #[cfg(not(any(feature = "ssh-client", feature = "server")))]
         {
             let _ = (cmd, args);
-            Err(anyhow::anyhow!("via pipe requires ssh-client or server feature"))
+            Err(anyhow::anyhow!(
+                "via pipe requires ssh-client or server feature"
+            ))
         }
     }
 }

@@ -320,7 +320,14 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
     let cloud_c = Arc::clone(&cloud);
     let sd_rx = shutdown_rx.clone();
     tokio::spawn(async move {
-        let _ = serve_ssh(ssh_listener, cloud_ssh_host_key, cloud_c.clone(), cloud_c, sd_rx).await;
+        let _ = serve_ssh(
+            ssh_listener,
+            cloud_ssh_host_key,
+            cloud_c.clone(),
+            cloud_c,
+            sd_rx,
+        )
+        .await;
     });
 
     // Start Cloud HTTPS/WSS/SSE server
@@ -347,10 +354,14 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
     let https_url = format!("https://{https_addr}");
 
     // ---- Connect Worker 1 via SSH Reverse Tunnel (`SshReverseTunnel`) ----
-    let w_ssh_transport =
-        connect_ssh_tunnel_with_key(&ssh_url, "node", client_ssh_key.clone(), Some(&cloud_ssh_fp))
-            .await
-            .expect("worker ssh reverse tunnel");
+    let w_ssh_transport = connect_ssh_tunnel_with_key(
+        &ssh_url,
+        "node",
+        client_ssh_key.clone(),
+        Some(&cloud_ssh_fp),
+    )
+    .await
+    .expect("worker ssh reverse tunnel");
     let w_ssh_sess = spawn_framed_session(
         admin.clone(),
         w_ssh_transport,
@@ -460,9 +471,14 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
         ("LocalIpc", connect_local_ipc_framed(cloud_dir.path()).await),
         (
             "SshDirect",
-            connect_ssh_direct(&ssh_url, "admin", client_ssh_key.clone(), Some(&cloud_ssh_fp))
-                .await
-                .expect("client SshDirect"),
+            connect_ssh_direct(
+                &ssh_url,
+                "admin",
+                client_ssh_key.clone(),
+                Some(&cloud_ssh_fp),
+            )
+            .await
+            .expect("client SshDirect"),
         ),
         (
             "WebSocketDirect",

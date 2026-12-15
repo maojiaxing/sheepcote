@@ -17,8 +17,8 @@ use sheepcote_proto::methods::{
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError, RpcRequest, RpcResponse};
 use sheepcote_runtime::{
-    await_stream_barrier, is_cross_machine_stream_method, spawn_framed_session, ConnectedMachine,
-    CloudRelay, SessionConfig, SessionHandle, SessionHandler, SessionRegistry,
+    await_stream_barrier, is_cross_machine_stream_method, spawn_framed_session, CloudRelay,
+    ConnectedMachine, SessionConfig, SessionHandle, SessionHandler, SessionRegistry,
     STREAM_BARRIER_TIMEOUT,
 };
 use std::collections::HashMap;

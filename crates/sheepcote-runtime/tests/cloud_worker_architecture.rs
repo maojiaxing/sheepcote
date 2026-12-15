@@ -5,7 +5,9 @@
 
 use serde_json::json;
 use sheepcote_core::config::{BootstrapPrincipal, CloudConfig, WorkerConfig};
-use sheepcote_core::ports::{CallContext, InMemoryTransport, PrincipalRecord, RpcDispatcher, SessionAcceptor, TransportKind};
+use sheepcote_core::ports::{
+    CallContext, InMemoryTransport, PrincipalRecord, RpcDispatcher, SessionAcceptor, TransportKind,
+};
 use sheepcote_proto::methods::{
     AgentAccessLevel, AgentHarnessCapabilities, AgentProfileInfo, AgentProfileSource,
     AgentSessionListResult, AgentSessionRecord, AgentSessionState, EventPayload, EventsPollResult,
@@ -14,7 +16,9 @@ use sheepcote_proto::methods::{
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcId, RpcRequest};
 use sheepcote_runtime::harness::acp::presets::discover_acp_profiles;
-use sheepcote_runtime::{spawn_framed_session, CloudRuntime, SessionConfig, SessionHandler, WorkerRuntime};
+use sheepcote_runtime::{
+    spawn_framed_session, CloudRuntime, SessionConfig, SessionHandler, WorkerRuntime,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -43,9 +47,16 @@ async fn worker_offline_local_agent_facade_and_event_ring_poll() {
 
     // 1. Offline `agent.profile_list` works directly on WorkerRuntime without Cloud
     let resp = worker
-        .dispatch(&ctx, RpcRequest::new(RpcId::Number(1), "agent.profile_list", json!({})))
+        .dispatch(
+            &ctx,
+            RpcRequest::new(RpcId::Number(1), "agent.profile_list", json!({})),
+        )
         .await;
-    assert!(resp.error.is_none(), "profile_list failed: {:?}", resp.error);
+    assert!(
+        resp.error.is_none(),
+        "profile_list failed: {:?}",
+        resp.error
+    );
 
     // 2. Offline `agent.session_open` / `session_get` / `session_list`
     let open_resp = worker
@@ -58,13 +69,20 @@ async fn worker_offline_local_agent_facade_and_event_ring_poll() {
             ),
         )
         .await;
-    assert!(open_resp.error.is_none(), "session_open failed: {:?}", open_resp.error);
+    assert!(
+        open_resp.error.is_none(),
+        "session_open failed: {:?}",
+        open_resp.error
+    );
     let opened: AgentSessionRecord = serde_json::from_value(open_resp.result.unwrap()).unwrap();
     assert_eq!(opened.machine_id, "m_offline_1");
     assert_eq!(opened.state, AgentSessionState::Active);
 
     let list_resp = worker
-        .dispatch(&ctx, RpcRequest::new(RpcId::Number(3), "agent.session_list", json!({})))
+        .dispatch(
+            &ctx,
+            RpcRequest::new(RpcId::Number(3), "agent.session_list", json!({})),
+        )
         .await;
     let listed: AgentSessionListResult = serde_json::from_value(list_resp.result.unwrap()).unwrap();
     assert_eq!(listed.items.len(), 1);
@@ -72,7 +90,10 @@ async fn worker_offline_local_agent_facade_and_event_ring_poll() {
 
     // 3. `events.poll` returns valid cursor and `ResyncRequired` on mismatched epoch
     let tail_resp = worker
-        .dispatch(&ctx, RpcRequest::new(RpcId::Number(4), "events.poll", json!({})))
+        .dispatch(
+            &ctx,
+            RpcRequest::new(RpcId::Number(4), "events.poll", json!({})),
+        )
         .await;
     let tail: EventsPollResult = serde_json::from_value(tail_resp.result.unwrap()).unwrap();
     assert!(tail.events.is_empty());
@@ -111,12 +132,19 @@ async fn agent_discovery_finds_extra_dir_binary_and_respects_configured_preceden
     std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // 1. Discovers pi-acp from extra_dirs even with empty PATH
-    let found = discover_acp_profiles(&HashSet::new(), Some(""), &[bin_dir.clone()]).await;
-    let pi = found.iter().find(|(id, _, _)| id == "pi").expect("pi should be discovered");
+    let found =
+        discover_acp_profiles(&HashSet::new(), Some(""), std::slice::from_ref(&bin_dir)).await;
+    let pi = found
+        .iter()
+        .find(|(id, _, _)| id == "pi")
+        .expect("pi should be discovered");
     assert_eq!(pi.2.source, AgentProfileSource::AutoDiscovered);
     assert_eq!(pi.2.version.as_deref(), Some("pi-acp 1.2.3"));
     assert_eq!(pi.1.max_access, AgentAccessLevel::Workspace);
-    assert!(pi.1.inbox_bridge.is_none(), "auto-discovered agents must never auto-enable inbox_bridge");
+    assert!(
+        pi.1.inbox_bridge.is_none(),
+        "auto-discovered agents must never auto-enable inbox_bridge"
+    );
 
     // 2. Configured profile ID takes precedence (skipped from auto-discovery)
     let mut configured = HashSet::new();
@@ -128,18 +156,19 @@ async fn agent_discovery_finds_extra_dir_binary_and_respects_configured_preceden
 #[tokio::test]
 async fn cloud_adopt_cross_device_isolation_anti_hijack_and_machine_selector() {
     let dir = tempfile::tempdir().unwrap();
-    let mk_principal = |id: &str, owner: &str, role: &str, machines: Vec<String>| BootstrapPrincipal {
-        id: id.into(),
-        owner_user_id: Some(owner.into()),
-        roles: vec![role.into()],
-        pubkey_fingerprints: vec![],
-        cert_sha256_fingerprints: vec![],
-        token_hashes: vec![],
-        allowed_methods: vec!["*".into()],
-        allowed_namespaces: BTreeMap::new(),
-        allowed_machines: machines,
-        allowed_agent_profiles: None,
-    };
+    let mk_principal =
+        |id: &str, owner: &str, role: &str, machines: Vec<String>| BootstrapPrincipal {
+            id: id.into(),
+            owner_user_id: Some(owner.into()),
+            roles: vec![role.into()],
+            pubkey_fingerprints: vec![],
+            cert_sha256_fingerprints: vec![],
+            token_hashes: vec![],
+            allowed_methods: vec!["*".into()],
+            allowed_namespaces: BTreeMap::new(),
+            allowed_machines: machines,
+            allowed_agent_profiles: None,
+        };
 
     let alice_dev = mk_principal("dev_alice", "usr_alice", "node", vec!["m_alice_mac".into()]);
     let alice_web = mk_principal("web_alice", "usr_alice", "member", vec!["*".into()]);
@@ -169,7 +198,9 @@ async fn cloud_adopt_cross_device_isolation_anti_hijack_and_machine_selector() {
         TransportKind::WebSocketReverseTunnel,
         64,
     );
-    cloud.accept_session(PrincipalRecord::from(alice_dev.clone()), cloud_side_a).await;
+    cloud
+        .accept_session(PrincipalRecord::from(alice_dev.clone()), cloud_side_a)
+        .await;
     let dev_a_sess = spawn_framed_session(
         PrincipalRecord::from(alice_dev.clone()),
         dev_side_a,
@@ -223,8 +254,13 @@ async fn cloud_adopt_cross_device_isolation_anti_hijack_and_machine_selector() {
         )
         .await
         .unwrap();
-    assert!(reg_resp.error.is_none(), "register_tunnel failed: {:?}", reg_resp.error);
-    let reg: MachineRegisterTunnelResult = serde_json::from_value(reg_resp.result.unwrap()).unwrap();
+    assert!(
+        reg_resp.error.is_none(),
+        "register_tunnel failed: {:?}",
+        reg_resp.error
+    );
+    let reg: MachineRegisterTunnelResult =
+        serde_json::from_value(reg_resp.result.unwrap()).unwrap();
     assert!(reg.registered);
     assert_eq!(reg.adopted_terminal_ids, vec!["term_offline_1"]);
     assert_eq!(reg.adopted_session_ids, vec!["as_offline_1"]);
@@ -235,7 +271,9 @@ async fn cloud_adopt_cross_device_isolation_anti_hijack_and_machine_selector() {
         TransportKind::WebSocketReverseTunnel,
         64,
     );
-    cloud.accept_session(PrincipalRecord::from(bob_dev.clone()), cloud_side_b).await;
+    cloud
+        .accept_session(PrincipalRecord::from(bob_dev.clone()), cloud_side_b)
+        .await;
     let dev_b_sess = spawn_framed_session(
         PrincipalRecord::from(bob_dev.clone()),
         dev_side_b,
@@ -261,9 +299,13 @@ async fn cloud_adopt_cross_device_isolation_anti_hijack_and_machine_selector() {
     );
 
     // 2. Cross-device same-user access: Alice's browser sees Alice's adopted session & machine
-    let alice_web_ctx = CallContext::new(PrincipalRecord::from(alice_web), TransportKind::HttpRpc, 10);
+    let alice_web_ctx =
+        CallContext::new(PrincipalRecord::from(alice_web), TransportKind::HttpRpc, 10);
     let alice_sessions_resp = cloud
-        .dispatch(&alice_web_ctx, RpcRequest::new(RpcId::Number(1), "agent.session_list", json!({})))
+        .dispatch(
+            &alice_web_ctx,
+            RpcRequest::new(RpcId::Number(1), "agent.session_list", json!({})),
+        )
         .await;
     let alice_sessions: AgentSessionListResult =
         serde_json::from_value(alice_sessions_resp.result.unwrap()).unwrap();
@@ -273,14 +315,20 @@ async fn cloud_adopt_cross_device_isolation_anti_hijack_and_machine_selector() {
     // 3. Cross-tenant isolation: Bob's browser sees NEITHER Alice's adopted session NOR Alice's machine
     let bob_web_ctx = CallContext::new(PrincipalRecord::from(bob_web), TransportKind::HttpRpc, 11);
     let bob_sessions_resp = cloud
-        .dispatch(&bob_web_ctx, RpcRequest::new(RpcId::Number(2), "agent.session_list", json!({})))
+        .dispatch(
+            &bob_web_ctx,
+            RpcRequest::new(RpcId::Number(2), "agent.session_list", json!({})),
+        )
         .await;
     let bob_sessions: AgentSessionListResult =
         serde_json::from_value(bob_sessions_resp.result.unwrap()).unwrap();
     assert!(bob_sessions.items.is_empty());
 
     let bob_machines_resp = cloud
-        .dispatch(&bob_web_ctx, RpcRequest::new(RpcId::Number(3), "machine.list", json!({})))
+        .dispatch(
+            &bob_web_ctx,
+            RpcRequest::new(RpcId::Number(3), "machine.list", json!({})),
+        )
         .await;
     let bob_machines: MachineListResult =
         serde_json::from_value(bob_machines_resp.result.unwrap()).unwrap();
@@ -306,7 +354,11 @@ async fn cloud_adopt_cross_device_isolation_anti_hijack_and_machine_selector() {
             ),
         )
         .await;
-    assert!(sel_resp.error.is_none(), "selector session_open failed: {:?}", sel_resp.error);
+    assert!(
+        sel_resp.error.is_none(),
+        "selector session_open failed: {:?}",
+        sel_resp.error
+    );
     let opened: AgentSessionRecord = serde_json::from_value(sel_resp.result.unwrap()).unwrap();
     assert_eq!(opened.machine_id, "m_alice_mac");
 

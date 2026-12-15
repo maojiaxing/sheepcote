@@ -962,7 +962,7 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
         bootstrap_principals: vec![
             BootstrapPrincipal {
                 id: "admin".into(),
-            owner_user_id: None,
+                owner_user_id: None,
                 roles: vec!["admin".into()],
                 pubkey_fingerprints: vec![],
                 cert_sha256_fingerprints: vec![],
@@ -974,7 +974,7 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
             },
             BootstrapPrincipal {
                 id: "alice".into(),
-            owner_user_id: None,
+                owner_user_id: None,
                 roles: vec!["member".into()],
                 pubkey_fingerprints: vec![],
                 cert_sha256_fingerprints: vec![],
@@ -986,7 +986,7 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
             },
             BootstrapPrincipal {
                 id: "bob".into(),
-            owner_user_id: None,
+                owner_user_id: None,
                 roles: vec!["member".into()],
                 pubkey_fingerprints: vec![],
                 cert_sha256_fingerprints: vec![],
@@ -998,7 +998,7 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
             },
             BootstrapPrincipal {
                 id: "node-1".into(),
-            owner_user_id: None,
+                owner_user_id: None,
                 roles: vec!["node".into()],
                 pubkey_fingerprints: vec![],
                 cert_sha256_fingerprints: vec![],
@@ -1527,9 +1527,11 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
     );
 
     // 7) Worker reconnect reconciliation: brief disconnect preserves live turn, restart clears stale turn
-    cloud.agents
+    cloud
+        .agents
         .record_turn_started("local", &sess_rec.session_id, "agt_live");
-    cloud.agents
+    cloud
+        .agents
         .reconcile_machine_active_turns("local", &["agt_live".into()]);
     let check_live = cloud
         .agents

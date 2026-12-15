@@ -1,8 +1,6 @@
 //! `events` namespace RPC contracts, `(epoch_id, seq)` cursor, and 9-variant `EventPayload`.
 
-use crate::methods::agent::{
-    AgentPresence, AgentProfileInfo, AgentSessionState, AgentTurnState,
-};
+use crate::methods::agent::{AgentPresence, AgentProfileInfo, AgentSessionState, AgentTurnState};
 use crate::methods::inbox::InboxState;
 use crate::methods::terminal::{TerminalForeground, TerminalStatus};
 use schemars::JsonSchema;

@@ -604,8 +604,7 @@ impl Harness for AcpHarness {
         AgentProfileInfo {
             profile_id: self.profile_id.clone(),
             kind: HarnessKind::Acp.as_str().to_string(),
-            display_name: preset_display_name(self.profile.preset.as_deref())
-                .map(str::to_string),
+            display_name: preset_display_name(self.profile.preset.as_deref()).map(str::to_string),
             preset: self.profile.preset.clone(),
             source: AgentProfileSource::Configured,
             auth_status: probe_preset_auth_status(self.profile.preset.as_deref()),
