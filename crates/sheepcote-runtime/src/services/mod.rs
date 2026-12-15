@@ -1,13 +1,19 @@
 //! All 8 kernel OpenRPC namespace services and unified `HubRuntime` / `WorkerRuntime` routers.
 
+#[cfg(feature = "cloud")]
 pub mod agent;
+#[cfg(feature = "cloud")]
 pub mod events;
+#[cfg(feature = "worker")]
 pub mod filesystem;
+#[cfg(feature = "cloud")]
 pub mod inbox;
 pub mod machine;
 pub mod router;
+#[cfg(feature = "cloud")]
 pub mod store;
 pub mod system;
+#[cfg(feature = "worker")]
 pub mod terminal;
 
 use base64::Engine;

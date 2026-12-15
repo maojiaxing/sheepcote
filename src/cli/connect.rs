@@ -220,7 +220,7 @@ pub async fn call_local_ipc_once(
 
 pub async fn run_rpc(config_path: Option<&Path>, args: RpcArgs) -> Result<()> {
     let cfg = load_config(config_path)?;
-    let state_dir = args.state_dir.unwrap_or_else(|| cfg.hub.state_dir.clone());
+    let state_dir = args.state_dir.unwrap_or_else(|| cfg.cloud.state_dir.clone());
     let params: serde_json::Value = match args.params {
         Some(raw) => serde_json::from_str(&raw).context("invalid JSON params")?,
         None => serde_json::json!({}),

@@ -2,8 +2,10 @@
 //!
 //! Strictly depends only on `sheepcote-proto` and `sheepcote-core`.
 
+#[cfg(feature = "server")]
 pub mod herdr;
 pub mod http;
+#[cfg(any(feature = "ssh-client", feature = "server"))]
 pub mod ssh;
 
 use anyhow::{Context, Result};
@@ -298,9 +300,11 @@ async fn handle_local_ipc_connection(
 }
 
 /// Default `TransportDialer` dispatching outbound SSH/WSS reverse tunnels and `--via` pipes.
+#[cfg(any(feature = "websocket-client", feature = "ssh-client"))]
 #[derive(Debug, Default, Clone)]
 pub struct DefaultTransportDialer;
 
+#[cfg(any(feature = "websocket-client", feature = "ssh-client"))]
 #[async_trait]
 impl TransportDialer for DefaultTransportDialer {
     async fn dial_reverse_tunnel(&self, cfg: &WorkerConfig) -> Result<Box<dyn SessionTransport>> {
@@ -311,33 +315,35 @@ impl TransportDialer for DefaultTransportDialer {
             .with_context(|| format!("failed reading {}", token_path.display()))?;
         let tok: NodeTokenFile = serde_json::from_str(&raw)?;
 
+        #[cfg(feature = "ssh-client")]
         if tok.hub_url.starts_with("ssh://") {
             let key_path = cfg.state_dir.join("node_identity.key");
-            ssh::client::connect_ssh_tunnel(
+            return ssh::client::connect_ssh_tunnel(
                 &tok.hub_url,
                 &tok.principal_id,
                 &key_path,
                 tok.hub_ssh_fingerprint.as_deref(),
             )
-            .await
-        } else if http::client::is_http_url(&tok.hub_url) {
+            .await;
+        }
+        #[cfg(feature = "websocket-client")]
+        if http::client::is_http_url(&tok.hub_url) {
             let bearer = tok
                 .bearer_token
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("missing bearer_token in node_token.json"))?;
-            http::client::connect_ws_tunnel(
+            return http::client::connect_ws_tunnel(
                 &tok.hub_url,
                 &tok.machine_id,
                 bearer,
                 tok.hub_tls_fingerprint.as_deref(),
             )
-            .await
-        } else {
-            Err(anyhow::anyhow!(
-                "unsupported hub_url scheme: {}",
-                tok.hub_url
-            ))
+            .await;
         }
+        Err(anyhow::anyhow!(
+            "unsupported hub_url scheme: {}",
+            tok.hub_url
+        ))
     }
 
     async fn spawn_via_pipe(
@@ -345,6 +351,14 @@ impl TransportDialer for DefaultTransportDialer {
         cmd: &str,
         args: &[String],
     ) -> Result<Box<dyn SessionTransport>> {
-        ssh::via::spawn_via_pipe(cmd, args).await
+        #[cfg(any(feature = "ssh-client", feature = "server"))]
+        {
+            ssh::via::spawn_via_pipe(cmd, args).await
+        }
+        #[cfg(not(any(feature = "ssh-client", feature = "server")))]
+        {
+            let _ = (cmd, args);
+            Err(anyhow::anyhow!("via pipe requires ssh-client or server feature"))
+        }
     }
 }

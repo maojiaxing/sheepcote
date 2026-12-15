@@ -2,6 +2,7 @@
 //! per-session lock, retention-window idempotency dedup, global concurrency cap, `TurnEventLog`
 //! global budget eviction, and reconnectable takeover `stream_pump` for `agent._worker_turn_attach`.
 
+use crate::harness::acp::presets::{discover_acp_profiles, gui_extra_search_dirs};
 use crate::harness::acp::AcpHarness;
 use crate::harness::event_log::{
     BudgetDeltaCallback, TurnEventLog, TurnEventLogSink, DEFAULT_MAX_LOG_ENTRIES,
@@ -20,10 +21,10 @@ use crate::session::SessionHandle;
 use sheepcote_core::config::{AgentProfileConfig, WorkerConfig};
 use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind};
 use sheepcote_proto::methods::{
-    AgentAccessLevel, AgentProfileListResult, AgentPromptBlock, AgentSessionCloseResult,
-    AgentTurnAttachResult, AgentTurnCancelResult, AgentTurnClientFrame, AgentTurnStartResult,
-    AgentTurnState, AgentTurnStreamEnvelope, AgentTurnStreamEvent, ApprovalMode, McpServerSpec,
-    WorkerEvent,
+    AgentAccessLevel, AgentProfileInfo, AgentProfileListResult, AgentPromptBlock,
+    AgentSessionCloseResult, AgentTurnAttachResult, AgentTurnCancelResult, AgentTurnClientFrame,
+    AgentTurnStartResult, AgentTurnState, AgentTurnStreamEnvelope, AgentTurnStreamEvent,
+    ApprovalMode, McpServerSpec, WorkerEvent,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use std::collections::{BTreeMap, HashMap};
@@ -120,11 +121,20 @@ impl RuntimeLimits {
     }
 }
 
+/// TTL for cached local Agent auto-discovery results.
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct DiscoveryCache {
+    checked_at: Instant,
+    profiles: BTreeMap<String, (RegisteredProfile, AgentProfileInfo)>,
+}
+
 struct ManagerInner {
     machine_id: String,
     sandbox: Arc<RwLock<WorkerLocalSandbox>>,
     limits: RwLock<RuntimeLimits>,
     profiles: RwLock<BTreeMap<String, RegisteredProfile>>,
+    discovered: RwLock<Option<DiscoveryCache>>,
     /// Retired harnesses kept only until shutdown/drop so we can force-kill if needed.
     retired_harnesses: Mutex<Vec<Arc<AcpHarness>>>,
     concurrency_sem: RwLock<Arc<Semaphore>>,
@@ -159,6 +169,7 @@ impl HarnessManager {
                 sandbox,
                 limits: RwLock::new(limits),
                 profiles: RwLock::new(profiles),
+                discovered: RwLock::new(None),
                 retired_harnesses: Mutex::new(Vec::new()),
                 concurrency_sem: RwLock::new(sem),
                 session_locks: Mutex::new(HashMap::new()),
@@ -260,6 +271,11 @@ impl HarnessManager {
         for p in self.inner.profiles.read().unwrap().values() {
             p.harness.force_kill_all_sync();
         }
+        if let Some(ref disc) = *self.inner.discovered.read().unwrap() {
+            for (p, _) in disc.profiles.values() {
+                p.harness.force_kill_all_sync();
+            }
+        }
         for h in self.inner.retired_harnesses.lock().unwrap().drain(..) {
             h.force_kill_all_sync();
         }
@@ -295,20 +311,99 @@ impl HarnessManager {
         }
     }
 
-    /// Lists configured profiles with lightweight TTL-cached probes (`agent._worker_profile_list`).
+    /// Triggers an asynchronous background discovery pass (non-blocking for cold start).
+    pub fn spawn_background_discovery(&self) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let _ = mgr.profile_list_with_refresh(true).await;
+        });
+    }
+
+    /// Lists configured + auto-discovered profiles with TTL-cached probes (`agent._worker_profile_list`).
     pub async fn profile_list(&self) -> AgentProfileListResult {
-        let harnesses: Vec<Arc<AcpHarness>> = self
-            .inner
-            .profiles
-            .read()
-            .unwrap()
-            .values()
-            .map(|p| Arc::clone(&p.harness))
-            .collect();
-        let mut items = Vec::with_capacity(harnesses.len());
-        for h in harnesses {
+        self.profile_list_with_refresh(false).await
+    }
+
+    /// Lists configured + auto-discovered profiles, forcing a re-scan when `refresh` is true.
+    pub async fn profile_list_with_refresh(&self, refresh: bool) -> AgentProfileListResult {
+        let (configured_harnesses, configured_ids): (Vec<Arc<AcpHarness>>, std::collections::HashSet<String>) = {
+            let guard = self.inner.profiles.read().unwrap();
+            (
+                guard.values().map(|p| Arc::clone(&p.harness)).collect(),
+                guard.keys().cloned().collect(),
+            )
+        };
+        let mut items = Vec::with_capacity(configured_harnesses.len());
+        for h in configured_harnesses {
             items.push(h.probe().await);
         }
+
+        // Check cached auto-discovered profiles unless refresh requested or TTL expired
+        let cached_infos: Option<Vec<AgentProfileInfo>> = if !refresh {
+            let guard = self.inner.discovered.read().unwrap();
+            guard.as_ref().and_then(|c| {
+                if c.checked_at.elapsed() < DISCOVERY_CACHE_TTL {
+                    Some(
+                        c.profiles
+                            .iter()
+                            .filter(|(id, _)| !configured_ids.contains(*id))
+                            .map(|(_, (_, info))| info.clone())
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let discovered_infos = match cached_infos {
+            Some(v) => v,
+            None => {
+                let extra_dirs = gui_extra_search_dirs();
+                let found = discover_acp_profiles(&configured_ids, None, &extra_dirs).await;
+                let limits = self.inner.limits.read().unwrap().clone();
+                let mut new_map: BTreeMap<String, (RegisteredProfile, AgentProfileInfo)> =
+                    BTreeMap::new();
+                let mut infos = Vec::with_capacity(found.len());
+                for (id, cfg, info) in found {
+                    let idle = cfg.idle_timeout_s.unwrap_or(limits.agent_idle_timeout_s);
+                    let harness = Arc::new(AcpHarness::new(
+                        id.clone(),
+                        cfg.clone(),
+                        idle,
+                        limits.agent_cancel_grace_s,
+                        limits.agent_max_image_bytes,
+                    ));
+                    infos.push(info.clone());
+                    new_map.insert(id, (RegisteredProfile { config: cfg, harness }, info));
+                }
+                let changed = {
+                    let mut guard = self.inner.discovered.write().unwrap();
+                    let prev_infos: Vec<AgentProfileInfo> = guard
+                        .as_ref()
+                        .map(|c| c.profiles.values().map(|(_, i)| i.clone()).collect())
+                        .unwrap_or_default();
+                    let is_changed = prev_infos != infos;
+                    *guard = Some(DiscoveryCache {
+                        checked_at: Instant::now(),
+                        profiles: new_map,
+                    });
+                    is_changed
+                };
+                if changed {
+                    let mut all_items = items.clone();
+                    all_items.extend(infos.iter().cloned());
+                    self.emit_worker_event(WorkerEvent::AgentProfilesChanged {
+                        profiles: all_items,
+                    });
+                }
+                infos
+            }
+        };
+
+        items.extend(discovered_infos);
         AgentProfileListResult {
             machine_id: self.inner.machine_id.clone(),
             items,
@@ -341,14 +436,18 @@ impl HarnessManager {
         &self,
         profile_id: &str,
     ) -> Result<(AgentProfileConfig, Arc<AcpHarness>), RpcError> {
-        let profiles = self.inner.profiles.read().unwrap();
-        let Some(p) = profiles.get(profile_id) else {
-            return Err(RpcError::from_kind(
-                ErrorKind::NotFound,
-                format!("agent profile `{profile_id}` is not configured on this worker"),
-            ));
-        };
-        Ok((p.config.clone(), Arc::clone(&p.harness)))
+        if let Some(p) = self.inner.profiles.read().unwrap().get(profile_id) {
+            return Ok((p.config.clone(), Arc::clone(&p.harness)));
+        }
+        if let Some(ref disc) = *self.inner.discovered.read().unwrap() {
+            if let Some((p, _)) = disc.profiles.get(profile_id) {
+                return Ok((p.config.clone(), Arc::clone(&p.harness)));
+            }
+        }
+        Err(RpcError::from_kind(
+            ErrorKind::NotFound,
+            format!("agent profile `{profile_id}` is not configured or discovered on this worker"),
+        ))
     }
 
     fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {

@@ -69,6 +69,7 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
             rpc_rate_limit_per_principal_min: 5000, // allow high-frequency Client B probe loop
             bootstrap_principals: vec![BootstrapPrincipal {
                 id: "admin".into(),
+                owner_user_id: None,
                 roles: vec!["admin".into()],
                 pubkey_fingerprints: vec![client_ssh_fp],
                 cert_sha256_fingerprints: vec![],

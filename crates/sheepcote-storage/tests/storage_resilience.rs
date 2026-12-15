@@ -424,6 +424,7 @@ async fn migration_backup_downgrade_refusal_compact_and_redacted_readonly_dump()
             .execute(StorageCommand::UpsertPrincipal {
                 record: PrincipalRecord {
                     id: "admin-1".into(),
+                    owner_user_id: None,
                     roles: vec!["admin".into()],
                     pubkey_fingerprints: vec!["SHA256:testfp".into()],
                     cert_sha256_fingerprints: vec![],
@@ -507,6 +508,7 @@ async fn agent_sessions_v1_to_v2_migration_crud_guards_and_retention_purge() {
     let sess = AgentSessionRecord {
         session_id: "ags_01".into(),
         owner_principal_id: "alice".into(),
+        owner_user_id: None,
         machine_id: "node-a".into(),
         profile_id: "pi".into(),
         bound_agent_id: None,

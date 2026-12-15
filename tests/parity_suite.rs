@@ -167,6 +167,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         bootstrap_principals: vec![
             BootstrapPrincipal {
                 id: "admin".into(),
+            owner_user_id: None,
                 roles: vec!["admin".into()],
                 pubkey_fingerprints: vec![admin_ssh_fp.clone()],
                 cert_sha256_fingerprints: vec![],
@@ -178,6 +179,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
             },
             BootstrapPrincipal {
                 id: "user-a".into(),
+            owner_user_id: None,
                 roles: vec!["member".into()],
                 pubkey_fingerprints: vec![user_a_ssh_fp.clone()],
                 cert_sha256_fingerprints: vec![],
@@ -189,6 +191,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
             },
             BootstrapPrincipal {
                 id: "user-b".into(),
+            owner_user_id: None,
                 roles: vec!["member".into()],
                 pubkey_fingerprints: vec![user_b_ssh_fp.clone()],
                 cert_sha256_fingerprints: vec![],

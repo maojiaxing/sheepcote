@@ -34,51 +34,51 @@ pub struct HubArgs {
 pub async fn run(config_path: Option<&Path>, args: HubArgs) -> Result<()> {
     let mut cfg = load_config(config_path)?;
     if args.with_local_worker {
-        cfg.hub.role = HubRole::Standalone;
+        cfg.cloud.role = HubRole::Standalone;
     }
     if let Some(sd) = args.state_dir {
-        cfg.hub.state_dir = sd;
+        cfg.cloud.state_dir = sd;
     }
     if let Some(ssh) = args.ssh_listen {
-        cfg.hub.ssh_listen = ssh;
+        cfg.cloud.ssh_listen = ssh;
     }
     if let Some(http) = args.http_listen {
-        cfg.hub.http_listen = http;
+        cfg.cloud.http_listen = http;
     }
 
-    cfg.hub.validate()?;
+    cfg.cloud.validate()?;
     let tls_cfg = cfg
-        .hub
+        .cloud
         .tls_cert
         .as_deref()
-        .zip(cfg.hub.tls_key.as_deref())
-        .map(|(cert, key)| build_tls_server_config(cert, key, cfg.hub.mtls_ca.as_deref()))
+        .zip(cfg.cloud.tls_key.as_deref())
+        .map(|(cert, key)| build_tls_server_config(cert, key, cfg.cloud.mtls_ca.as_deref()))
         .transpose()?;
     let http_scheme = if tls_cfg.is_some() { "https" } else { "http" };
-    let http_listener = TcpListener::bind(&cfg.hub.http_listen)
+    let http_listener = TcpListener::bind(&cfg.cloud.http_listen)
         .await
         .with_context(|| {
             format!(
                 "failed binding {http_scheme} listen address {}",
-                cfg.hub.http_listen
+                cfg.cloud.http_listen
             )
         })?;
     let http_addr = http_listener.local_addr()?;
     if tls_cfg.is_none() {
-        if !http_addr.ip().is_loopback() && !cfg.hub.allow_insecure_http {
+        if !http_addr.ip().is_loopback() && !cfg.cloud.allow_insecure_http {
             return Err(anyhow!(
-                "refusing plaintext HTTP/WS on {http_addr}; configure TLS or set hub.allow_insecure_http = true"
+                "refusing plaintext HTTP/WebSocket on {http_addr}; configure TLS or set cloud.allow_insecure_http = true"
             ));
         }
-        tracing::warn!(address = %http_addr, "HTTP/WS is unencrypted; bearer tokens and traffic are sent in plaintext");
+        tracing::warn!(address = %http_addr, "HTTP/WebSocket is unencrypted; bearer tokens and traffic are sent in plaintext");
     }
-    let ssh_host_key = load_or_generate_host_key(&cfg.hub.ssh_host_key)?;
+    let ssh_host_key = load_or_generate_host_key(&cfg.cloud.ssh_host_key)?;
     let ssh_fp = host_key_fingerprint(&ssh_host_key);
 
     let dialer: Arc<dyn sheepcote_core::ports::TransportDialer> = Arc::new(DefaultTransportDialer);
-    let hub = HubRuntime::start(cfg.hub.clone(), Some(dialer), None).await?;
+    let hub = HubRuntime::start(cfg.cloud.clone(), Some(dialer), None).await?;
 
-    let local_worker = if cfg.hub.role == HubRole::Standalone {
+    let local_worker = if cfg.cloud.role == HubRole::Standalone {
         let w = WorkerRuntime::new("local".to_string(), cfg.worker.clone(), None, None)?;
         let _ = w.terminals.reconcile_existing_holder().await;
         hub.attach_local_worker(Arc::clone(&w));
@@ -98,30 +98,30 @@ pub async fn run(config_path: Option<&Path>, args: HubArgs) -> Result<()> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     // 1. LocalIpc OpenRPC listener
-    let ipc_dir = cfg.hub.state_dir.clone();
+    let ipc_dir = cfg.cloud.state_dir.clone();
     let hub_ipc = Arc::clone(&hub);
     let sd_ipc = shutdown_rx.clone();
     let ipc_task = tokio::spawn(async move {
         if let Err(e) = serve_local_ipc(&ipc_dir, hub_ipc.clone(), hub_ipc, sd_ipc).await {
-            tracing::error!(error = %e, "Hub LocalIpc exited with error");
+            tracing::error!(error = %e, "Cloud LocalIpc exited with error");
         }
     });
 
     // 2. Embedded russh SSH listener
-    let ssh_listener = TcpListener::bind(&cfg.hub.ssh_listen)
+    let ssh_listener = TcpListener::bind(&cfg.cloud.ssh_listen)
         .await
-        .with_context(|| format!("failed binding SSH listen address {}", cfg.hub.ssh_listen))?;
+        .with_context(|| format!("failed binding SSH listen address {}", cfg.cloud.ssh_listen))?;
     let hub_ssh = Arc::clone(&hub);
     let sd_ssh = shutdown_rx.clone();
     let ssh_task = tokio::spawn(async move {
         if let Err(e) =
             serve_ssh(ssh_listener, ssh_host_key, hub_ssh.clone(), hub_ssh, sd_ssh).await
         {
-            tracing::error!(error = %e, "Hub SSH server exited with error");
+            tracing::error!(error = %e, "Cloud SSH server exited with error");
         }
     });
 
-    // 3. Embedded axum HTTP/WS or HTTPS/WSS listener
+    // 3. Embedded axum HTTP/WebSocket or HTTPS/WebSocket listener
     let http_state = HttpAppState {
         dispatcher: hub.clone(),
         acceptor: hub.clone(),
@@ -132,20 +132,20 @@ pub async fn run(config_path: Option<&Path>, args: HubArgs) -> Result<()> {
     let sd_http = shutdown_rx.clone();
     let http_task = tokio::spawn(async move {
         if let Err(e) = serve_http(http_listener, tls_cfg, http_state, sd_http).await {
-            tracing::error!(error = %e, "Hub HTTP server exited with error");
+            tracing::error!(error = %e, "Cloud HTTP server exited with error");
         }
     });
 
     // 4. Optional herdr-core compatible local Socket / Named Pipe listener
     let herdr_task = if cfg.herdr.enabled {
-        if cfg.hub.role != HubRole::Standalone {
+        if cfg.cloud.role != HubRole::Standalone {
             tracing::warn!(
-                "herdr compat endpoint is enabled on pure Hub (no local worker); \
-                 pass --with-local-worker or set hub.role = \"standalone\" for local terminals"
+                "herdr compat endpoint is enabled on pure Cloud (no local worker); \
+                 pass --with-local-worker or set cloud.role = \"standalone\" for local terminals"
             );
         }
         let herdr_cfg =
-            HerdrConfig::from_compat_config_with_state_dir(&cfg.herdr, &cfg.hub.state_dir);
+            HerdrConfig::from_compat_config_with_state_dir(&cfg.herdr, &cfg.cloud.state_dir);
         let hub_herdr = Arc::clone(&hub);
         let sd_herdr = shutdown_rx.clone();
         Some(tokio::spawn(async move {
@@ -158,13 +158,13 @@ pub async fn run(config_path: Option<&Path>, args: HubArgs) -> Result<()> {
     };
 
     tracing::info!(
-        role = cfg.hub.role.as_str(),
-        ssh = %cfg.hub.ssh_listen,
+        role = cfg.cloud.role.as_str(),
+        ssh = %cfg.cloud.ssh_listen,
         ssh_fingerprint = %ssh_fp,
         http = %format_args!("{http_scheme}://{http_addr}"),
-        state_dir = %cfg.hub.state_dir.display(),
+        state_dir = %cfg.cloud.state_dir.display(),
         herdr_enabled = cfg.herdr.enabled,
-        "sheepcote hub started"
+        "sheepcote cloud started"
     );
 
     tokio::signal::ctrl_c().await?;

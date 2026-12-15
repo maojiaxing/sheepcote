@@ -1,5 +1,6 @@
 //! `agent` namespace RPC contracts (logical participant registry & selectors).
 
+use crate::methods::machine::MachineSelector;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -44,6 +45,12 @@ pub enum AgentTarget {
         match_labels: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        os: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_profile: Option<String>,
+        #[serde(default)]
+        machine_labels: BTreeMap<String, String>,
         #[serde(default)]
         online_only: bool,
     },
@@ -162,13 +169,40 @@ pub struct AgentHarnessCapabilities {
     pub supports_image_prompt: bool,
 }
 
+/// Origin of an Agent profile on a Worker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProfileSource {
+    #[default]
+    Configured,
+    AutoDiscovered,
+}
+
+/// Read-only credential readiness probe for an Agent profile (never contains secret values).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAuthStatus {
+    Ready,
+    MissingCredentials,
+    #[default]
+    Unknown,
+}
+
 /// Worker-reported Agent Profile metadata (never contains credentials or sensitive env).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentProfileInfo {
     pub profile_id: String,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    #[serde(default)]
+    pub source: AgentProfileSource,
+    #[serde(default)]
+    pub auth_status: AgentAuthStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_path: Option<String>,
     pub max_access: AgentAccessLevel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
@@ -184,6 +218,8 @@ pub struct AgentProfileInfo {
 pub struct AgentProfileListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -316,6 +352,8 @@ pub struct AgentConfigOption {
 pub struct AgentSessionRecord {
     pub session_id: String,
     pub owner_principal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
     pub machine_id: String,
     pub profile_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,6 +387,8 @@ pub struct AgentSessionRecord {
 pub struct AgentSessionOpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_selector: Option<MachineSelector>,
     pub profile_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,

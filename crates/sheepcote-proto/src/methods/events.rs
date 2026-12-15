@@ -1,6 +1,8 @@
 //! `events` namespace RPC contracts, `(epoch_id, seq)` cursor, and 9-variant `EventPayload`.
 
-use crate::methods::agent::{AgentPresence, AgentSessionState, AgentTurnState};
+use crate::methods::agent::{
+    AgentPresence, AgentProfileInfo, AgentSessionState, AgentTurnState,
+};
 use crate::methods::inbox::InboxState;
 use crate::methods::terminal::{TerminalForeground, TerminalStatus};
 use schemars::JsonSchema;
@@ -99,6 +101,9 @@ pub enum WorkerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
     },
+    AgentProfilesChanged {
+        profiles: Vec<AgentProfileInfo>,
+    },
 }
 
 /// Complete 9-variant event payload delivered over Framed `Ch >= 1`, `events.poll`, and SSE.
@@ -149,6 +154,10 @@ pub enum EventPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
     },
+    AgentProfilesChanged {
+        machine_id: String,
+        profiles: Vec<AgentProfileInfo>,
+    },
     InboxStateChanged {
         msg_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,7 +203,8 @@ impl EventPayload {
             | EventPayload::TerminalExited { .. } => Some(EventScope::Terminal),
             EventPayload::AgentPresenceChanged { .. }
             | EventPayload::AgentSessionChanged { .. }
-            | EventPayload::AgentTurnStateChanged { .. } => Some(EventScope::Agent),
+            | EventPayload::AgentTurnStateChanged { .. }
+            | EventPayload::AgentProfilesChanged { .. } => Some(EventScope::Agent),
             EventPayload::InboxStateChanged { .. } | EventPayload::InboxCancelRequested { .. } => {
                 Some(EventScope::Inbox)
             }

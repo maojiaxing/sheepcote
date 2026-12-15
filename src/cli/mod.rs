@@ -29,8 +29,9 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Start the authoritative sheepcote Hub server (embedded russh + axum HTTPS/WSS + LocalIpc)
-    Hub(hub::HubArgs),
+    /// Start the authoritative sheepcote Cloud server (embedded russh + axum HTTPS/WebSocket + LocalIpc)
+    #[command(alias = "hub")]
+    Cloud(hub::HubArgs),
     /// Start the Worker `core` daemon (zero inbound network ports; outbound reverse tunnel + LocalIpc)
     Core(core::CoreArgs),
     /// Hidden: per-node network-free PTY holder daemon (auto-spawned by `core`)
@@ -56,7 +57,7 @@ pub enum Command {
 
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Hub(args) => hub::run(cli.config.as_deref(), args).await,
+        Command::Cloud(args) => hub::run(cli.config.as_deref(), args).await,
         Command::Core(args) => core::run(cli.config.as_deref(), args).await,
         Command::Holder(args) => holder::run(args).await,
         Command::Connect(args) => connect::run(cli.config.as_deref(), args).await,

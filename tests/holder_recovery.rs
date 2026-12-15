@@ -95,6 +95,7 @@ async fn holder_auto_spawn_survives_core_and_hub_restart_stream_gap_and_tree_kil
         let ctx_user = CallContext::new(
             PrincipalRecord {
                 id: "owner-alice".into(),
+            owner_user_id: None,
                 roles: vec!["member".into()],
                 allowed_methods: vec!["*".into()],
                 allowed_machines: vec!["*".into()],
@@ -233,6 +234,7 @@ async fn holder_auto_spawn_survives_core_and_hub_restart_stream_gap_and_tree_kil
     let ctx_bob = CallContext::new(
         PrincipalRecord {
             id: "bob".into(),
+            owner_user_id: None,
             roles: vec!["member".into()],
             allowed_methods: vec!["*".into()],
             allowed_machines: vec!["*".into()],
@@ -260,6 +262,7 @@ async fn holder_auto_spawn_survives_core_and_hub_restart_stream_gap_and_tree_kil
     let ctx_alice = CallContext::new(
         PrincipalRecord {
             id: "owner-alice".into(),
+            owner_user_id: None,
             roles: vec!["member".into()],
             allowed_methods: vec!["*".into()],
             allowed_machines: vec!["*".into()],

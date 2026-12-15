@@ -455,6 +455,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
         bootstrap_principals: vec![
             BootstrapPrincipal {
                 id: "admin".into(),
+            owner_user_id: None,
                 roles: vec!["admin".into()],
                 pubkey_fingerprints: vec!["SHA256:adm".into()],
                 cert_sha256_fingerprints: vec!["DEAD".into()],
@@ -466,6 +467,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
             },
             BootstrapPrincipal {
                 id: "m1".into(),
+            owner_user_id: None,
                 roles: vec!["member".into()],
                 pubkey_fingerprints: vec!["SHA256:m1".into()],
                 cert_sha256_fingerprints: vec![],
@@ -477,6 +479,7 @@ async fn comprehensive_hub_worker_relay_terminal_fs_inbox_store_security_audit()
             },
             BootstrapPrincipal {
                 id: "node-1".into(),
+            owner_user_id: None,
                 roles: vec!["node".into()],
                 pubkey_fingerprints: vec![],
                 cert_sha256_fingerprints: vec![],
@@ -1475,6 +1478,7 @@ async fn deep_branch_coverage_pass2() {
             bootstrap_principals: vec![
                 BootstrapPrincipal {
                     id: "admin".into(),
+            owner_user_id: None,
                     roles: vec!["admin".into()],
                     token_hashes: vec![sha256_hex(b"adm")],
                     allowed_methods: vec!["*".into()],
@@ -1486,6 +1490,7 @@ async fn deep_branch_coverage_pass2() {
                 },
                 BootstrapPrincipal {
                     id: "u1".into(),
+            owner_user_id: None,
                     roles: vec!["member".into()],
                     token_hashes: vec![sha256_hex(b"u1")],
                     allowed_methods: vec!["*".into()],
@@ -1497,6 +1502,7 @@ async fn deep_branch_coverage_pass2() {
                 },
                 BootstrapPrincipal {
                     id: "u2".into(),
+            owner_user_id: None,
                     roles: vec!["member".into()],
                     token_hashes: vec![sha256_hex(b"u2")],
                     allowed_methods: vec!["*".into()],
@@ -2221,6 +2227,7 @@ async fn deep_branch_coverage_pass3() {
             bootstrap_principals: vec![
                 BootstrapPrincipal {
                     id: "admin".into(),
+            owner_user_id: None,
                     roles: vec!["admin".into()],
                     token_hashes: vec![sha256_hex(b"adm3")],
                     allowed_methods: vec!["*".into()],
@@ -2232,6 +2239,7 @@ async fn deep_branch_coverage_pass3() {
                 },
                 BootstrapPrincipal {
                     id: "u1".into(),
+            owner_user_id: None,
                     roles: vec!["member".into()],
                     token_hashes: vec![sha256_hex(b"u1_3")],
                     allowed_methods: vec!["*".into()],
@@ -2243,6 +2251,7 @@ async fn deep_branch_coverage_pass3() {
                 },
                 BootstrapPrincipal {
                     id: "u2".into(),
+            owner_user_id: None,
                     roles: vec!["member".into()],
                     token_hashes: vec![sha256_hex(b"u2_3")],
                     allowed_methods: vec!["*".into()],

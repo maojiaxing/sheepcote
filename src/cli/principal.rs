@@ -91,7 +91,7 @@ pub enum TokenAction {
 
 pub async fn run_principal(config_path: Option<&Path>, args: PrincipalArgs) -> Result<()> {
     let cfg = load_config(config_path)?;
-    let state_dir = args.state_dir.unwrap_or_else(|| cfg.hub.state_dir.clone());
+    let state_dir = args.state_dir.unwrap_or_else(|| cfg.cloud.state_dir.clone());
 
     if args.offline {
         let db_path = args
@@ -117,6 +117,7 @@ pub async fn run_principal(config_path: Option<&Path>, args: PrincipalArgs) -> R
             let ns_map = parse_namespaces(&namespaces);
             let record = PrincipalRecord {
                 id,
+                owner_user_id: None,
                 roles: vec![role],
                 pubkey_fingerprints: pubkeys,
                 cert_sha256_fingerprints: Vec::new(),
@@ -189,6 +190,7 @@ async fn run_principal_offline(storage: &StorageHandle, action: PrincipalAction)
             let mode = parse_token_mode(&token_mode)?;
             let mut record = PrincipalRecord {
                 id: id.clone(),
+                owner_user_id: None,
                 roles: vec![role],
                 pubkey_fingerprints: pubkeys,
                 cert_sha256_fingerprints: Vec::new(),
@@ -267,7 +269,7 @@ async fn run_principal_offline(storage: &StorageHandle, action: PrincipalAction)
 
 pub async fn run_token(config_path: Option<&Path>, args: TokenArgs) -> Result<()> {
     let cfg = load_config(config_path)?;
-    let state_dir = args.state_dir.unwrap_or_else(|| cfg.hub.state_dir.clone());
+    let state_dir = args.state_dir.unwrap_or_else(|| cfg.cloud.state_dir.clone());
 
     match args.action {
         TokenAction::Create {

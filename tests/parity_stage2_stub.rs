@@ -447,6 +447,10 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
         session: via_sess.clone(),
         capabilities: vec![FeatureFlag::FramedBinary, FeatureFlag::ExecStderrFrame],
         os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        labels: Default::default(),
+        owner_user_id: None,
+        agent_profiles: Vec::new(),
         is_via: true,
     });
 

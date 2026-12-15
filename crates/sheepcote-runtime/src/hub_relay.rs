@@ -13,9 +13,9 @@ use crate::session::{
 };
 use sheepcote_core::ports::{PrincipalRecord, TransportDialer};
 use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind, INITIAL_CHANNEL_CREDIT};
-use sheepcote_proto::methods::FeatureFlag;
+use sheepcote_proto::methods::{AgentProfileInfo, FeatureFlag, MachineSelector};
 use sheepcote_proto::rpc::{ErrorKind, RpcError, RpcRequest, RpcResponse};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -51,6 +51,10 @@ pub struct ConnectedMachine {
     pub session: SessionHandle,
     pub capabilities: Vec<FeatureFlag>,
     pub os: String,
+    pub arch: String,
+    pub labels: BTreeMap<String, String>,
+    pub owner_user_id: Option<String>,
+    pub agent_profiles: Vec<AgentProfileInfo>,
     pub is_via: bool,
 }
 
@@ -119,6 +123,89 @@ impl HubRelay {
 
     pub fn active_tunnels_count(&self) -> u32 {
         self.state.lock().unwrap().machines.len() as u32
+    }
+
+    /// Rejects cross-tenant `machine_id` hijacking when an online tunnel is already owned by a
+    /// different `owner_user_id`.
+    pub fn check_machine_owner_conflict(
+        &self,
+        machine_id: &str,
+        caller_owner_user_id: Option<&str>,
+    ) -> Result<(), RpcError> {
+        let Some(caller_uid) = caller_owner_user_id else {
+            return Ok(());
+        };
+        let guard = self.state.lock().unwrap();
+        if let Some(existing) = guard.machines.get(machine_id) {
+            if let Some(existing_uid) = existing.owner_user_id.as_deref() {
+                if existing_uid != caller_uid {
+                    return Err(RpcError::from_kind(
+                        ErrorKind::Forbidden,
+                        format!(
+                            "machine `{machine_id}` is already registered to another user"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Selects the best online machine matching `selector` that `principal` is allowed to access.
+    pub fn select_machine(
+        &self,
+        principal: &PrincipalRecord,
+        selector: &MachineSelector,
+        policy: &crate::security::HubPolicyEngine,
+    ) -> Option<String> {
+        let guard = self.state.lock().unwrap();
+        let mut candidates: Vec<&ConnectedMachine> = guard
+            .machines
+            .values()
+            .filter(|m| {
+                // Tenant isolation + machine allowlist check
+                if !principal.is_admin() {
+                    if let (Some(p_uid), Some(m_uid)) = (
+                        principal.owner_user_id.as_deref(),
+                        m.owner_user_id.as_deref(),
+                    ) {
+                        if p_uid != m_uid {
+                            return false;
+                        }
+                    } else if policy.check_machine_allowed(principal, &m.machine_id).is_err() {
+                        return false;
+                    }
+                }
+                if let Some(ref os) = selector.os {
+                    if !m.os.eq_ignore_ascii_case(os) {
+                        return false;
+                    }
+                }
+                if let Some(ref arch) = selector.arch {
+                    if !m.arch.eq_ignore_ascii_case(arch) {
+                        return false;
+                    }
+                }
+                for (k, v) in &selector.labels {
+                    if m.labels.get(k) != Some(v) {
+                        return false;
+                    }
+                }
+                if let Some(ref prof) = selector.agent_profile {
+                    if !m
+                        .agent_profiles
+                        .iter()
+                        .any(|p| p.profile_id == *prof && p.available)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        // Deterministic ordering: prefer most recently connected (`conn_id` descending)
+        candidates.sort_by(|a, b| b.conn_id.cmp(&a.conn_id));
+        candidates.first().map(|m| m.machine_id.clone())
     }
 
     pub fn active_relay_pairs_count(&self) -> usize {
@@ -733,6 +820,10 @@ impl HubRelay {
                             session: sess.clone(),
                             capabilities: vec![FeatureFlag::FramedBinary],
                             os: std::env::consts::OS.to_string(),
+                            arch: std::env::consts::ARCH.to_string(),
+                            labels: BTreeMap::new(),
+                            owner_user_id: None,
+                            agent_profiles: Vec::new(),
                             is_via: true,
                         });
                         if let Some(ref cb) = on_connected {

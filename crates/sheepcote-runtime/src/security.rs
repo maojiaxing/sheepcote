@@ -1,11 +1,12 @@
 //! Authoritative `HubPolicyEngine` (single ACL source of truth) and `WorkerLocalSandbox`
 //! (unconditional local capability ceiling even against a compromised Hub).
 
-use sheepcote_proto::methods::{EventPayload, InboxMessage, NamespaceAccess, PrincipalRecord};
-use sheepcote_proto::rpc::{ErrorKind, RpcError};
-use sheepcote_storage::StoredAgentRecord;
-use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+#[cfg(feature = "cloud")]
+mod cloud_policy {
+    use sheepcote_proto::methods::{EventPayload, InboxMessage, NamespaceAccess, PrincipalRecord};
+    use sheepcote_proto::rpc::{ErrorKind, RpcError};
+    use sheepcote_storage::StoredAgentRecord;
+    use std::collections::BTreeMap;
 
 /// Methods strictly restricted to `role = "admin"`.
 pub const ADMIN_ONLY_METHODS: &[&str] = &[
@@ -150,14 +151,28 @@ impl HubPolicyEngine {
         principal: &PrincipalRecord,
         owner_principal_id: &str,
     ) -> Result<(), RpcError> {
+        self.check_terminal_owner_with_user(principal, owner_principal_id, None)
+    }
+
+    /// Checks terminal ownership with multi-device same-user (`owner_user_id`) support.
+    pub fn check_terminal_owner_with_user(
+        &self,
+        principal: &PrincipalRecord,
+        owner_principal_id: &str,
+        owner_user_id: Option<&str>,
+    ) -> Result<(), RpcError> {
         if principal.is_admin() || principal.id == owner_principal_id {
-            Ok(())
-        } else {
-            Err(RpcError::from_kind(
-                ErrorKind::Forbidden,
-                "terminal belongs to another principal",
-            ))
+            return Ok(());
         }
+        if let (Some(p_uid), Some(r_uid)) = (principal.owner_user_id.as_deref(), owner_user_id) {
+            if p_uid == r_uid {
+                return Ok(());
+            }
+        }
+        Err(RpcError::from_kind(
+            ErrorKind::Forbidden,
+            "terminal belongs to another principal",
+        ))
     }
 
     /// Checks whether `principal` is allowed to use `profile_id` (OQ-4).
@@ -191,14 +206,28 @@ impl HubPolicyEngine {
         principal: &PrincipalRecord,
         owner_principal_id: &str,
     ) -> Result<(), RpcError> {
+        self.check_agent_session_owner_with_user(principal, owner_principal_id, None)
+    }
+
+    /// Checks managed agent session ownership with multi-device same-user (`owner_user_id`) support.
+    pub fn check_agent_session_owner_with_user(
+        &self,
+        principal: &PrincipalRecord,
+        owner_principal_id: &str,
+        owner_user_id: Option<&str>,
+    ) -> Result<(), RpcError> {
         if principal.is_admin() || principal.id == owner_principal_id {
-            Ok(())
-        } else {
-            Err(RpcError::from_kind(
-                ErrorKind::Forbidden,
-                "agent session belongs to another principal",
-            ))
+            return Ok(());
         }
+        if let (Some(p_uid), Some(r_uid)) = (principal.owner_user_id.as_deref(), owner_user_id) {
+            if p_uid == r_uid {
+                return Ok(());
+            }
+        }
+        Err(RpcError::from_kind(
+            ErrorKind::Forbidden,
+            "agent session belongs to another principal",
+        ))
     }
 
     /// Checks message-level implicit read authorization for `store.get` / `store.stream_get_begin`
@@ -280,7 +309,8 @@ impl HubPolicyEngine {
             | EventPayload::AgentTurnStateChanged { session_id, .. } => {
                 lookup_session_owner(session_id).is_some_and(|owner| owner == principal.id)
             }
-            EventPayload::MachineConnectionChanged { machine_id, .. } => {
+            EventPayload::MachineConnectionChanged { machine_id, .. }
+            | EventPayload::AgentProfilesChanged { machine_id, .. } => {
                 self.check_machine_allowed(principal, machine_id).is_ok()
             }
         }
@@ -391,8 +421,18 @@ fn principal_matches_acl_list(principal: &PrincipalRecord, entries: &[String]) -
     }
     false
 }
+}
+
+#[cfg(feature = "cloud")]
+pub use cloud_policy::{HubPolicyEngine, ADMIN_ONLY_METHODS, BASELINE_METHODS};
 
 // ---- Worker Local Capability Ceiling Sandbox ----
+
+#[cfg(feature = "worker")]
+mod worker_sandbox {
+    use sheepcote_proto::rpc::{ErrorKind, RpcError};
+    use std::collections::BTreeMap;
+    use std::path::{Component, Path, PathBuf};
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -1036,3 +1076,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Forbidden);
     }
 }
+}
+
+#[cfg(feature = "worker")]
+pub use worker_sandbox::WorkerLocalSandbox;

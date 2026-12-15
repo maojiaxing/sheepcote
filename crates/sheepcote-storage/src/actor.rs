@@ -1264,6 +1264,7 @@ fn execute_single_in_tx(
             let token_bytes = serde_json::to_vec(&rec).map_err(map_json)?;
             let principal = PrincipalRecord {
                 id: new_principal_id,
+                owner_user_id: rec.owner_user_id.clone(),
                 roles: vec![rec.role],
                 pubkey_fingerprints: if ssh_pubkey_fp.is_empty() {
                     Vec::new()

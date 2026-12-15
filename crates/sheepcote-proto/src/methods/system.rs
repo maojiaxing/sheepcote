@@ -100,6 +100,8 @@ impl NamespaceAccess {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PrincipalRecord {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
     #[serde(default)]
     pub roles: Vec<String>,
     #[serde(default)]
@@ -119,6 +121,11 @@ pub struct PrincipalRecord {
 }
 
 impl PrincipalRecord {
+    /// Returns the effective user/tenant owner ID (`"default"` for legacy/single-user records).
+    pub fn effective_owner_user_id(&self) -> &str {
+        self.owner_user_id.as_deref().unwrap_or("default")
+    }
+
     /// Returns true if this principal holds the application-level `admin` role.
     pub fn is_admin(&self) -> bool {
         self.roles.iter().any(|r| r == "admin")
@@ -146,6 +153,7 @@ impl PrincipalRecord {
         allowed_namespaces.insert("*".to_string(), NamespaceAccess::ReadWrite);
         Self {
             id: "local-admin".to_string(),
+            owner_user_id: Some("default".to_string()),
             roles: vec!["admin".to_string()],
             pubkey_fingerprints: Vec::new(),
             cert_sha256_fingerprints: Vec::new(),

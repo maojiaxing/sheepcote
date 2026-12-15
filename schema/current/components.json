@@ -95,6 +95,15 @@
       ],
       "type": "string"
     },
+    "AgentAuthStatus": {
+      "description": "Read-only credential readiness probe for an Agent profile (never contains secret values).",
+      "enum": [
+        "ready",
+        "missing_credentials",
+        "unknown"
+      ],
+      "type": "string"
+    },
     "AgentConfigOption": {
       "description": "ACP-negotiated config option (e.g. `model`, `thought_level`, `mode`).",
       "properties": {
@@ -418,13 +427,29 @@
     "AgentProfileInfo": {
       "description": "Worker-reported Agent Profile metadata (never contains credentials or sensitive env).",
       "properties": {
+        "auth_status": {
+          "$ref": "#/schemas/AgentAuthStatus",
+          "default": "unknown"
+        },
         "available": {
           "type": "boolean"
+        },
+        "bin_path": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "capabilities": {
           "$ref": "#/schemas/AgentHarnessCapabilities"
         },
         "default_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display_name": {
           "type": [
             "string",
             "null"
@@ -452,6 +477,10 @@
         "profile_id": {
           "type": "string"
         },
+        "source": {
+          "$ref": "#/schemas/AgentProfileSource",
+          "default": "configured"
+        },
         "version": {
           "type": [
             "string",
@@ -475,6 +504,10 @@
             "string",
             "null"
           ]
+        },
+        "refresh": {
+          "default": false,
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -496,6 +529,14 @@
         "machine_id"
       ],
       "type": "object"
+    },
+    "AgentProfileSource": {
+      "description": "Origin of an Agent profile on a Worker.",
+      "enum": [
+        "configured",
+        "auto_discovered"
+      ],
+      "type": "string"
     },
     "AgentPromptBlock": {
       "description": "Prompt content block for `agent.turn_start`.",
@@ -856,6 +897,16 @@
             "null"
           ]
         },
+        "machine_selector": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/MachineSelector"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "model": {
           "type": [
             "string",
@@ -961,6 +1012,12 @@
         "owner_principal_id": {
           "type": "string"
         },
+        "owner_user_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "profile_id": {
           "type": "string"
         },
@@ -1019,6 +1076,12 @@
         },
         {
           "properties": {
+            "agent_profile": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "enum": [
                 "selector"
@@ -1031,6 +1094,13 @@
                 "null"
               ]
             },
+            "machine_labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
             "match_labels": {
               "additionalProperties": {
                 "type": "string"
@@ -1041,6 +1111,12 @@
             "online_only": {
               "default": false,
               "type": "boolean"
+            },
+            "os": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -2244,6 +2320,31 @@
             "session_id",
             "state",
             "turn_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "agent_profiles_changed"
+              ],
+              "type": "string"
+            },
+            "machine_id": {
+              "type": "string"
+            },
+            "profiles": {
+              "items": {
+                "$ref": "#/schemas/AgentProfileInfo"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "machine_id",
+            "profiles"
           ],
           "type": "object"
         },
@@ -3586,6 +3687,16 @@
             "null"
           ]
         },
+        "machine_selector": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/MachineSelector"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "timeout_ms": {
           "format": "uint64",
           "minimum": 0.0,
@@ -3653,6 +3764,16 @@
             "null"
           ]
         },
+        "machine_selector": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/MachineSelector"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "merge_stderr": {
           "type": [
             "boolean",
@@ -3698,6 +3819,19 @@
     "MachineRecord": {
       "description": "Registered machine node record (persisted `--via` entry or live reverse tunnel view).",
       "properties": {
+        "agent_profiles": {
+          "default": [],
+          "items": {
+            "$ref": "#/schemas/AgentProfileInfo"
+          },
+          "type": "array"
+        },
+        "arch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "capabilities": {
           "default": [],
           "items": {
@@ -3725,6 +3859,12 @@
             "null"
           ]
         },
+        "owner_user_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "via_args": {
           "default": [],
           "items": {
@@ -3746,10 +3886,24 @@
     },
     "MachineRegisterTunnelParams": {
       "properties": {
+        "active_sessions": {
+          "default": [],
+          "items": {
+            "$ref": "#/schemas/WorkerSessionSummary"
+          },
+          "type": "array"
+        },
         "active_terminal_ids": {
           "default": [],
           "items": {
             "type": "string"
+          },
+          "type": "array"
+        },
+        "active_terminals": {
+          "default": [],
+          "items": {
+            "$ref": "#/schemas/TerminalSummary"
           },
           "type": "array"
         },
@@ -3760,12 +3914,30 @@
           },
           "type": "array"
         },
+        "agent_profiles": {
+          "default": [],
+          "items": {
+            "$ref": "#/schemas/AgentProfileInfo"
+          },
+          "type": "array"
+        },
+        "arch": {
+          "default": "",
+          "type": "string"
+        },
         "capabilities": {
           "default": [],
           "items": {
             "$ref": "#/schemas/FeatureFlag"
           },
           "type": "array"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
         },
         "machine_id": {
           "type": "string"
@@ -3782,6 +3954,20 @@
     },
     "MachineRegisterTunnelResult": {
       "properties": {
+        "adopted_session_ids": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "adopted_terminal_ids": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "pruned_terminal_ids": {
           "items": {
             "type": "string"
@@ -3818,6 +4004,41 @@
       "required": [
         "removed"
       ],
+      "type": "object"
+    },
+    "MachineSelector": {
+      "description": "Capability-based machine selector for routing `terminal.run`, `machine.exec`, and `agent.session_open`.",
+      "properties": {
+        "agent_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "arch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "os": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prefer_online": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
       "type": "object"
     },
     "NamespaceAccess": {
@@ -3930,6 +4151,12 @@
         },
         "id": {
           "type": "string"
+        },
+        "owner_user_id": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "pubkey_fingerprints": {
           "default": [],
@@ -4952,6 +5179,16 @@
             "null"
           ]
         },
+        "machine_selector": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/MachineSelector"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "rows": {
           "format": "uint16",
           "minimum": 0.0,
@@ -5018,6 +5255,25 @@
         "error"
       ],
       "type": "string"
+    },
+    "TerminalSummary": {
+      "description": "Surviving terminal snapshot reported by a Worker during `machine.register_tunnel` for Cloud Adopt.",
+      "properties": {
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "terminal_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "terminal_id"
+      ],
+      "type": "object"
     },
     "TerminalWaitParams": {
       "properties": {
@@ -5369,8 +5625,103 @@
             "turn_id"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "agent_profiles_changed"
+              ],
+              "type": "string"
+            },
+            "profiles": {
+              "items": {
+                "$ref": "#/schemas/AgentProfileInfo"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "profiles"
+          ],
+          "type": "object"
         }
       ]
+    },
+    "WorkerSessionSummary": {
+      "description": "Surviving local agent session snapshot reported by a Worker during `machine.register_tunnel` for Cloud Adopt.",
+      "properties": {
+        "access": {
+          "$ref": "#/schemas/AgentAccessLevel",
+          "default": "workspace"
+        },
+        "active_turn_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "active_turn_state": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/AgentTurnState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at_ms": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "extra_dirs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "native_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profile_id",
+        "session_id"
+      ],
+      "type": "object"
     }
   }
 }

@@ -465,6 +465,7 @@ impl AgentService {
         let record = AgentSessionRecord {
             session_id: format!("ags_{}", ulid::Ulid::new()),
             owner_principal_id: principal.id.clone(),
+            owner_user_id: principal.owner_user_id.clone(),
             machine_id: machine_id.clone(),
             profile_id: params.profile_id,
             bound_agent_id: params.bound_agent_id,
@@ -539,8 +540,11 @@ impl AgentService {
                     format!("agent session `{}` not found", params.session_id),
                 )
             })?;
-        self.policy
-            .check_agent_session_owner(principal, &rec.owner_principal_id)?;
+        self.policy.check_agent_session_owner_with_user(
+            principal,
+            &rec.owner_principal_id,
+            rec.owner_user_id.as_deref(),
+        )?;
         Ok(self.overlay_session(rec))
     }
 
@@ -554,7 +558,15 @@ impl AgentService {
             .list_agent_sessions()?
             .into_iter()
             .filter(|s| {
-                if !principal.is_admin() && s.owner_principal_id != principal.id {
+                if self
+                    .policy
+                    .check_agent_session_owner_with_user(
+                        principal,
+                        &s.owner_principal_id,
+                        s.owner_user_id.as_deref(),
+                    )
+                    .is_err()
+                {
                     return false;
                 }
                 if let Some(ref mid) = params.machine_id {

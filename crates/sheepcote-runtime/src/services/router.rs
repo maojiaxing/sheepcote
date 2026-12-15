@@ -3,63 +3,103 @@
 //! `HealthMetricsSource`) and `SessionHandler`.
 
 use crate::audit::AuditLogger;
+#[cfg(feature = "worker")]
 use crate::harness::bridge::spawn_inbox_bridges_for_session;
+#[cfg(feature = "worker")]
 use crate::harness::manager::HarnessManager;
+#[cfg(feature = "cloud")]
 use crate::harness::{
     ForkSessionResult, WorkerProfileListParams, WorkerSessionCloseParams, WorkerSessionForkParams,
     WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnStartParams,
 };
+#[cfg(feature = "worker")]
 use crate::holder_client::{HolderClient, HolderSpawner};
-use crate::hub_relay::{
-    is_cross_machine_stream_method, is_hub_local_stream_method, ConnectedMachine, HubRelay,
-};
-use crate::security::{HubPolicyEngine, WorkerLocalSandbox};
+#[cfg(all(feature = "cloud", feature = "worker"))]
+use crate::hub_relay::ConnectedMachine;
+#[cfg(feature = "cloud")]
+use crate::hub_relay::{is_cross_machine_stream_method, is_hub_local_stream_method, HubRelay};
+#[cfg(feature = "cloud")]
+use crate::security::HubPolicyEngine;
+#[cfg(feature = "worker")]
+use crate::security::WorkerLocalSandbox;
+#[cfg(feature = "cloud")]
 use crate::services::agent::AgentService;
+#[cfg(feature = "cloud")]
 use crate::services::events::EventBus;
+#[cfg(feature = "worker")]
 use crate::services::filesystem::FilesystemService;
+#[cfg(feature = "cloud")]
 use crate::services::inbox::InboxService;
+#[cfg(feature = "cloud")]
 use crate::services::machine::{
     hub_machine_add, hub_machine_list, hub_machine_remove, hub_register_tunnel,
-    spawn_via_machine_supervisor, worker_machine_exec, worker_machine_exec_stream,
+    spawn_via_machine_supervisor,
 };
+#[cfg(feature = "worker")]
+use crate::services::machine::{worker_machine_exec, worker_machine_exec_stream};
+#[cfg(feature = "cloud")]
 use crate::services::store::StoreService;
+use crate::services::system::{handle_hello, handle_ping, handle_reload};
+#[cfg(feature = "cloud")]
 use crate::services::system::{
-    generate_random_token, handle_hello, handle_inspect, handle_ping, handle_principal_list,
-    handle_principal_revoke, handle_principal_upsert, handle_reload, handle_status,
-    handle_token_create,
+    generate_random_token, handle_inspect, handle_principal_list, handle_principal_revoke,
+    handle_principal_upsert, handle_status, handle_token_create,
 };
+#[cfg(feature = "worker")]
 use crate::services::terminal::TerminalService;
+#[cfg(feature = "cloud")]
 use crate::services::SlidingWindowRateLimiter;
 use crate::session::{
     spawn_framed_session, SessionConfig, SessionHandle, SessionHandler, SessionRegistry,
 };
 use anyhow::Result;
 use async_trait::async_trait;
+#[cfg(feature = "cloud")]
 use base64::Engine;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use serde_json::{json, Value};
-use sheepcote_core::config::{HubConfig, HubRole, WorkerConfig};
+#[cfg(feature = "worker")]
+use serde_json::json;
+use serde_json::Value;
+#[cfg(feature = "cloud")]
+use sheepcote_core::config::{HubConfig, HubRole};
+#[cfg(feature = "worker")]
+use sheepcote_core::config::WorkerConfig;
 use sheepcote_core::ports::{
-    Authenticator, CallContext, ConfigReloader, EnrollmentResult, EventReceiver, EventStreamSource,
-    HealthMetricsSource, HealthSnapshot, InMemoryTransport, PrincipalRecord, RpcDispatcher,
-    SessionAcceptor, SessionTransport, TransportDialer, TransportKind,
+    CallContext, ConfigReloader, PrincipalRecord, RpcDispatcher, SessionAcceptor, SessionTransport,
 };
+#[cfg(feature = "cloud")]
+use sheepcote_core::ports::{
+    Authenticator, EnrollmentResult, EventReceiver, EventStreamSource, HealthMetricsSource,
+    HealthSnapshot, TransportDialer,
+};
+#[cfg(all(feature = "cloud", feature = "worker"))]
+use sheepcote_core::ports::{InMemoryTransport, TransportKind};
+#[cfg(all(feature = "worker", not(feature = "cloud")))]
+use sheepcote_core::ports::TransportDialer;
 use sheepcote_proto::frame::Frame;
 use sheepcote_proto::methods::*;
-use sheepcote_proto::rpc::{
-    canonical_params_bytes, strip_meta, ErrorKind, RpcError, RpcNotification, RpcRequest,
-    RpcResponse,
-};
+#[cfg(feature = "cloud")]
+use sheepcote_proto::rpc::canonical_params_bytes;
+use sheepcote_proto::rpc::{strip_meta, ErrorKind, RpcError, RpcRequest, RpcResponse};
+#[cfg(feature = "cloud")]
+use sheepcote_proto::rpc::RpcNotification;
+#[cfg(feature = "cloud")]
 use sheepcote_storage::{
     sha256_hex, ActiveTerminalOwnership, BlobManager, CommandResult, IdempotencyCommit,
     StorageCommand, StorageHandle, DEFAULT_GC_GRACE_MS,
 };
-use std::collections::{HashSet, VecDeque};
+#[cfg(feature = "worker")]
+use std::collections::HashMap;
+#[cfg(feature = "cloud")]
+use std::collections::HashSet;
+use std::collections::VecDeque;
+#[cfg(feature = "worker")]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "cloud")]
 const HUB_IDEMPOTENT_METHODS: &[&str] = &[
     "inbox.send",
     "store.put",
@@ -88,11 +128,13 @@ fn ok_json<T: Serialize>(id: sheepcote_proto::rpc::RpcId, val: T) -> RpcResponse
 }
 
 /// RAII guard removing an active in-memory `in_progress` idempotency lock on drop.
+#[cfg(feature = "cloud")]
 struct InProgressIdemGuard {
     set: Arc<Mutex<HashSet<(String, String, String)>>>,
     key: (String, String, String),
 }
 
+#[cfg(feature = "cloud")]
 impl Drop for InProgressIdemGuard {
     fn drop(&mut self) {
         self.set.lock().unwrap().remove(&self.key);
@@ -100,19 +142,23 @@ impl Drop for InProgressIdemGuard {
 }
 
 /// Maximum number of recent forwarded RPC latency samples retained in memory.
+#[cfg(feature = "cloud")]
 const MAX_FORWARD_LATENCIES: usize = 4096;
 
 // ============================================================================
 // HubRuntime
 // ============================================================================
 
+#[cfg(feature = "cloud")]
 struct HubLifecycleGuard {
     relay: HubRelay,
     registry: SessionRegistry,
     bg_aborts: Mutex<Vec<tokio::task::AbortHandle>>,
+    #[cfg(feature = "worker")]
     local_workers: Mutex<Vec<Arc<WorkerRuntime>>>,
 }
 
+#[cfg(feature = "cloud")]
 impl HubLifecycleGuard {
     fn shutdown_all(&self) {
         for h in self.bg_aborts.lock().unwrap().drain(..) {
@@ -120,18 +166,22 @@ impl HubLifecycleGuard {
         }
         self.relay.shutdown();
         self.registry.close_all();
+        #[cfg(feature = "worker")]
         self.local_workers.lock().unwrap().clear();
     }
 }
 
+#[cfg(feature = "cloud")]
 impl Drop for HubLifecycleGuard {
     fn drop(&mut self) {
         self.shutdown_all();
     }
 }
 
+#[cfg(feature = "cloud")]
 struct WeakHubSessionHandler(Weak<HubRuntime>);
 
+#[cfg(feature = "cloud")]
 #[async_trait]
 impl SessionHandler for WeakHubSessionHandler {
     async fn handle_request(&self, session: SessionHandle, req: RpcRequest) -> RpcResponse {
@@ -168,6 +218,7 @@ impl SessionHandler for WeakHubSessionHandler {
 }
 
 /// Authoritative Hub runtime assembling storage, blobs, relay, policy, audit, and 8 services.
+#[cfg(feature = "cloud")]
 #[derive(Clone)]
 pub struct HubRuntime {
     pub config: Arc<RwLock<HubConfig>>,
@@ -191,6 +242,7 @@ pub struct HubRuntime {
     lifecycle: Arc<HubLifecycleGuard>,
 }
 
+#[cfg(feature = "cloud")]
 impl HubRuntime {
     /// Initializes a Hub runtime from `HubConfig`, runs bootstrap principals if DB empty,
     /// and starts background maintenance tasks (1s leases, 15s heartbeats, 60s expiry/GC, 15m scan).
@@ -238,6 +290,7 @@ impl HubRuntime {
             relay: relay.clone(),
             registry: registry.clone(),
             bg_aborts: Mutex::new(Vec::new()),
+            #[cfg(feature = "worker")]
             local_workers: Mutex::new(Vec::new()),
         });
         let hub = Arc::new(Self {
@@ -350,6 +403,7 @@ impl HubRuntime {
 
     /// Attaches an in-process `"local"` `WorkerRuntime` via `InMemoryTransport::pair`
     /// (`Standalone` / `--with-local-worker` mode), routing both Ch 0 and `Ch >= 1` through `HubRelay`.
+    #[cfg(feature = "worker")]
     pub fn attach_local_worker(self: &Arc<Self>, worker: Arc<WorkerRuntime>) {
         self.lifecycle
             .local_workers
@@ -397,6 +451,10 @@ impl HubRuntime {
             session: hub_sess,
             capabilities: negotiated,
             os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            labels: std::collections::BTreeMap::new(),
+            owner_user_id: Some("default".to_string()),
+            agent_profiles: Vec::new(),
             is_via: false,
         });
         if let Some(ws) = worker.upstream_session.lock().unwrap().clone() {
@@ -855,7 +913,11 @@ impl HubRuntime {
             },
             "agent.session_open" => match parse_params::<AgentSessionOpenParams>(&req.params) {
                 Ok(p) => {
-                    let machine_id = match self.resolve_target_machine(p.machine.as_deref()) {
+                    let machine_id = match self.resolve_target_machine_with_selector(
+                        &ctx.principal,
+                        p.machine.as_deref(),
+                        p.machine_selector.as_ref(),
+                    ) {
                         Ok(m) => m,
                         Err(e) => return RpcResponse::err(Some(req.id), e),
                     };
@@ -1154,21 +1216,17 @@ impl HubRuntime {
         ctx: &CallContext,
         req: RpcRequest,
     ) -> RpcResponse {
-        let machine_id = match req.params.get("machine").and_then(Value::as_str) {
-            Some(mid) if !mid.is_empty() => mid.to_string(),
-            _ => {
-                if self.config.read().unwrap().role == HubRole::Standalone {
-                    "local".to_string()
-                } else {
-                    return RpcResponse::err(
-                        Some(req.id),
-                        RpcError::from_kind(
-                            ErrorKind::NotFound,
-                            "pure Hub has no local worker; specify `machine`",
-                        ),
-                    );
-                }
-            }
+        let selector: Option<MachineSelector> = req
+            .params
+            .get("machine_selector")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let machine_id = match self.resolve_target_machine_with_selector(
+            &ctx.principal,
+            req.params.get("machine").and_then(Value::as_str),
+            selector.as_ref(),
+        ) {
+            Ok(mid) => mid,
+            Err(err) => return RpcResponse::err(Some(req.id), err),
         };
 
         if let Err(err) = self
@@ -1186,10 +1244,11 @@ impl HubRuntime {
             if let Some(tid) = req.params.get("terminal_id").and_then(Value::as_str) {
                 match self.storage.get_terminal_owner(&machine_id, tid) {
                     Ok(Some(own)) => {
-                        if let Err(err) = self
-                            .policy
-                            .check_terminal_owner(&ctx.principal, &own.owner_principal_id)
-                        {
+                        if let Err(err) = self.policy.check_terminal_owner_with_user(
+                            &ctx.principal,
+                            &own.owner_principal_id,
+                            own.owner_user_id.as_deref(),
+                        ) {
                             return RpcResponse::err(Some(req.id), err);
                         }
                     }
@@ -1245,6 +1304,7 @@ impl HubRuntime {
                                         terminal_id: tid,
                                         ownership: ActiveTerminalOwnership {
                                             owner_principal_id: ctx.principal.id.clone(),
+                                            owner_user_id: ctx.principal.owner_user_id.clone(),
                                             labels,
                                         },
                                     })
@@ -1315,8 +1375,13 @@ impl HubRuntime {
                                         );
                                     }
                                 }
-                                ctx.principal.is_admin()
-                                    || own.owner_principal_id == ctx.principal.id
+                                self.policy
+                                    .check_terminal_owner_with_user(
+                                        &ctx.principal,
+                                        &own.owner_principal_id,
+                                        own.owner_user_id.as_deref(),
+                                    )
+                                    .is_ok()
                             } else {
                                 ctx.principal.is_admin()
                             }
@@ -1328,6 +1393,29 @@ impl HubRuntime {
         }
 
         resp
+    }
+
+    fn resolve_target_machine_with_selector(
+        &self,
+        principal: &PrincipalRecord,
+        machine: Option<&str>,
+        selector: Option<&MachineSelector>,
+    ) -> Result<String, RpcError> {
+        if let Some(mid) = machine.filter(|s| !s.is_empty()) {
+            return Ok(mid.to_string());
+        }
+        if let Some(sel) = selector {
+            return self
+                .relay
+                .select_machine(principal, sel, &self.policy)
+                .ok_or_else(|| {
+                    RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        "no online machine matches `machine_selector`",
+                    )
+                });
+        }
+        self.resolve_target_machine(None)
     }
 
     fn resolve_target_machine(&self, machine: Option<&str>) -> Result<String, RpcError> {
@@ -1484,7 +1572,7 @@ impl HubRuntime {
         let worker_req = RpcRequest::new(
             req_id.clone(),
             "agent._worker_profile_list",
-            serde_json::to_value(WorkerProfileListParams {}).unwrap_or(Value::Null),
+            serde_json::json!({ "refresh": params.refresh }),
         );
         let (resp, _) = self.relay.forward_rpc(None, &machine_id, worker_req).await;
         if resp.error.is_some() {
@@ -1545,10 +1633,11 @@ impl HubRuntime {
             }
             Err(e) => return RpcResponse::err(Some(req_id), e),
         };
-        if let Err(e) = self
-            .policy
-            .check_agent_session_owner(&ctx.principal, &src.owner_principal_id)
-        {
+        if let Err(e) = self.policy.check_agent_session_owner_with_user(
+            &ctx.principal,
+            &src.owner_principal_id,
+            src.owner_user_id.as_deref(),
+        ) {
             return RpcResponse::err(Some(req_id), e);
         }
         if let Err(e) = self
@@ -1629,6 +1718,7 @@ impl HubRuntime {
         let new_rec = AgentSessionRecord {
             session_id: new_session_id,
             owner_principal_id: ctx.principal.id.clone(),
+            owner_user_id: ctx.principal.owner_user_id.clone(),
             machine_id: src.machine_id.clone(),
             profile_id: src.profile_id.clone(),
             bound_agent_id: src.bound_agent_id.clone(),
@@ -1743,10 +1833,11 @@ impl HubRuntime {
             }
             Err(e) => return RpcResponse::err(Some(req_id), e),
         };
-        if let Err(e) = self
-            .policy
-            .check_agent_session_owner(&ctx.principal, &sess_rec.owner_principal_id)
-        {
+        if let Err(e) = self.policy.check_agent_session_owner_with_user(
+            &ctx.principal,
+            &sess_rec.owner_principal_id,
+            sess_rec.owner_user_id.as_deref(),
+        ) {
             return RpcResponse::err(Some(req_id), e);
         }
         if let Err(e) = self
@@ -1864,10 +1955,11 @@ impl HubRuntime {
             }
             Err(e) => return RpcResponse::err(Some(req_id), e),
         };
-        if let Err(e) = self
-            .policy
-            .check_agent_session_owner(&ctx.principal, &sess_rec.owner_principal_id)
-        {
+        if let Err(e) = self.policy.check_agent_session_owner_with_user(
+            &ctx.principal,
+            &sess_rec.owner_principal_id,
+            sess_rec.owner_user_id.as_deref(),
+        ) {
             return RpcResponse::err(Some(req_id), e);
         }
         if let Err(e) = self
@@ -1920,10 +2012,11 @@ impl HubRuntime {
             }
             Err(e) => return RpcResponse::err(Some(req_id), e),
         };
-        if let Err(e) = self
-            .policy
-            .check_agent_session_owner(&ctx.principal, &sess_rec.owner_principal_id)
-        {
+        if let Err(e) = self.policy.check_agent_session_owner_with_user(
+            &ctx.principal,
+            &sess_rec.owner_principal_id,
+            sess_rec.owner_user_id.as_deref(),
+        ) {
             return RpcResponse::err(Some(req_id), e);
         }
         if let Err(e) = self
@@ -1951,6 +2044,7 @@ impl HubRuntime {
     }
 }
 
+#[cfg(feature = "cloud")]
 #[async_trait]
 impl RpcDispatcher for HubRuntime {
     async fn dispatch(&self, ctx: &CallContext, req: RpcRequest) -> RpcResponse {
@@ -1959,6 +2053,7 @@ impl RpcDispatcher for HubRuntime {
     }
 }
 
+#[cfg(feature = "cloud")]
 #[async_trait]
 impl SessionAcceptor for HubRuntime {
     async fn accept_session(
@@ -1984,6 +2079,7 @@ impl SessionAcceptor for HubRuntime {
     }
 }
 
+#[cfg(feature = "cloud")]
 #[async_trait]
 impl SessionHandler for HubRuntime {
     async fn handle_request(&self, session: SessionHandle, req: RpcRequest) -> RpcResponse {
@@ -2049,6 +2145,7 @@ impl SessionHandler for HubRuntime {
     }
 }
 
+#[cfg(feature = "cloud")]
 #[async_trait]
 impl Authenticator for HubRuntime {
     async fn verify_ssh_pubkey(&self, fp: &str) -> Result<Option<PrincipalRecord>> {
@@ -2132,6 +2229,7 @@ impl Authenticator for HubRuntime {
     }
 }
 
+#[cfg(feature = "cloud")]
 #[async_trait]
 impl EventStreamSource for HubRuntime {
     async fn subscribe_events(
@@ -2147,6 +2245,7 @@ impl EventStreamSource for HubRuntime {
     }
 }
 
+#[cfg(feature = "cloud")]
 impl HealthMetricsSource for HubRuntime {
     fn health_status(&self) -> HealthSnapshot {
         let role = self.config.read().unwrap().role.as_str().to_string();
@@ -2205,6 +2304,7 @@ impl HealthMetricsSource for HubRuntime {
 // WorkerRuntime
 // ============================================================================
 
+#[cfg(feature = "worker")]
 struct WorkerLifecycleGuard {
     terminals: TerminalService,
     harness: HarnessManager,
@@ -2213,6 +2313,7 @@ struct WorkerLifecycleGuard {
     inbox_bridge_cancel: Arc<Mutex<Option<tokio_util::sync::CancellationToken>>>,
 }
 
+#[cfg(feature = "worker")]
 impl WorkerLifecycleGuard {
     fn shutdown_all(&self) {
         if let Some(tok) = self.inbox_bridge_cancel.lock().unwrap().take() {
@@ -2227,14 +2328,17 @@ impl WorkerLifecycleGuard {
     }
 }
 
+#[cfg(feature = "worker")]
 impl Drop for WorkerLifecycleGuard {
     fn drop(&mut self) {
         self.shutdown_all();
     }
 }
 
+#[cfg(feature = "worker")]
 struct WeakWorkerSessionHandler(Weak<WorkerRuntime>);
 
+#[cfg(feature = "worker")]
 #[async_trait]
 impl SessionHandler for WeakWorkerSessionHandler {
     async fn handle_request(&self, session: SessionHandle, req: RpcRequest) -> RpcResponse {
@@ -2254,7 +2358,12 @@ impl SessionHandler for WeakWorkerSessionHandler {
     }
 }
 
+/// Capacity of the Worker's in-memory `LocalEventRing` (no disk persistence).
+#[cfg(feature = "worker")]
+const LOCAL_EVENT_RING_CAP: usize = 1024;
+
 /// Worker `core` runtime (zero inbound network listeners; enforces `WorkerLocalSandbox`).
+#[cfg(feature = "worker")]
 #[derive(Clone)]
 pub struct WorkerRuntime {
     pub machine_id: String,
@@ -2268,14 +2377,18 @@ pub struct WorkerRuntime {
     epoch_id: String,
     reloader: Arc<RwLock<Option<Arc<dyn ConfigReloader>>>>,
     upstream_session: Arc<Mutex<Option<SessionHandle>>>,
+    cloud_uplink_shutdown: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     inbox_bridge_cancel: Arc<Mutex<Option<tokio_util::sync::CancellationToken>>>,
     local_event_tx: tokio::sync::broadcast::Sender<EventEnvelope>,
+    local_event_ring: Arc<Mutex<VecDeque<EventEnvelope>>>,
     local_event_seq: Arc<std::sync::atomic::AtomicU64>,
+    local_sessions: Arc<Mutex<HashMap<String, AgentSessionRecord>>>,
     started_at: Instant,
     self_weak: Arc<RwLock<Weak<WorkerRuntime>>>,
     lifecycle: Arc<WorkerLifecycleGuard>,
 }
 
+#[cfg(feature = "worker")]
 impl WorkerRuntime {
     pub fn new(
         machine_id: String,
@@ -2337,9 +2450,14 @@ impl WorkerRuntime {
             epoch_id: epoch_id.clone(),
             reloader: Arc::new(RwLock::new(None)),
             upstream_session,
+            cloud_uplink_shutdown: Arc::new(Mutex::new(None)),
             inbox_bridge_cancel,
             local_event_tx,
+            local_event_ring: Arc::new(Mutex::new(VecDeque::with_capacity(
+                LOCAL_EVENT_RING_CAP.min(256),
+            ))),
             local_event_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            local_sessions: Arc::new(Mutex::new(HashMap::new())),
             started_at: Instant::now(),
             self_weak: Arc::new(RwLock::new(Weak::new())),
             lifecycle,
@@ -2402,28 +2520,67 @@ impl WorkerRuntime {
                         session_id,
                         native_session_id,
                         resolved_cwd,
-                    } => EventPayload::AgentSessionChanged {
-                        machine_id: w.machine_id.clone(),
-                        session_id,
-                        profile_id: String::new(),
-                        state: AgentSessionState::Active,
-                        native_session_id: Some(native_session_id),
-                        resolved_cwd,
-                    },
+                    } => {
+                        let profile_id = {
+                            let mut sessions = w.local_sessions.lock().unwrap();
+                            if let Some(rec) = sessions.get_mut(&session_id) {
+                                rec.native_session_id = Some(native_session_id.clone());
+                                if let Some(ref cwd) = resolved_cwd {
+                                    rec.cwd = Some(cwd.clone());
+                                }
+                                rec.updated_at_ms = crate::harness::now_unix_ms();
+                                rec.profile_id.clone()
+                            } else {
+                                String::new()
+                            }
+                        };
+                        EventPayload::AgentSessionChanged {
+                            machine_id: w.machine_id.clone(),
+                            session_id,
+                            profile_id,
+                            state: AgentSessionState::Active,
+                            native_session_id: Some(native_session_id),
+                            resolved_cwd,
+                        }
+                    }
                     WorkerEvent::AgentTurnStateChanged {
                         session_id,
                         turn_id,
                         state,
                         stop_reason,
-                    } => EventPayload::AgentTurnStateChanged {
-                        machine_id: w.machine_id.clone(),
-                        session_id,
-                        turn_id,
-                        state,
-                        stop_reason,
-                    },
+                    } => {
+                        {
+                            let mut sessions = w.local_sessions.lock().unwrap();
+                            if let Some(rec) = sessions.get_mut(&session_id) {
+                                rec.updated_at_ms = crate::harness::now_unix_ms();
+                                if state.is_terminal() {
+                                    if rec.active_turn_id.as_deref() == Some(&turn_id) {
+                                        rec.active_turn_id = None;
+                                        rec.active_turn_state = None;
+                                    }
+                                    rec.last_turn_id = Some(turn_id.clone());
+                                } else {
+                                    rec.active_turn_id = Some(turn_id.clone());
+                                    rec.active_turn_state = Some(state);
+                                }
+                            }
+                        }
+                        EventPayload::AgentTurnStateChanged {
+                            machine_id: w.machine_id.clone(),
+                            session_id,
+                            turn_id,
+                            state,
+                            stop_reason,
+                        }
+                    }
+                    WorkerEvent::AgentProfilesChanged { profiles } => {
+                        EventPayload::AgentProfilesChanged {
+                            machine_id: w.machine_id.clone(),
+                            profiles,
+                        }
+                    }
                 };
-                let _ = w.local_event_tx.send(EventEnvelope {
+                let env = EventEnvelope {
                     epoch_id: w.epoch_id.clone(),
                     seq,
                     timestamp_ms: std::time::SystemTime::now()
@@ -2432,7 +2589,15 @@ impl WorkerRuntime {
                         .unwrap_or(0),
                     trace_id: None,
                     payload,
-                });
+                };
+                {
+                    let mut ring = w.local_event_ring.lock().unwrap();
+                    ring.push_back(env.clone());
+                    while ring.len() > LOCAL_EVENT_RING_CAP {
+                        ring.pop_front();
+                    }
+                }
+                let _ = w.local_event_tx.send(env);
             });
         worker
             .terminals
@@ -2450,7 +2615,120 @@ impl WorkerRuntime {
 
     /// Closes Worker's upstream session, local IPC sessions, and holder IPC client cleanly.
     pub fn shutdown(&self) {
+        self.disconnect_cloud();
         self.lifecycle.shutdown_all();
+    }
+
+    /// Dynamically connects this running Worker to a Cloud server without interrupting active
+    /// PTYs or local agent sessions. Replaces any previous uplink loop.
+    pub fn connect_cloud(self: &Arc<Self>, dialer: Arc<dyn TransportDialer>) {
+        self.disconnect_cloud();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        *self.cloud_uplink_shutdown.lock().unwrap() = Some(tx);
+        let worker = Arc::clone(self);
+        tokio::spawn(async move {
+            worker.run_reverse_tunnel_loop(dialer, rx).await;
+        });
+    }
+
+    /// Gracefully stops the Cloud uplink loop & `InboxBridge` while keeping local PTYs and
+    /// local agent sessions alive.
+    pub fn disconnect_cloud(&self) {
+        if let Some(tx) = self.cloud_uplink_shutdown.lock().unwrap().take() {
+            let _ = tx.send(true);
+        }
+        self.stop_inbox_bridges();
+        if let Some(sess) = self.upstream_session.lock().unwrap().take() {
+            sess.close();
+        }
+    }
+
+    /// Returns a snapshot of currently active in-memory local agent sessions (for Cloud Adopt).
+    pub fn active_local_sessions(&self) -> Vec<AgentSessionRecord> {
+        self.local_sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.state == AgentSessionState::Active)
+            .cloned()
+            .collect()
+    }
+
+    /// Polls the in-memory `LocalEventRing` with Cloud-compatible `(epoch_id, seq)` cursor
+    /// and `ResyncRequired` semantics.
+    pub fn poll_local_events(&self, params: EventsPollParams) -> EventsPollResult {
+        let limit = clamp_list_limit(params.limit);
+        let scopes = params.scopes.unwrap_or_default();
+        let current_seq = self
+            .local_event_seq
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let ring = self.local_event_ring.lock().unwrap();
+        let oldest_seq = ring
+            .front()
+            .map(|e| e.seq)
+            .unwrap_or(current_seq.saturating_add(1));
+
+        let Some(cursor) = params.cursor else {
+            return EventsPollResult {
+                events: Vec::new(),
+                next_cursor: EventCursor {
+                    epoch_id: self.epoch_id.clone(),
+                    seq: current_seq,
+                },
+            };
+        };
+
+        if cursor.epoch_id != self.epoch_id || cursor.seq.saturating_add(1) < oldest_seq {
+            let dropped = if cursor.epoch_id != self.epoch_id {
+                current_seq
+            } else {
+                oldest_seq.saturating_sub(cursor.seq.saturating_add(1))
+            };
+            let resync = EventEnvelope {
+                epoch_id: self.epoch_id.clone(),
+                seq: current_seq,
+                timestamp_ms: crate::harness::now_unix_ms(),
+                trace_id: None,
+                payload: EventPayload::ResyncRequired {
+                    new_epoch_id: self.epoch_id.clone(),
+                    current_seq,
+                    dropped_count: dropped,
+                    affected_scopes: EventScope::ALL.to_vec(),
+                },
+            };
+            return EventsPollResult {
+                events: vec![resync],
+                next_cursor: EventCursor {
+                    epoch_id: self.epoch_id.clone(),
+                    seq: current_seq,
+                },
+            };
+        }
+
+        let mut events = Vec::new();
+        let mut last_seq = cursor.seq;
+        for env in ring.iter().filter(|e| e.seq > cursor.seq) {
+            if !scopes.is_empty() {
+                if let Some(sc) = env.payload.scope() {
+                    if !scopes.contains(&sc) {
+                        last_seq = env.seq;
+                        continue;
+                    }
+                }
+            }
+            if events.len() >= limit {
+                break;
+            }
+            last_seq = env.seq;
+            events.push(env.clone());
+        }
+        EventsPollResult {
+            events,
+            next_cursor: EventCursor {
+                epoch_id: self.epoch_id.clone(),
+                seq: last_seq.max(cursor.seq),
+            },
+        }
     }
 
     pub fn bind_upstream_session(&self, session: SessionHandle) {
@@ -2567,9 +2845,40 @@ impl WorkerRuntime {
                         )
                         .await;
 
-                    // 2) machine.register_tunnel with surviving active_terminal_ids & active_turn_ids
-                    let active_tids = self.terminals.active_terminal_ids();
+                    // 2) machine.register_tunnel with surviving terminals, local sessions & capability manifest
+                    let active_terminals: Vec<TerminalSummary> = self
+                        .terminals
+                        .list()
+                        .items
+                        .into_iter()
+                        .map(|t| TerminalSummary {
+                            terminal_id: t.terminal_id,
+                            labels: t.labels,
+                        })
+                        .collect();
+                    let active_tids: Vec<String> = active_terminals
+                        .iter()
+                        .map(|t| t.terminal_id.clone())
+                        .collect();
                     let active_turns = self.harness.active_turn_ids();
+                    let active_sessions: Vec<WorkerSessionSummary> = self
+                        .active_local_sessions()
+                        .into_iter()
+                        .map(|s| WorkerSessionSummary {
+                            session_id: s.session_id,
+                            profile_id: s.profile_id,
+                            cwd: s.cwd,
+                            extra_dirs: s.extra_dirs,
+                            model: s.model,
+                            access: s.access,
+                            native_session_id: s.native_session_id,
+                            labels: s.labels,
+                            active_turn_id: s.active_turn_id,
+                            active_turn_state: s.active_turn_state,
+                            created_at_ms: s.created_at_ms,
+                        })
+                        .collect();
+                    let agent_profiles = self.harness.profile_list().await.items;
                     let _ = sess
                         .call_rpc(
                             "machine.register_tunnel",
@@ -2582,6 +2891,10 @@ impl WorkerRuntime {
                                     FeatureFlag::ExecStderrFrame
                                 ],
                                 "os": std::env::consts::OS,
+                                "arch": std::env::consts::ARCH,
+                                "agent_profiles": agent_profiles,
+                                "active_terminals": active_terminals,
+                                "active_sessions": active_sessions,
                                 "active_terminal_ids": active_tids,
                                 "active_turn_ids": active_turns
                             }),
@@ -2852,8 +3165,303 @@ impl WorkerRuntime {
                 (_, Err(e)) => RpcResponse::err(Some(req.id), e),
             },
 
+            // ---- Standard Local Agent Facade (`agent.*` for offline / embedded ewe mode) ----
+            "agent.profile_list" => {
+                let refresh = parse_params::<AgentProfileListParams>(&req.params)
+                    .map(|p| p.refresh)
+                    .unwrap_or(false);
+                ok_json(req.id, self.harness.profile_list_with_refresh(refresh).await)
+            }
+            "agent.session_open" => match parse_params::<AgentSessionOpenParams>(&req.params) {
+                Ok(p) => {
+                    let now = crate::harness::now_unix_ms();
+                    let session_id = format!("as_{}", ulid::Ulid::new());
+                    let record = AgentSessionRecord {
+                        session_id: session_id.clone(),
+                        owner_principal_id: ctx.principal.id.clone(),
+                        owner_user_id: ctx.principal.owner_user_id.clone(),
+                        machine_id: self.machine_id.clone(),
+                        profile_id: p.profile_id,
+                        bound_agent_id: p.bound_agent_id,
+                        forked_from_session_id: None,
+                        native_session_id: p.native_session_id,
+                        cwd: p.cwd,
+                        extra_dirs: p.extra_dirs,
+                        model: p.model,
+                        access: p.access.unwrap_or(AgentAccessLevel::Workspace),
+                        state: AgentSessionState::Active,
+                        labels: p.labels,
+                        created_at_ms: now,
+                        updated_at_ms: now,
+                        active_turn_id: None,
+                        active_turn_state: None,
+                        last_turn_id: None,
+                    };
+                    self.local_sessions
+                        .lock()
+                        .unwrap()
+                        .insert(session_id, record.clone());
+                    ok_json(req.id, record)
+                }
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.session_get" => match parse_params::<AgentSessionGetParams>(&req.params) {
+                Ok(p) => match self.local_sessions.lock().unwrap().get(&p.session_id).cloned() {
+                    Some(rec) => ok_json(req.id, rec),
+                    None => RpcResponse::err(
+                        Some(req.id),
+                        RpcError::from_kind(
+                            ErrorKind::NotFound,
+                            format!("session `{}` not found", p.session_id),
+                        ),
+                    ),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.session_list" => match parse_params::<AgentSessionListParams>(&req.params) {
+                Ok(p) => {
+                    let mut items: Vec<AgentSessionRecord> = self
+                        .local_sessions
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .filter(|s| {
+                            p.profile_id.as_deref().is_none_or(|pid| s.profile_id == pid)
+                                && p.state.is_none_or(|st| s.state == st)
+                                && p.bound_agent_id
+                                    .as_deref()
+                                    .is_none_or(|bid| s.bound_agent_id.as_deref() == Some(bid))
+                        })
+                        .cloned()
+                        .collect();
+                    items.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+                    let (paged, next_cursor) = crate::services::paginate_sorted(
+                        items,
+                        p.cursor.as_deref(),
+                        p.limit,
+                        |s| s.session_id.as_str(),
+                    );
+                    ok_json(
+                        req.id,
+                        AgentSessionListResult {
+                            items: paged,
+                            next_cursor,
+                        },
+                    )
+                }
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.session_close" => match parse_params::<AgentSessionCloseParams>(&req.params) {
+                Ok(p) => {
+                    let profile_id = {
+                        let mut guard = self.local_sessions.lock().unwrap();
+                        guard.get_mut(&p.session_id).map(|rec| {
+                            rec.state = AgentSessionState::Closed;
+                            rec.updated_at_ms = crate::harness::now_unix_ms();
+                            rec.profile_id.clone()
+                        })
+                    };
+                    match profile_id {
+                        Some(pid) => match self
+                            .harness
+                            .session_close(crate::harness::WorkerSessionCloseParams {
+                                session_id: p.session_id,
+                                profile_id: pid,
+                            })
+                            .await
+                        {
+                            Ok(r) => ok_json(req.id, r),
+                            Err(e) => RpcResponse::err(Some(req.id), e),
+                        },
+                        None => RpcResponse::err(
+                            Some(req.id),
+                            RpcError::from_kind(
+                                ErrorKind::NotFound,
+                                format!("session `{}` not found", p.session_id),
+                            ),
+                        ),
+                    }
+                }
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.session_fork" => match parse_params::<AgentSessionForkParams>(&req.params) {
+                Ok(p) => {
+                    let source = self
+                        .local_sessions
+                        .lock()
+                        .unwrap()
+                        .get(&p.from_session_id)
+                        .cloned();
+                    match source {
+                        None => RpcResponse::err(
+                            Some(req.id),
+                            RpcError::from_kind(
+                                ErrorKind::NotFound,
+                                format!("session `{}` not found", p.from_session_id),
+                            ),
+                        ),
+                        Some(src) => match src.native_session_id.clone() {
+                            None => RpcResponse::err(
+                                Some(req.id),
+                                RpcError::from_kind(
+                                    ErrorKind::Conflict,
+                                    "source session has no native_session_id yet",
+                                ),
+                            ),
+                            Some(from_native) => {
+                                let new_session_id = format!("as_{}", ulid::Ulid::new());
+                                let eff_model = p.model.or(src.model);
+                                let eff_access = p.access.unwrap_or(src.access);
+                                match self
+                                    .harness
+                                    .fork_session(crate::harness::WorkerSessionForkParams {
+                                        new_session_id: new_session_id.clone(),
+                                        from_session_id: src.session_id.clone(),
+                                        from_native_session_id: from_native,
+                                        profile_id: src.profile_id.clone(),
+                                        cwd: src.cwd.clone(),
+                                        extra_dirs: src.extra_dirs.clone(),
+                                        model: eff_model.clone(),
+                                        access: eff_access,
+                                        mcp_servers: Vec::new(),
+                                        principal_id: Some(ctx.principal.id.clone()),
+                                        idempotency_key: None,
+                                    })
+                                    .await
+                                {
+                                    Ok(fork_res) => {
+                                        let now = crate::harness::now_unix_ms();
+                                        let rec = AgentSessionRecord {
+                                            session_id: new_session_id.clone(),
+                                            owner_principal_id: ctx.principal.id.clone(),
+                                            owner_user_id: ctx.principal.owner_user_id.clone(),
+                                            machine_id: self.machine_id.clone(),
+                                            profile_id: src.profile_id,
+                                            bound_agent_id: src.bound_agent_id,
+                                            forked_from_session_id: Some(src.session_id),
+                                            native_session_id: Some(fork_res.native_session_id),
+                                            cwd: src.cwd,
+                                            extra_dirs: src.extra_dirs,
+                                            model: eff_model,
+                                            access: eff_access,
+                                            state: AgentSessionState::Active,
+                                            labels: p.labels.unwrap_or(src.labels),
+                                            created_at_ms: now,
+                                            updated_at_ms: now,
+                                            active_turn_id: None,
+                                            active_turn_state: None,
+                                            last_turn_id: None,
+                                        };
+                                        self.local_sessions
+                                            .lock()
+                                            .unwrap()
+                                            .insert(new_session_id, rec.clone());
+                                        ok_json(req.id, rec)
+                                    }
+                                    Err(e) => RpcResponse::err(Some(req.id), e),
+                                }
+                            }
+                        },
+                    }
+                }
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.turn_start" => match parse_params::<AgentTurnStartParams>(&req.params) {
+                Ok(p) => {
+                    let sess_rec = self
+                        .local_sessions
+                        .lock()
+                        .unwrap()
+                        .get(&p.session_id)
+                        .cloned();
+                    match sess_rec {
+                        None => RpcResponse::err(
+                            Some(req.id),
+                            RpcError::from_kind(
+                                ErrorKind::NotFound,
+                                format!("session `{}` not found", p.session_id),
+                            ),
+                        ),
+                        Some(rec) => {
+                            let turn_id = format!("at_{}", ulid::Ulid::new());
+                            match self
+                                .harness
+                                .turn_start(crate::harness::WorkerTurnStartParams {
+                                    turn_id,
+                                    session_id: rec.session_id,
+                                    profile_id: rec.profile_id,
+                                    native_session_id: rec.native_session_id,
+                                    cwd: rec.cwd,
+                                    extra_dirs: rec.extra_dirs,
+                                    prompt: p.prompt,
+                                    model: p.model.or(rec.model),
+                                    effort: p.effort,
+                                    mode: p.mode,
+                                    config_overrides: p.config_overrides,
+                                    access: p.access.unwrap_or(rec.access),
+                                    approval_mode: p.approval_mode,
+                                    permission_timeout_ms: p.permission_timeout_ms,
+                                    mcp_servers: Vec::new(),
+                                    principal_id: Some(ctx.principal.id.clone()),
+                                    idempotency_key: None,
+                                })
+                                .await
+                            {
+                                Ok(r) => ok_json(req.id, r),
+                                Err(e) => RpcResponse::err(Some(req.id), e),
+                            }
+                        }
+                    }
+                }
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.turn_attach" => match (session, parse_params::<AgentTurnAttachParams>(&req.params)) {
+                (Some(s), Ok(p)) => match self
+                    .harness
+                    .turn_attach(
+                        s,
+                        crate::harness::WorkerTurnAttachParams {
+                            session_id: p.session_id,
+                            turn_id: p.turn_id,
+                            after_seq: p.after_seq,
+                        },
+                    )
+                    .await
+                {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                (None, _) => RpcResponse::err(
+                    Some(req.id),
+                    RpcError::from_kind(ErrorKind::UnsupportedMode, "requires framed session"),
+                ),
+                (_, Err(e)) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.turn_cancel" => match parse_params::<AgentTurnCancelParams>(&req.params) {
+                Ok(p) => match self
+                    .harness
+                    .turn_cancel(crate::harness::WorkerTurnCancelParams {
+                        session_id: p.session_id,
+                        turn_id: p.turn_id,
+                        reason: p.reason,
+                    })
+                    .await
+                {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+
             // ---- Internal Managed Agent Harness RPCs (`agent._worker_*`) ----
-            "agent._worker_profile_list" => ok_json(req.id, self.harness.profile_list().await),
+            "agent._worker_profile_list" => {
+                let refresh = req
+                    .params
+                    .get("refresh")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                ok_json(req.id, self.harness.profile_list_with_refresh(refresh).await)
+            }
             "agent._worker_active_turns" => ok_json(req.id, self.harness.active_turns_result()),
             "agent._worker_session_fork" => match parse_params(&req.params) {
                 Ok(p) => match self.harness.fork_session(p).await {
@@ -2895,7 +3503,13 @@ impl WorkerRuntime {
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
 
-            // ---- Local events.subscribe (for `--via` Hub event bridge) ----
+            // ---- Local events.poll (in-memory LocalEventRing) ----
+            "events.poll" => match parse_params::<EventsPollParams>(&req.params) {
+                Ok(p) => ok_json(req.id, self.poll_local_events(p)),
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+
+            // ---- Local events.subscribe (for `--via` Hub event bridge & embedded ewe) ----
             "events.subscribe" => match session {
                 Some(s) => {
                     let scopes = parse_params::<EventsSubscribeParams>(&req.params)
@@ -2959,6 +3573,7 @@ impl WorkerRuntime {
     }
 }
 
+#[cfg(feature = "worker")]
 #[async_trait]
 impl RpcDispatcher for WorkerRuntime {
     async fn dispatch(&self, ctx: &CallContext, req: RpcRequest) -> RpcResponse {
@@ -2967,6 +3582,7 @@ impl RpcDispatcher for WorkerRuntime {
     }
 }
 
+#[cfg(feature = "worker")]
 #[async_trait]
 impl SessionAcceptor for WorkerRuntime {
     async fn accept_session(
@@ -2985,6 +3601,7 @@ impl SessionAcceptor for WorkerRuntime {
     }
 }
 
+#[cfg(feature = "worker")]
 #[async_trait]
 impl SessionHandler for WorkerRuntime {
     async fn handle_request(&self, session: SessionHandle, req: RpcRequest) -> RpcResponse {

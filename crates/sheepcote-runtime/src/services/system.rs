@@ -1,25 +1,34 @@
 //! `system` namespace service (`hello`, `ping`, `discover`, `status`,
 //! `reload`, `inspect`, and admin-only `principal_*` / `token_create`).
 
+#[cfg(feature = "cloud")]
 use crate::hub_relay::HubRelay;
+#[cfg(feature = "cloud")]
 use crate::services::paginate_sorted;
-use crate::session::{SessionHandle, SessionRegistry};
+use crate::session::SessionHandle;
+#[cfg(feature = "cloud")]
+use crate::session::SessionRegistry;
+#[cfg(feature = "cloud")]
 use rand::RngCore;
 use sheepcote_core::ports::ConfigReloader;
+use sheepcote_proto::methods::{FeatureFlag, HelloParams, HelloResult, PingResult, ReloadResult};
+#[cfg(feature = "cloud")]
 use sheepcote_proto::methods::{
-    FeatureFlag, HelloParams, HelloResult, InspectResult, PingResult, PrincipalListParams,
-    PrincipalListResult, PrincipalRevokeParams, PrincipalRevokeResult, PrincipalUpsertParams,
-    PrincipalUpsertResult, ReloadResult, StatusResult, TokenCreateParams, TokenCreateResult,
-    TokenMode,
+    InspectResult, PrincipalListParams, PrincipalListResult, PrincipalRevokeParams,
+    PrincipalRevokeResult, PrincipalUpsertParams, PrincipalUpsertResult, StatusResult,
+    TokenCreateParams, TokenCreateResult, TokenMode,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
+#[cfg(feature = "cloud")]
 use sheepcote_storage::{
     sha256_hex, BlobManager, CommandResult, EnrollmentTokenRecord, StorageCommand, StorageHandle,
 };
 use std::sync::Arc;
+#[cfg(feature = "cloud")]
 use std::time::Instant;
 
 /// Generates a 32-byte cryptographically random lowercase hex bearer/enrollment token.
+#[cfg(feature = "cloud")]
 pub fn generate_random_token() -> String {
     let mut raw = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut raw);
@@ -64,6 +73,7 @@ pub fn handle_ping(now_ms: u64) -> PingResult {
     PingResult { ts_ms: now_ms }
 }
 
+#[cfg(feature = "cloud")]
 pub fn handle_status(
     role: &str,
     started_at: Instant,
@@ -101,6 +111,7 @@ pub async fn handle_reload(
     })
 }
 
+#[cfg(feature = "cloud")]
 pub async fn handle_inspect(
     registry: &SessionRegistry,
     relay: &HubRelay,
@@ -120,6 +131,7 @@ pub async fn handle_inspect(
     })
 }
 
+#[cfg(feature = "cloud")]
 pub async fn handle_principal_upsert(
     storage: &StorageHandle,
     params: PrincipalUpsertParams,
@@ -174,6 +186,7 @@ pub async fn handle_principal_upsert(
     })
 }
 
+#[cfg(feature = "cloud")]
 pub async fn handle_principal_revoke(
     storage: &StorageHandle,
     registry: &SessionRegistry,
@@ -200,6 +213,7 @@ pub async fn handle_principal_revoke(
     })
 }
 
+#[cfg(feature = "cloud")]
 pub fn handle_principal_list(
     storage: &StorageHandle,
     params: PrincipalListParams,
@@ -215,6 +229,7 @@ pub fn handle_principal_list(
     PrincipalListResult { items, next_cursor }
 }
 
+#[cfg(feature = "cloud")]
 pub async fn handle_token_create(
     storage: &StorageHandle,
     params: TokenCreateParams,
@@ -244,6 +259,7 @@ pub async fn handle_token_create(
                 token_id: token_id.clone(),
                 token_hash,
                 role: params.role,
+                owner_user_id: None,
                 allowed_machines: params.allowed_machines,
                 created_at_ms: now,
                 expires_at_ms,

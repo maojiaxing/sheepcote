@@ -25,6 +25,7 @@ async fn full_storage_commands_indexes_gc_and_dump_coverage() {
     ns.insert("*".into(), NamespaceAccess::ReadWrite);
     let admin = PrincipalRecord {
         id: "admin".into(),
+        owner_user_id: None,
         roles: vec!["admin".into()],
         pubkey_fingerprints: vec!["SHA256:adm".into()],
         cert_sha256_fingerprints: vec!["AABBCCDD".into()],
@@ -70,6 +71,7 @@ async fn full_storage_commands_indexes_gc_and_dump_coverage() {
                 token_id: "tok1".into(),
                 token_hash: tok_hash.clone(),
                 role: "node".into(),
+                owner_user_id: None,
                 allowed_machines: vec!["m1".into()],
                 created_at_ms: now,
                 expires_at_ms: now + 60_000,
@@ -145,6 +147,7 @@ async fn full_storage_commands_indexes_gc_and_dump_coverage() {
             terminal_id: "t1".into(),
             ownership: ActiveTerminalOwnership {
                 owner_principal_id: "admin".into(),
+                owner_user_id: None,
                 labels: BTreeMap::new(),
             },
         })
@@ -156,6 +159,7 @@ async fn full_storage_commands_indexes_gc_and_dump_coverage() {
             terminal_id: "t2".into(),
             ownership: ActiveTerminalOwnership {
                 owner_principal_id: "admin".into(),
+                owner_user_id: None,
                 labels: BTreeMap::new(),
             },
         })
@@ -561,6 +565,7 @@ async fn full_storage_commands_indexes_gc_and_dump_coverage() {
             terminal_id: "dump-t".into(),
             ownership: ActiveTerminalOwnership {
                 owner_principal_id: "admin".into(),
+                owner_user_id: None,
                 labels: BTreeMap::new(),
             },
         })
@@ -572,6 +577,7 @@ async fn full_storage_commands_indexes_gc_and_dump_coverage() {
                 token_id: "dump-tok".into(),
                 token_hash: "supersecret".into(),
                 role: "node".into(),
+                owner_user_id: None,
                 allowed_machines: vec!["*".into()],
                 created_at_ms: now,
                 expires_at_ms: now + 999_999,

@@ -1,9 +1,169 @@
-//! Built-in ACP Presets (`pi` Phase 1 flagship, `acp` generic, `gemini`, `opencode`, `cursor`, `kiro`)
-//! and command/argument resolution.
+//! Built-in ACP Presets (`pi`, `gemini`, `opencode`, `cursor`, `kiro`, `claude`, `codex`, `acp`)
+//! command/argument resolution, and read-only local Agent auto-discovery.
 
 use sheepcote_core::config::{AgentModelStrategy, AgentProfileConfig};
-use sheepcote_proto::methods::AgentAccessLevel;
+use sheepcote_proto::methods::{
+    AgentAccessLevel, AgentAuthStatus, AgentHarnessCapabilities, AgentProfileInfo,
+    AgentProfileSource,
+};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+/// Built-in ACP-compatible agent detector entry (single source of truth for discovery).
+#[derive(Debug, Clone, Copy)]
+pub struct KnownAcpPreset {
+    pub preset: &'static str,
+    pub display_name: &'static str,
+    pub binary: &'static str,
+    /// Env vars whose non-empty presence indicates credentials are likely configured.
+    pub auth_env_vars: &'static [&'static str],
+    /// Relative paths under `$HOME` whose existence indicates credentials are likely configured.
+    pub auth_home_files: &'static [&'static str],
+}
+
+/// Known ACP-compatible binaries scanned by `AgentDiscovery` (read-only).
+pub const KNOWN_ACP_PRESETS: &[KnownAcpPreset] = &[
+    KnownAcpPreset {
+        preset: "pi",
+        display_name: "Pi",
+        binary: "pi-acp",
+        auth_env_vars: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
+        auth_home_files: &[".pi/agent/auth.json"],
+    },
+    KnownAcpPreset {
+        preset: "claude",
+        display_name: "Claude Code (ACP)",
+        binary: "claude-code-acp",
+        auth_env_vars: &["ANTHROPIC_API_KEY"],
+        auth_home_files: &[".claude/.credentials.json", ".claude.json"],
+    },
+    KnownAcpPreset {
+        preset: "codex",
+        display_name: "Codex (ACP)",
+        binary: "codex-acp",
+        auth_env_vars: &["OPENAI_API_KEY"],
+        auth_home_files: &[".codex/auth.json"],
+    },
+    KnownAcpPreset {
+        preset: "gemini",
+        display_name: "Gemini CLI",
+        binary: "gemini",
+        auth_env_vars: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        auth_home_files: &[".gemini/oauth_creds.json", ".gemini/settings.json"],
+    },
+    KnownAcpPreset {
+        preset: "opencode",
+        display_name: "OpenCode",
+        binary: "opencode",
+        auth_env_vars: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
+        auth_home_files: &[".local/share/opencode/auth.json"],
+    },
+    KnownAcpPreset {
+        preset: "cursor",
+        display_name: "Cursor Agent",
+        binary: "cursor-agent",
+        auth_env_vars: &["CURSOR_API_KEY"],
+        auth_home_files: &[".cursor/cli-config.json"],
+    },
+    KnownAcpPreset {
+        preset: "kiro",
+        display_name: "Kiro CLI",
+        binary: "kiro-cli",
+        auth_env_vars: &["AWS_ACCESS_KEY_ID", "AWS_PROFILE"],
+        auth_home_files: &[".kiro/credentials.json"],
+    },
+];
+
+pub fn preset_display_name(preset: Option<&str>) -> Option<&'static str> {
+    let p = preset?;
+    KNOWN_ACP_PRESETS
+        .iter()
+        .find(|k| k.preset == p)
+        .map(|k| k.display_name)
+}
+
+/// Checks credential readiness strictly by env-var presence or file existence (never reads secrets).
+pub fn probe_preset_auth_status(preset: Option<&str>) -> AgentAuthStatus {
+    let Some(p) = preset else {
+        return AgentAuthStatus::Unknown;
+    };
+    let Some(meta) = KNOWN_ACP_PRESETS.iter().find(|k| k.preset == p) else {
+        return AgentAuthStatus::Unknown;
+    };
+    if meta.auth_env_vars.is_empty() && meta.auth_home_files.is_empty() {
+        return AgentAuthStatus::Unknown;
+    }
+    for key in meta.auth_env_vars {
+        if std::env::var_os(key).is_some_and(|v| !v.is_empty()) {
+            return AgentAuthStatus::Ready;
+        }
+    }
+    if let Some(home) = user_home_dir() {
+        for rel in meta.auth_home_files {
+            if home.join(rel).exists() {
+                return AgentAuthStatus::Ready;
+            }
+        }
+    }
+    AgentAuthStatus::MissingCredentials
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE").map(PathBuf::from)
+    }
+}
+
+/// Well-known binary directories scanned in addition to `$PATH` (compensates for macOS/Windows GUI
+/// launchers that do not inherit interactive shell PATH).
+pub fn gui_extra_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Some(home) = user_home_dir() {
+            dirs.push(home.join(".local/bin"));
+            dirs.push(home.join(".cargo/bin"));
+            dirs.push(home.join(".npm-global/bin"));
+            dirs.push(home.join(".pnpm-global/bin"));
+            dirs.push(home.join(".volta/bin"));
+            // Include installed nvm node bin directories (sorted newest-first best effort)
+            let nvm_dir = home.join(".nvm/versions/node");
+            if let Ok(rd) = std::fs::read_dir(&nvm_dir) {
+                let mut versions: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path().join("bin"))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                versions.sort();
+                versions.reverse();
+                dirs.extend(versions);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            dirs.push(local.join("Programs"));
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            dirs.push(appdata.join("npm"));
+        }
+        if let Some(home) = user_home_dir() {
+            dirs.push(home.join(".cargo").join("bin"));
+            dirs.push(home.join(".local").join("bin"));
+        }
+    }
+    dirs
+}
 
 /// Resolved executable command + argv for launching an ACP child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +224,20 @@ pub fn resolve_acp_command(
             "kiro" => (
                 "kiro-cli",
                 vec!["acp".to_string()],
+                vec![],
+                AgentModelStrategy::AcpConfigOption,
+                "model",
+            ),
+            "claude" => (
+                "claude-code-acp",
+                vec![],
+                vec![],
+                AgentModelStrategy::AcpConfigOption,
+                "model",
+            ),
+            "codex" => (
+                "codex-acp",
+                vec![],
                 vec![],
                 AgentModelStrategy::AcpConfigOption,
                 "model",
@@ -158,6 +332,15 @@ pub fn resolve_acp_command(
 /// Checks whether an executable program exists on disk or in `PATH` without spawning it.
 /// Returns the resolved canonical path when found (used for lightweight `probe()` and `launch_key` fingerprint).
 pub fn resolve_binary_in_path(program: &str, env_path: Option<&str>) -> Option<PathBuf> {
+    resolve_binary_in_path_with_extras(program, env_path, &[])
+}
+
+/// Like `resolve_binary_in_path`, additionally searching `extra_dirs` after `$PATH`.
+pub fn resolve_binary_in_path_with_extras(
+    program: &str,
+    env_path: Option<&str>,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
     if program.trim().is_empty() {
         return None;
     }
@@ -169,11 +352,18 @@ pub fn resolve_binary_in_path(program: &str, env_path: Option<&str>) -> Option<P
         return None;
     }
 
-    let path_var = env_path
+    let mut search_dirs: Vec<PathBuf> = env_path
         .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"))?;
+        .or_else(|| std::env::var_os("PATH"))
+        .map(|pv| std::env::split_paths(&pv).collect())
+        .unwrap_or_default();
+    for dir in extra_dirs {
+        if !search_dirs.contains(dir) {
+            search_dirs.push(dir.clone());
+        }
+    }
 
-    for dir in std::env::split_paths(&path_var) {
+    for dir in search_dirs {
         let candidate = dir.join(program);
         if is_executable_file(&candidate) {
             return Some(dunce::canonicalize(&candidate).unwrap_or(candidate));
@@ -189,6 +379,81 @@ pub fn resolve_binary_in_path(program: &str, env_path: Option<&str>) -> Option<P
         }
     }
     None
+}
+
+/// Probes `--version` with a short timeout (1.5s), returning the first non-empty line.
+async fn probe_binary_version(bin_path: &Path) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(bin_path);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_millis(1500), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    let text = if !output.stdout.is_empty() {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    } else {
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(96).collect())
+}
+
+/// Scans `PATH` + `extra_dirs` for installed ACP-compatible agents not already in `configured_ids`.
+/// Auto-discovered profiles default to `max_access = Workspace` and NEVER enable `inbox_bridge`.
+pub async fn discover_acp_profiles(
+    configured_ids: &HashSet<String>,
+    env_path: Option<&str>,
+    extra_dirs: &[PathBuf],
+) -> Vec<(String, AgentProfileConfig, AgentProfileInfo)> {
+    let mut found = Vec::new();
+    for preset in KNOWN_ACP_PRESETS {
+        if configured_ids.contains(preset.preset) {
+            continue;
+        }
+        let Some(bin_path) =
+            resolve_binary_in_path_with_extras(preset.binary, env_path, extra_dirs)
+        else {
+            continue;
+        };
+        let version = probe_binary_version(&bin_path).await;
+        let auth_status = probe_preset_auth_status(Some(preset.preset));
+        let bin_str = bin_path.to_string_lossy().into_owned();
+        let cfg = AgentProfileConfig {
+            kind: "acp".to_string(),
+            preset: Some(preset.preset.to_string()),
+            binary: Some(bin_str.clone()),
+            max_access: AgentAccessLevel::Workspace,
+            ..Default::default()
+        };
+        let info = AgentProfileInfo {
+            profile_id: preset.preset.to_string(),
+            kind: "acp".to_string(),
+            display_name: Some(preset.display_name.to_string()),
+            preset: Some(preset.preset.to_string()),
+            source: AgentProfileSource::AutoDiscovered,
+            auth_status,
+            bin_path: Some(bin_str),
+            max_access: AgentAccessLevel::Workspace,
+            default_model: None,
+            mcp_refs: Vec::new(),
+            available: true,
+            version,
+            capabilities: AgentHarnessCapabilities {
+                supports_sessions: true,
+                supports_interactive_permission: true,
+                supports_streaming_delta: true,
+                ..Default::default()
+            },
+        };
+        found.push((preset.preset.to_string(), cfg, info));
+    }
+    found
 }
 
 fn is_executable_file(path: &Path) -> bool {

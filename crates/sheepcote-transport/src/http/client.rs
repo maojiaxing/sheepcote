@@ -2,7 +2,7 @@
 //! `ServerCertVerifier` or `webpki-roots`, optional mTLS client identity).
 
 use crate::http::cert_der_sha256_hex;
-use crate::http::ws_adapter::TungsteniteWsTransport;
+use crate::http::websocket_adapter::TungsteniteWebSocketTransport;
 use crate::install_ring_crypto_provider;
 use anyhow::{anyhow, Context, Result};
 use http::{header, Method, Request};
@@ -334,11 +334,14 @@ async fn connect_ws_path(
             .insert(header::AUTHORIZATION, format!("Bearer {tok}").parse()?);
     }
 
-    let (ws_stream, _resp) = tokio_tungstenite::client_async(req, stream)
+    let (websocket_stream, _resp) = tokio_tungstenite::client_async(req, stream)
         .await
         .context("WebSocket handshake failed")?;
 
-    Ok(Box::new(TungsteniteWsTransport::new(kind, ws_stream)))
+    Ok(Box::new(TungsteniteWebSocketTransport::new(
+        kind,
+        websocket_stream,
+    )))
 }
 
 /// Connects to `GET /v1/events` (SSE) and streams parsed `EventEnvelope` items over an mpsc channel.

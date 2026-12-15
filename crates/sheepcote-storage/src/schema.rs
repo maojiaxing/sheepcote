@@ -85,6 +85,8 @@ pub struct EnrollmentTokenRecord {
     pub token_id: String,
     pub token_hash: String,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
     pub allowed_machines: Vec<String>,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
@@ -105,6 +107,8 @@ pub struct StoredMachineRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveTerminalOwnership {
     pub owner_principal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
 }

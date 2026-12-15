@@ -487,6 +487,16 @@ impl EventBus {
                     trace_id,
                 );
             }
+            WorkerEvent::AgentProfilesChanged { profiles } => {
+                agents.cache_machine_profiles(&machine_id, profiles.clone());
+                self.publish(
+                    EventPayload::AgentProfilesChanged {
+                        machine_id,
+                        profiles,
+                    },
+                    trace_id,
+                );
+            }
         }
     }
 

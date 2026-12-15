@@ -3,7 +3,7 @@
 
 use crate::http::cert_der_sha256_hex;
 use crate::http::sse::handle_sse_events;
-use crate::http::ws_adapter::AxumWsTransport;
+use crate::http::websocket_adapter::AxumWebSocketTransport;
 use crate::install_ring_crypto_provider;
 use anyhow::{anyhow, Context, Result};
 use axum::body::Bytes;
@@ -303,7 +303,10 @@ async fn handle_ws_direct(
     };
     let acceptor = Arc::clone(&state.acceptor);
     ws.on_upgrade(move |socket| async move {
-        let transport = Box::new(AxumWsTransport::new(TransportKind::WebSocketDirect, socket));
+        let transport = Box::new(AxumWebSocketTransport::new(
+            TransportKind::WebSocketDirect,
+            socket,
+        ));
         acceptor.accept_session(principal, transport).await;
     })
 }
@@ -321,7 +324,7 @@ async fn handle_ws_tunnel(
     };
     let acceptor = Arc::clone(&state.acceptor);
     ws.on_upgrade(move |socket| async move {
-        let transport = Box::new(AxumWsTransport::new(
+        let transport = Box::new(AxumWebSocketTransport::new(
             TransportKind::WebSocketReverseTunnel,
             socket,
         ));

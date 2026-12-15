@@ -16,7 +16,8 @@ use crate::harness::acp::pool::{
     collect_mcp_secrets, compute_launch_key, AcpPool, AppliedSessionOptions, PooledAcpEntry,
 };
 use crate::harness::acp::presets::{
-    binary_fingerprint, resolve_acp_command, resolve_binary_in_path,
+    binary_fingerprint, gui_extra_search_dirs, preset_display_name, probe_preset_auth_status,
+    resolve_acp_command, resolve_binary_in_path_with_extras,
 };
 use crate::harness::{
     ForkSessionRequest, ForkSessionResult, Harness, HarnessError, HarnessKind, HostBridges,
@@ -28,7 +29,8 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sheepcote_core::config::{AgentModelStrategy, AgentProfileConfig};
 use sheepcote_proto::methods::{
-    AgentHarnessCapabilities, AgentProfileInfo, AgentTurnPhase, AgentTurnStreamEvent, McpServerSpec,
+    AgentHarnessCapabilities, AgentProfileInfo, AgentProfileSource, AgentTurnPhase,
+    AgentTurnStreamEvent, McpServerSpec,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -566,6 +568,9 @@ impl Harness for AcpHarness {
         let resolved = resolve_acp_command(&self.profile, None, &[], self.profile.max_access);
         let env_path = self.profile.env.get("PATH").map(String::as_str);
 
+        let extra_dirs = gui_extra_search_dirs();
+        let resolved_bin =
+            resolve_binary_in_path_with_extras(&resolved.program, env_path, &extra_dirs);
         let (available, version, capabilities) = {
             let mut cache = self.probe_cache.lock().unwrap();
             let valid = cache
@@ -575,7 +580,7 @@ impl Harness for AcpHarness {
                 let c = cache.as_ref().unwrap();
                 (c.available, c.version.clone(), c.capabilities.clone())
             } else {
-                let avail = resolve_binary_in_path(&resolved.program, env_path).is_some();
+                let avail = resolved_bin.is_some();
                 let prev_version = cache.as_ref().and_then(|c| c.version.clone());
                 let prev_caps = cache
                     .as_ref()
@@ -599,7 +604,12 @@ impl Harness for AcpHarness {
         AgentProfileInfo {
             profile_id: self.profile_id.clone(),
             kind: HarnessKind::Acp.as_str().to_string(),
+            display_name: preset_display_name(self.profile.preset.as_deref())
+                .map(str::to_string),
             preset: self.profile.preset.clone(),
+            source: AgentProfileSource::Configured,
+            auth_status: probe_preset_auth_status(self.profile.preset.as_deref()),
+            bin_path: resolved_bin.map(|p| p.to_string_lossy().into_owned()),
             max_access: self.profile.max_access,
             default_model: self.profile.default_model.clone(),
             mcp_refs: self.profile.mcp_refs.clone(),

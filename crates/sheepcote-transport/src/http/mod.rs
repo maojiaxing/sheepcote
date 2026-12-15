@@ -1,9 +1,13 @@
 //! Hub `axum` 0.8 HTTPS/WSS/SSE server, outbound HTTPS/WSS/SSE client, and WebSocket adapter.
 
+#[cfg(feature = "websocket-client")]
 pub mod client;
+#[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "server")]
 pub mod sse;
-pub mod ws_adapter;
+#[cfg(any(feature = "websocket-client", feature = "server"))]
+pub mod websocket_adapter;
 
 use sha2::{Digest, Sha256};
 

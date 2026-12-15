@@ -153,6 +153,10 @@ impl StubHub {
                     session: sess.clone(),
                     capabilities: parsed.capabilities,
                     os: parsed.os,
+                    arch: parsed.arch,
+                    labels: parsed.labels,
+                    owner_user_id: None,
+                    agent_profiles: parsed.agent_profiles,
                     is_via: false,
                 });
                 RpcResponse::ok(

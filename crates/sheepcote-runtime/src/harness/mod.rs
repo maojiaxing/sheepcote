@@ -1,10 +1,15 @@
 //! Worker-side unified Agent `Harness` abstraction, `HarnessManager`, `TurnEventLog`,
 //! three-layer `PermissionBroker`, `AcpHarness`, and optional `InboxBridge`.
 
+#[cfg(feature = "worker")]
 pub mod acp;
+#[cfg(feature = "worker")]
 pub mod bridge;
+#[cfg(feature = "worker")]
 pub mod event_log;
+#[cfg(feature = "worker")]
 pub mod manager;
+#[cfg(feature = "worker")]
 pub mod permission;
 
 use async_trait::async_trait;

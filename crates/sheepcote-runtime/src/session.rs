@@ -766,6 +766,7 @@ mod tests {
                 conn_id: 1,
                 principal: PrincipalRecord {
                     id: "u1".into(),
+                    owner_user_id: None,
                     roles: vec!["member".into()],
                     pubkey_fingerprints: vec![],
                     cert_sha256_fingerprints: vec![],

@@ -220,6 +220,9 @@ impl InboxService {
             AgentTarget::Selector {
                 match_labels,
                 machine,
+                os: _os,
+                agent_profile: _agent_profile,
+                machine_labels: _machine_labels,
                 online_only,
             } => {
                 let candidates: Vec<_> = self

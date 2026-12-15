@@ -75,8 +75,8 @@ pub fn parse_byte_size(input: &str) -> Result<u64, ConfigError> {
 /// Top-level `sheepcote.toml` container.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SheepcoteConfig {
-    #[serde(default)]
-    pub hub: HubConfig,
+    #[serde(default, alias = "hub")]
+    pub cloud: CloudConfig,
     #[serde(default)]
     pub worker: WorkerConfig,
     #[serde(default)]
@@ -96,7 +96,7 @@ impl SheepcoteConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        self.hub.validate()?;
+        self.cloud.validate()?;
         self.worker.validate()?;
         self.herdr.validate()?;
         Ok(())
@@ -187,6 +187,8 @@ impl HubRole {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapPrincipal {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
     #[serde(default)]
     pub roles: Vec<String>,
     #[serde(default)]
@@ -209,6 +211,7 @@ impl From<BootstrapPrincipal> for PrincipalRecord {
     fn from(b: BootstrapPrincipal) -> Self {
         PrincipalRecord {
             id: b.id,
+            owner_user_id: b.owner_user_id,
             roles: b.roles,
             pubkey_fingerprints: b.pubkey_fingerprints,
             cert_sha256_fingerprints: b.cert_sha256_fingerprints,
@@ -221,10 +224,10 @@ impl From<BootstrapPrincipal> for PrincipalRecord {
     }
 }
 
-/// `[hub]` section configuration.
+/// `[cloud]` section configuration (legacy `[hub]` alias supported).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct HubConfig {
+pub struct CloudConfig {
     pub role: HubRole,
     pub ssh_listen: String,
     pub http_listen: String,
@@ -265,7 +268,10 @@ pub struct HubConfig {
     pub agent_closed_session_retention_days: u64,
 }
 
-impl Default for HubConfig {
+/// Backward-compatible alias for `CloudConfig`.
+pub type HubConfig = CloudConfig;
+
+impl Default for CloudConfig {
     fn default() -> Self {
         Self {
             role: HubRole::Hub,
@@ -309,7 +315,7 @@ impl Default for HubConfig {
     }
 }
 
-impl HubConfig {
+impl CloudConfig {
     pub fn global_relay_buffer_limit_bytes(&self) -> Result<u64, ConfigError> {
         parse_byte_size(&self.global_relay_buffer_limit)
     }
@@ -730,9 +736,9 @@ mod tests {
 
     #[test]
     fn omitted_state_dirs_use_separate_sheepcote_subdirectories() {
-        for toml in ["", "[hub]\n[worker]\n"] {
+        for toml in ["", "[hub]\n[worker]\n", "[cloud]\n[worker]\n"] {
             let cfg = SheepcoteConfig::from_toml_str(toml).unwrap();
-            assert_eq!(cfg.hub.state_dir, PathBuf::from("./state/sheepcote/hub"));
+            assert_eq!(cfg.cloud.state_dir, PathBuf::from("./state/sheepcote/hub"));
             assert_eq!(
                 cfg.worker.state_dir,
                 PathBuf::from("./state/sheepcote/worker")
@@ -742,15 +748,15 @@ mod tests {
 
     #[test]
     fn tls_requires_both_paths_and_mtls_requires_tls() {
-        let plain = SheepcoteConfig::from_toml_str("[hub]").unwrap();
-        assert!(plain.hub.tls_cert.is_none() && plain.hub.tls_key.is_none());
-        assert!(!plain.hub.allow_insecure_http);
+        let plain = SheepcoteConfig::from_toml_str("[cloud]").unwrap();
+        assert!(plain.cloud.tls_cert.is_none() && plain.cloud.tls_key.is_none());
+        assert!(!plain.cloud.allow_insecure_http);
         for field in ["tls_cert", "tls_key", "mtls_ca"] {
-            let toml = format!("[hub]\n{field} = \"file.pem\"");
+            let toml = format!("[cloud]\n{field} = \"file.pem\"");
             assert!(SheepcoteConfig::from_toml_str(&toml).is_err());
         }
         let tls = SheepcoteConfig::from_toml_str(
-            r#"[hub]
+            r#"[cloud]
 tls_cert = "cert.pem"
 tls_key = "key.pem"
 mtls_ca = "ca.pem"
@@ -758,7 +764,7 @@ mtls_ca = "ca.pem"
         )
         .unwrap();
         assert_eq!(
-            tls.hub.tls_cert.as_deref(),
+            tls.cloud.tls_cert.as_deref(),
             Some(std::path::Path::new("cert.pem"))
         );
     }
@@ -769,7 +775,7 @@ mtls_ca = "ca.pem"
             "[hub]\nstate_dir = \"./state/hub\"\n[worker]\nstate_dir = \"./state/worker\"\n",
         )
         .unwrap();
-        assert_eq!(cfg.hub.state_dir, PathBuf::from("./state/hub"));
+        assert_eq!(cfg.cloud.state_dir, PathBuf::from("./state/hub"));
         assert_eq!(cfg.worker.state_dir, PathBuf::from("./state/worker"));
     }
 
@@ -869,7 +875,7 @@ principal_id = "local-herdr-custom"
     #[test]
     fn worker_agent_profiles_and_hub_retention_defaults_and_validation() {
         let def = SheepcoteConfig::from_toml_str("").unwrap();
-        assert_eq!(def.hub.agent_closed_session_retention_days, 30);
+        assert_eq!(def.cloud.agent_closed_session_retention_days, 30);
         assert_eq!(def.worker.max_concurrent_agent_turns, 8);
         assert_eq!(def.worker.agent_idle_timeout_s, 120);
         assert_eq!(def.worker.agent_cancel_grace_s, 10);
@@ -935,7 +941,7 @@ allow_from = ["role:admin", "role:member"]
 "#,
         )
         .unwrap();
-        assert_eq!(full.hub.agent_closed_session_retention_days, 14);
+        assert_eq!(full.cloud.agent_closed_session_retention_days, 14);
         assert_eq!(full.worker.agent_profiles.len(), 2);
         let pi = &full.worker.agent_profiles["pi"];
         assert_eq!(pi.preset.as_deref(), Some("pi"));

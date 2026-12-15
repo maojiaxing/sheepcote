@@ -12,38 +12,42 @@ use futures::{SinkExt, StreamExt};
 use sheepcote_core::ports::{FrameReader, FrameWriter, SessionTransport, TransportKind};
 use sheepcote_proto::frame::{Frame, FrameCodec};
 use std::collections::VecDeque;
+#[cfg(feature = "websocket-client")]
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Decoder, Encoder};
 
 // ---- Server-side Axum WebSocket Transport ----
 
-pub struct AxumWsTransport {
+#[cfg(feature = "server")]
+pub struct AxumWebSocketTransport {
     kind: TransportKind,
-    ws: axum::extract::ws::WebSocket,
+    websocket: axum::extract::ws::WebSocket,
 }
 
-impl AxumWsTransport {
-    pub fn new(kind: TransportKind, ws: axum::extract::ws::WebSocket) -> Self {
-        Self { kind, ws }
+#[cfg(feature = "server")]
+impl AxumWebSocketTransport {
+    pub fn new(kind: TransportKind, websocket: axum::extract::ws::WebSocket) -> Self {
+        Self { kind, websocket }
     }
 }
 
-impl SessionTransport for AxumWsTransport {
+#[cfg(feature = "server")]
+impl SessionTransport for AxumWebSocketTransport {
     fn kind(&self) -> TransportKind {
         self.kind
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn FrameReader>, Box<dyn FrameWriter>) {
-        let (sink, stream) = self.ws.split();
+        let (sink, stream) = self.websocket.split();
         (
-            Box::new(AxumWsReader {
+            Box::new(AxumWebSocketReader {
                 stream,
                 codec: FrameCodec::new(),
                 buf: BytesMut::with_capacity(64 * 1024),
                 queued: VecDeque::new(),
                 eof: false,
             }),
-            Box::new(AxumWsWriter {
+            Box::new(AxumWebSocketWriter {
                 sink,
                 codec: FrameCodec::new(),
                 buf: BytesMut::with_capacity(64 * 1024),
@@ -52,7 +56,8 @@ impl SessionTransport for AxumWsTransport {
     }
 }
 
-struct AxumWsReader {
+#[cfg(feature = "server")]
+struct AxumWebSocketReader {
     stream: SplitStream<axum::extract::ws::WebSocket>,
     codec: FrameCodec,
     buf: BytesMut,
@@ -60,8 +65,9 @@ struct AxumWsReader {
     eof: bool,
 }
 
+#[cfg(feature = "server")]
 #[async_trait]
-impl FrameReader for AxumWsReader {
+impl FrameReader for AxumWebSocketReader {
     async fn next_frame(&mut self) -> Result<Option<Frame>> {
         loop {
             if let Some(f) = self.queued.pop_front() {
@@ -99,14 +105,16 @@ impl FrameReader for AxumWsReader {
     }
 }
 
-struct AxumWsWriter {
+#[cfg(feature = "server")]
+struct AxumWebSocketWriter {
     sink: SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>,
     codec: FrameCodec,
     buf: BytesMut,
 }
 
+#[cfg(feature = "server")]
 #[async_trait]
-impl FrameWriter for AxumWsWriter {
+impl FrameWriter for AxumWebSocketWriter {
     async fn write_frame(&mut self, frame: Frame) -> Result<()> {
         self.buf.clear();
         self.codec.encode(frame, &mut self.buf)?;
@@ -114,31 +122,34 @@ impl FrameWriter for AxumWsWriter {
         self.sink
             .send(axum::extract::ws::Message::Binary(bytes))
             .await
-            .map_err(|e| anyhow!("axum ws send failed: {e}"))
+            .map_err(|e| anyhow!("axum websocket send failed: {e}"))
     }
 
     async fn flush(&mut self) -> Result<()> {
         self.sink
             .flush()
             .await
-            .map_err(|e| anyhow!("axum ws flush failed: {e}"))
+            .map_err(|e| anyhow!("axum websocket flush failed: {e}"))
     }
 }
 
 // ---- Client-side Tokio-Tungstenite WebSocket Transport ----
 
-pub struct TungsteniteWsTransport<S> {
+#[cfg(feature = "websocket-client")]
+pub struct TungsteniteWebSocketTransport<S> {
     kind: TransportKind,
-    ws: tokio_tungstenite::WebSocketStream<S>,
+    websocket: tokio_tungstenite::WebSocketStream<S>,
 }
 
-impl<S> TungsteniteWsTransport<S> {
-    pub fn new(kind: TransportKind, ws: tokio_tungstenite::WebSocketStream<S>) -> Self {
-        Self { kind, ws }
+#[cfg(feature = "websocket-client")]
+impl<S> TungsteniteWebSocketTransport<S> {
+    pub fn new(kind: TransportKind, websocket: tokio_tungstenite::WebSocketStream<S>) -> Self {
+        Self { kind, websocket }
     }
 }
 
-impl<S> SessionTransport for TungsteniteWsTransport<S>
+#[cfg(feature = "websocket-client")]
+impl<S> SessionTransport for TungsteniteWebSocketTransport<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -147,16 +158,16 @@ where
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn FrameReader>, Box<dyn FrameWriter>) {
-        let (sink, stream) = self.ws.split();
+        let (sink, stream) = self.websocket.split();
         (
-            Box::new(TungsteniteWsReader {
+            Box::new(TungsteniteWebSocketReader {
                 stream,
                 codec: FrameCodec::new(),
                 buf: BytesMut::with_capacity(64 * 1024),
                 queued: VecDeque::new(),
                 eof: false,
             }),
-            Box::new(TungsteniteWsWriter {
+            Box::new(TungsteniteWebSocketWriter {
                 sink,
                 codec: FrameCodec::new(),
                 buf: BytesMut::with_capacity(64 * 1024),
@@ -165,7 +176,8 @@ where
     }
 }
 
-struct TungsteniteWsReader<S> {
+#[cfg(feature = "websocket-client")]
+struct TungsteniteWebSocketReader<S> {
     stream: SplitStream<tokio_tungstenite::WebSocketStream<S>>,
     codec: FrameCodec,
     buf: BytesMut,
@@ -173,8 +185,9 @@ struct TungsteniteWsReader<S> {
     eof: bool,
 }
 
+#[cfg(feature = "websocket-client")]
 #[async_trait]
-impl<S> FrameReader for TungsteniteWsReader<S>
+impl<S> FrameReader for TungsteniteWebSocketReader<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -215,14 +228,16 @@ where
     }
 }
 
-struct TungsteniteWsWriter<S> {
+#[cfg(feature = "websocket-client")]
+struct TungsteniteWebSocketWriter<S> {
     sink: SplitSink<tokio_tungstenite::WebSocketStream<S>, tokio_tungstenite::tungstenite::Message>,
     codec: FrameCodec,
     buf: BytesMut,
 }
 
+#[cfg(feature = "websocket-client")]
 #[async_trait]
-impl<S> FrameWriter for TungsteniteWsWriter<S>
+impl<S> FrameWriter for TungsteniteWebSocketWriter<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {

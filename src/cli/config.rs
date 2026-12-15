@@ -22,8 +22,8 @@ pub fn load_config(path: Option<&Path>) -> Result<SheepcoteConfig> {
     let mut cfg = SheepcoteConfig::default();
     if let Some(dirs) = ProjectDirs::from("dev", "sheepcote", "sheepcote") {
         let base = dirs.data_local_dir();
-        cfg.hub.state_dir = base.join("hub");
-        cfg.hub.ssh_host_key = base.join("hub").join("hub_ssh_host_ed25519");
+        cfg.cloud.state_dir = base.join("hub");
+        cfg.cloud.ssh_host_key = base.join("hub").join("hub_ssh_host_ed25519");
         cfg.worker.state_dir = base.join("worker");
     }
     Ok(cfg)
@@ -54,7 +54,7 @@ impl HubDiskReloader {
 impl ConfigReloader for HubDiskReloader {
     async fn reload_from_disk(&self) -> Result<Vec<String>> {
         let cfg = load_config(self.config_path.as_deref())?;
-        let mut keys = self.hub.apply_reloaded_config(cfg.hub)?;
+        let mut keys = self.hub.apply_reloaded_config(cfg.cloud)?;
         if let Some(ref w) = self.local_worker {
             keys.extend(w.apply_reloaded_config(cfg.worker)?);
         }

@@ -1,5 +1,6 @@
 //! `terminal` namespace RPC contracts (`OSC 7501`, conflict avoidance, attach).
 
+use crate::methods::machine::MachineSelector;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -88,6 +89,8 @@ pub enum WaitPredicate {
 pub struct TerminalRunParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_selector: Option<MachineSelector>,
     pub argv: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,

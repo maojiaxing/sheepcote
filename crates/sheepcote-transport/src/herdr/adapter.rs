@@ -769,6 +769,7 @@ pub fn translate_request_with_shell(
                 "terminal.run",
                 TerminalRunParams {
                     machine: non_empty(p.on),
+                    machine_selector: None,
                     argv,
                     cwd: normalize_cwd(p.cwd),
                     env: p.env,
@@ -1233,6 +1234,7 @@ pub fn translate_request_with_shell(
                 "machine.exec",
                 MachineExecParams {
                     machine: non_empty(p.on),
+                    machine_selector: None,
                     argv,
                     cwd: normalize_cwd(p.cwd),
                     env: p.env,
@@ -1516,6 +1518,7 @@ pub fn translate_request_with_shell(
                 "machine.exec",
                 MachineExecParams {
                     machine: non_empty(p.on),
+                    machine_selector: None,
                     argv,
                     cwd: normalize_cwd(p.cwd),
                     env: p.env,

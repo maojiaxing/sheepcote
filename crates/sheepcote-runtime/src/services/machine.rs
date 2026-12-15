@@ -3,30 +3,27 @@
 //! - Worker side: `exec` (512 KiB capture cap + `WorkerLocalSandbox`) and
 //!   `exec_stream` (byte-transparent framed stdio + negotiated `Stderr` frame + exit code `Close`)
 
-use crate::hub_relay::{ConnectedMachine, HubRelay};
-use crate::security::{HubPolicyEngine, WorkerLocalSandbox};
-use crate::services::agent::AgentService;
-use crate::services::events::EventBus;
-use crate::session::{SessionHandle, SessionHandler, SessionRegistry};
-use base64::Engine;
-use sheepcote_core::ports::{CallContext, PrincipalRecord, TransportDialer};
-use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind};
-use sheepcote_proto::methods::{
-    EventPayload, FeatureFlag, MachineAddParams, MachineExecParams, MachineExecResult,
-    MachineExecStreamParams, MachineExecStreamResult, MachineListResult, MachineRecord,
-    MachineRegisterTunnelParams, MachineRegisterTunnelResult, MachineRemoveParams,
-    MachineRemoveResult, WorkerEvent, MAX_EXEC_CAPTURE_BYTES,
-};
-use sheepcote_proto::rpc::{ErrorKind, RpcError};
-use sheepcote_storage::{
-    CommandResult, IdempotencyCommit, StorageCommand, StorageHandle, StoredMachineRecord,
-};
-use std::collections::BTreeMap;
-use std::process::Stdio;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+#[cfg(feature = "cloud")]
+mod cloud_machine {
+    use crate::hub_relay::{ConnectedMachine, HubRelay};
+    use crate::security::HubPolicyEngine;
+    use crate::services::agent::AgentService;
+    use crate::services::events::EventBus;
+    use crate::session::{SessionHandle, SessionHandler, SessionRegistry};
+    use sheepcote_core::ports::{PrincipalRecord, TransportDialer};
+    use sheepcote_proto::frame::FrameKind;
+    use sheepcote_proto::methods::{
+        AgentSessionRecord, AgentSessionState, EventPayload, MachineAddParams, MachineListResult,
+        MachineRecord, MachineRegisterTunnelParams, MachineRegisterTunnelResult,
+        MachineRemoveParams, MachineRemoveResult, WorkerEvent,
+    };
+    use sheepcote_proto::rpc::{ErrorKind, RpcError};
+    use sheepcote_storage::{
+        ActiveTerminalOwnership, CommandResult, IdempotencyCommit, StorageCommand, StorageHandle,
+        StoredMachineRecord,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
 // ---- Hub-side Machine Management ----
 
@@ -57,12 +54,15 @@ pub async fn hub_machine_add(
     };
     let public = MachineRecord {
         machine_id: stored.machine_id.clone(),
+        owner_user_id: None,
         via_command: Some(stored.via_command.clone()),
         via_args: stored.via_args.clone(),
         labels: stored.labels.clone(),
         online: false,
         os: None,
+        arch: None,
         capabilities: Vec::new(),
+        agent_profiles: Vec::new(),
     };
 
     let res = storage
@@ -258,37 +258,61 @@ pub fn hub_machine_list(
             m.machine_id.clone(),
             MachineRecord {
                 machine_id: m.machine_id,
+                owner_user_id: None,
                 via_command: Some(m.via_command),
                 via_args: m.via_args,
                 labels: m.labels,
                 online: false,
                 os: None,
+                arch: None,
                 capabilities: Vec::new(),
+                agent_profiles: Vec::new(),
             },
         );
     }
 
     for live in relay.list_connected_machines() {
-        if policy
-            .check_machine_allowed(principal, &live.machine_id)
-            .is_err()
-        {
-            continue;
+        // Multi-user isolation: when both principal and machine carry owner_user_id, enforce match
+        if !principal.is_admin() {
+            if let (Some(p_uid), Some(m_uid)) = (
+                principal.owner_user_id.as_deref(),
+                live.owner_user_id.as_deref(),
+            ) {
+                if p_uid != m_uid {
+                    continue;
+                }
+            } else if policy
+                .check_machine_allowed(principal, &live.machine_id)
+                .is_err()
+            {
+                continue;
+            }
         }
         let entry = by_id
             .entry(live.machine_id.clone())
             .or_insert_with(|| MachineRecord {
                 machine_id: live.machine_id.clone(),
+                owner_user_id: live.owner_user_id.clone(),
                 via_command: None,
                 via_args: Vec::new(),
-                labels: BTreeMap::new(),
+                labels: live.labels.clone(),
                 online: true,
                 os: Some(live.os.clone()),
+                arch: (!live.arch.is_empty()).then_some(live.arch.clone()),
                 capabilities: live.capabilities.clone(),
+                agent_profiles: live.agent_profiles.clone(),
             });
         entry.online = true;
         entry.os = Some(live.os);
+        if !live.arch.is_empty() {
+            entry.arch = Some(live.arch);
+        }
+        if !live.labels.is_empty() {
+            entry.labels = live.labels;
+        }
+        entry.owner_user_id = live.owner_user_id;
         entry.capabilities = live.capabilities;
+        entry.agent_profiles = live.agent_profiles;
     }
 
     Ok(MachineListResult {
@@ -313,7 +337,13 @@ pub async fn hub_register_tunnel(
             "machine_id must not be empty",
         ));
     }
-    policy.check_machine_allowed(session.principal(), &params.machine_id)?;
+    let principal = session.principal();
+    policy.check_machine_allowed(principal, &params.machine_id)?;
+    relay.check_machine_owner_conflict(&params.machine_id, principal.owner_user_id.as_deref())?;
+
+    if !params.agent_profiles.is_empty() {
+        agents.cache_machine_profiles(&params.machine_id, params.agent_profiles.clone());
+    }
 
     relay.register_machine(ConnectedMachine {
         machine_id: params.machine_id.clone(),
@@ -321,19 +351,101 @@ pub async fn hub_register_tunnel(
         session: session.clone(),
         capabilities: params.capabilities,
         os: params.os,
+        arch: params.arch,
+        labels: params.labels,
+        owner_user_id: principal.owner_user_id.clone(),
+        agent_profiles: params.agent_profiles,
         is_via: false,
     });
+
+    // Combine legacy `active_terminal_ids` + richer `active_terminals` snapshots for Prune
+    let mut all_live_tids = params.active_terminal_ids.clone();
+    for t in &params.active_terminals {
+        if !all_live_tids.contains(&t.terminal_id) {
+            all_live_tids.push(t.terminal_id.clone());
+        }
+    }
 
     let pruned = match storage
         .execute(StorageCommand::ReconcileMachineTerminals {
             machine_id: params.machine_id.clone(),
-            active_terminal_ids: params.active_terminal_ids,
+            active_terminal_ids: all_live_tids,
         })
         .await?
     {
         CommandResult::Strings(v) => v,
         _ => Vec::new(),
     };
+
+    // Adopt offline-created surviving terminals not yet tracked in Cloud storage
+    let mut adopted_terminal_ids = Vec::new();
+    for t in params.active_terminals {
+        if storage
+            .get_terminal_owner(&params.machine_id, &t.terminal_id)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            let _ = storage
+                .execute(StorageCommand::UpsertTerminalActive {
+                    machine_id: params.machine_id.clone(),
+                    terminal_id: t.terminal_id.clone(),
+                    ownership: ActiveTerminalOwnership {
+                        owner_principal_id: principal.id.clone(),
+                        owner_user_id: principal.owner_user_id.clone(),
+                        labels: t.labels,
+                    },
+                })
+                .await;
+            adopted_terminal_ids.push(t.terminal_id);
+        }
+    }
+
+    // Adopt offline-created surviving local agent sessions into `redb::AGENT_SESSIONS`
+    let mut adopted_session_ids = Vec::new();
+    let now_ms = storage.now_ms();
+    for s in params.active_sessions {
+        if storage
+            .get_agent_session(&s.session_id)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            let rec = AgentSessionRecord {
+                session_id: s.session_id.clone(),
+                owner_principal_id: principal.id.clone(),
+                owner_user_id: principal.owner_user_id.clone(),
+                machine_id: params.machine_id.clone(),
+                profile_id: s.profile_id,
+                bound_agent_id: None,
+                forked_from_session_id: None,
+                native_session_id: s.native_session_id,
+                cwd: s.cwd,
+                extra_dirs: s.extra_dirs,
+                model: s.model,
+                access: s.access,
+                state: AgentSessionState::Active,
+                labels: s.labels,
+                created_at_ms: if s.created_at_ms > 0 {
+                    s.created_at_ms
+                } else {
+                    now_ms
+                },
+                updated_at_ms: now_ms,
+                active_turn_id: s.active_turn_id,
+                active_turn_state: s.active_turn_state,
+                last_turn_id: None,
+            };
+            let _ = storage
+                .execute(StorageCommand::UpsertAgentSession {
+                    record: rec,
+                    caller_principal_id: principal.id.clone(),
+                    caller_is_admin: true,
+                })
+                .await;
+            adopted_session_ids.push(s.session_id);
+        }
+    }
 
     // Reconcile active agent turns on tunnel reconnect / worker restart (R4)
     agents.reconcile_machine_active_turns(&params.machine_id, &params.active_turn_ids);
@@ -349,6 +461,8 @@ pub async fn hub_register_tunnel(
     Ok(MachineRegisterTunnelResult {
         registered: true,
         pruned_terminal_ids: pruned,
+        adopted_terminal_ids,
+        adopted_session_ids,
     })
 }
 
@@ -404,11 +518,39 @@ fn payload_to_worker_event(payload: EventPayload) -> Option<WorkerEvent> {
             state,
             stop_reason,
         }),
+        EventPayload::AgentProfilesChanged { profiles, .. } => {
+            Some(WorkerEvent::AgentProfilesChanged { profiles })
+        }
         _ => None,
     }
 }
+}
+
+#[cfg(feature = "cloud")]
+pub use cloud_machine::{
+    hub_machine_add, hub_machine_list, hub_machine_remove, hub_register_tunnel,
+    spawn_via_machine_supervisor,
+};
 
 // ---- Worker-side Execution (`machine.exec` / `machine.exec_stream`) ----
+
+#[cfg(feature = "worker")]
+mod worker_machine {
+    use crate::security::WorkerLocalSandbox;
+    use crate::session::SessionHandle;
+    use base64::Engine;
+    use sheepcote_core::ports::CallContext;
+    use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind};
+    use sheepcote_proto::methods::{
+        FeatureFlag, MachineExecParams, MachineExecResult, MachineExecStreamParams,
+        MachineExecStreamResult, MAX_EXEC_CAPTURE_BYTES,
+    };
+    use sheepcote_proto::rpc::{ErrorKind, RpcError};
+    use std::process::Stdio;
+    use std::sync::{Arc, RwLock};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::process::Command;
 
 pub async fn worker_machine_exec(
     sandbox: &Arc<RwLock<WorkerLocalSandbox>>,
@@ -653,3 +795,7 @@ pub async fn worker_machine_exec_stream(
 
     Ok(MachineExecStreamResult { channel: ch })
 }
+}
+
+#[cfg(feature = "worker")]
+pub use worker_machine::{worker_machine_exec, worker_machine_exec_stream};
