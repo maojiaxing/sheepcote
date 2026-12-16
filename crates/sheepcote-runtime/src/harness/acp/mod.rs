@@ -4,6 +4,7 @@
 
 pub mod codec;
 pub mod mapper;
+pub mod model_catalog;
 pub mod pool;
 pub mod presets;
 
@@ -571,6 +572,17 @@ impl Harness for AcpHarness {
         let extra_dirs = gui_extra_search_dirs();
         let resolved_bin =
             resolve_binary_in_path_with_extras(&resolved.program, env_path, &extra_dirs);
+        // Probes the underlying CLI (`pi`, `claude`), not the ACP adapter: model enumeration is a
+        // CLI capability that does not exist before a session. The catalog cache is keyed per
+        // binary with a long TTL, so repeated `profile_list` calls stay cheap. Runs before the
+        // probe-cache lock is taken so no await happens while holding it.
+        let available_models = model_catalog::cached_model_catalog(
+            self.profile.preset.as_deref(),
+            env_path,
+            &extra_dirs,
+            &self.profile.env,
+        )
+        .await;
         let (available, version, capabilities) = {
             let mut cache = self.probe_cache.lock().unwrap();
             let valid = cache
@@ -614,6 +626,7 @@ impl Harness for AcpHarness {
             mcp_refs: self.profile.mcp_refs.clone(),
             available,
             version,
+            available_models,
             capabilities,
         }
     }

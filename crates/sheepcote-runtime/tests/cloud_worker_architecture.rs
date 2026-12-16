@@ -290,6 +290,7 @@ async fn cloud_adopt_cross_device_isolation_anti_hijack_and_machine_selector() {
                     mcp_refs: vec![],
                     available: true,
                     version: Some("1.0.0".into()),
+                    available_models: None,
                     capabilities: AgentHarnessCapabilities::default(),
                 }],
                 "active_terminals": [TerminalSummary {

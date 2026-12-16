@@ -1962,6 +1962,42 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
     cloud.shutdown();
 }
 
+/// Real `pi` CLI model-catalog probe (runs automatically when `pi` is installed).
+///
+/// Guards the two invariants that let a client render a model picker before `session/new`:
+/// the probe needs no session, and it returns `provider/id` values that round-trip into a turn.
+#[tokio::test]
+async fn real_pi_model_catalog_probe_needs_no_session() {
+    use sheepcote_runtime::harness::acp::model_catalog;
+
+    let Some(bin) = sheepcote_runtime::harness::acp::presets::resolve_binary_in_path_with_extras(
+        "pi",
+        None,
+        &sheepcote_runtime::harness::acp::presets::gui_extra_search_dirs(),
+    ) else {
+        eprintln!("skipping real_pi_model_catalog_probe_needs_no_session: pi binary not found");
+        return;
+    };
+
+    let env = std::env::vars().collect::<BTreeMap<String, String>>();
+    let models = model_catalog::cached_catalog_for_binary(
+        model_catalog::ModelCatalogProbe::PiRpc,
+        &bin,
+        &env,
+    )
+    .await
+    .expect("pi should report its model catalog");
+
+    assert!(!models.is_empty(), "pi returned an empty model catalog");
+    // `provider/id` is what pi-acp accepts for `session/set_config_option(model)`.
+    assert!(
+        models
+            .iter()
+            .all(|m| m.model_id.contains('/') && !m.name.is_empty()),
+        "every model id must be provider-qualified: {models:?}"
+    );
+}
+
 /// Real `pi-acp` process-level integration test (runs automatically when `pi-acp` is installed).
 #[tokio::test]
 async fn real_pi_acp_process_integration() {

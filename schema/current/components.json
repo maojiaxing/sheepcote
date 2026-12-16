@@ -434,6 +434,16 @@
         "available": {
           "type": "boolean"
         },
+        "available_models": {
+          "description": "Models the backend reports without creating a session (`None` = not probed or the backend has no side-effect-free way to list models).",
+          "items": {
+            "$ref": "#/schemas/AgentModelOption"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "bin_path": {
           "type": [
             "string",

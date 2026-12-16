@@ -211,6 +211,10 @@ pub struct AgentProfileInfo {
     pub available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Models the backend reports without creating a session (`None` = not probed or the backend
+    /// has no side-effect-free way to list models).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_models: Option<Vec<AgentModelOption>>,
     pub capabilities: AgentHarnessCapabilities,
 }
 

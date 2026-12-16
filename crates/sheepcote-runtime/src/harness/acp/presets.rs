@@ -470,6 +470,13 @@ pub async fn discover_acp_profiles(
         let version = probe_binary_version(&bin_path).await;
         let auth_status = probe_preset_auth_status(Some(preset.preset));
         let bin_str = bin_path.to_string_lossy().into_owned();
+        let available_models = crate::harness::acp::model_catalog::cached_model_catalog(
+            Some(preset.preset),
+            env_path,
+            extra_dirs,
+            &Default::default(),
+        )
+        .await;
         let cfg = AgentProfileConfig {
             kind: "acp".to_string(),
             preset: Some(preset.preset.to_string()),
@@ -490,6 +497,7 @@ pub async fn discover_acp_profiles(
             mcp_refs: Vec::new(),
             available: true,
             version,
+            available_models,
             capabilities: AgentHarnessCapabilities {
                 supports_sessions: true,
                 supports_interactive_permission: true,
