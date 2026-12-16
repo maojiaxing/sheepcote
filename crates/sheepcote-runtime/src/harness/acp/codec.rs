@@ -148,14 +148,9 @@ impl AcpConn {
 
         #[cfg(windows)]
         {
-            // A GUI host (e.g. ewe) has no console, so `CREATE_NO_WINDOW` used to keep this child
-            // quiet. That flag also strips the console from the child, and a backend that shells
-            // out (`pi-acp` -> `cmd.exe` -> `pi.cmd`, without `windowsHide`) then makes Windows
-            // allocate a fresh *visible* console for that grandchild. So instead of stripping the
-            // console, give this process a hidden one and let the child inherit it: the flags stay
-            // default (no CREATE_NO_WINDOW, no CREATE_NEW_CONSOLE) and the whole tree shares a
-            // console that is never shown.
-            ensure_hidden_console();
+            // Prevent GUI hosts (e.g. embedded in ewe) from flashing a cmd console window.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -494,39 +489,6 @@ impl AcpConn {
             let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGKILL);
         }
     }
-}
-
-/// Ensures this process owns a console window that is hidden, so children inherit it.
-///
-/// Windows allocates a brand-new **visible** console for a console-subsystem process that has no
-/// console to inherit. Backends built on Node shell out through `cmd.exe` for `.cmd` shims (and
-/// `pi-acp` does so without `windowsHide`), so leaving this process console-less made every
-/// `session/new` / `session/resume` flash a `cmd`/`pi` window. Giving the process a hidden console
-/// fixes the whole tree instead of patching each backend.
-///
-/// Best-effort and idempotent: when the host already has a console (the worker was started from a
-/// terminal) it is left untouched, because children inheriting it do not create new windows.
-#[cfg(windows)]
-fn ensure_hidden_console() {
-    use windows_sys::Win32::System::Console::{AllocConsole, GetConsoleWindow};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| unsafe {
-        if !GetConsoleWindow().is_null() {
-            return;
-        }
-        if AllocConsole() == 0 {
-            tracing::debug!(
-                "could not allocate a hidden console; a backend shelling out may flash a window"
-            );
-            return;
-        }
-        let hwnd = GetConsoleWindow();
-        if !hwnd.is_null() {
-            ShowWindow(hwnd, SW_HIDE);
-        }
-    });
 }
 
 #[cfg(windows)]
