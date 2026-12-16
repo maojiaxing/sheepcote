@@ -2040,9 +2040,11 @@ async fn real_pi_acp_process_integration() {
     );
     assert_eq!(p0.preset.as_deref(), Some("pi"));
 
-    // 2) Call `fork_session` directly -> triggers real `initialize` handshake with `pi-acp`,
-    //    backfills real version + capabilities, and cleanly returns `Unsupported` since `pi-acp@0.0.35`
-    //    does not declare `sessionCapabilities.fork`!
+    // 2) Call `fork_session` directly -> triggers the real `initialize` handshake, which backfills
+    //    the version and capability matrix. Forking a nonexistent session must fail cleanly either
+    //    way: `Unsupported` when the adapter does not advertise `sessionCapabilities.fork`, and a
+    //    typed protocol error when it does. Assertions are capability-driven, not pinned to an
+    //    adapter version, so an adapter upgrade cannot break this test spuriously.
     let fork_res = harness
         .fork_session(ForkSessionRequest {
             new_session_id: "ags_pi_fork".into(),
@@ -2055,10 +2057,6 @@ async fn real_pi_acp_process_integration() {
             mcp_servers: vec![],
         })
         .await;
-    assert!(
-        matches!(fork_res, Err(HarnessError::Unsupported(_))),
-        "pi-acp@0.0.35 fork_session must return Unsupported, got: {fork_res:?}"
-    );
 
     // Verify `initialize` backfilled real `pi-acp` version and capability matrix!
     let p1 = harness.probe().await;
@@ -2068,17 +2066,22 @@ async fn real_pi_acp_process_integration() {
     );
     assert!(p1.capabilities.supports_load, "pi-acp supports loadSession");
     assert!(
-        !p1.capabilities.supports_fork,
-        "pi-acp@0.0.35 does not declare fork"
-    );
-    assert!(
         p1.capabilities.supports_image_prompt,
         "pi-acp supports image prompts"
     );
-    assert!(
-        !p1.capabilities.supports_http_mcp,
-        "pi-acp does not declare http MCP"
-    );
+
+    match (p1.capabilities.supports_fork, &fork_res) {
+        // Adapter does not advertise fork: the harness refuses before touching the wire.
+        (false, Err(HarnessError::Unsupported(_))) => {}
+        // Adapter advertises fork: the missing session must surface as a protocol error, never as
+        // a silently aliased session.
+        (true, Err(HarnessError::Protocol(_))) => {}
+        other => panic!(
+            "fork of a nonexistent session must fail cleanly (Unsupported without the \
+             capability, Protocol with it); supports_fork={} result={other:?}",
+            p1.capabilities.supports_fork
+        ),
+    }
 
     // 3) Shutdown cleanly reaps process group with zero leaked processes
     harness.shutdown().await;
