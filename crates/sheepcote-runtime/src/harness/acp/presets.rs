@@ -405,10 +405,8 @@ pub fn resolve_binary_in_path_with_extras(
     }
 
     for dir in search_dirs {
-        let candidate = dir.join(program);
-        if is_executable_file(&candidate) {
-            return Some(dunce::canonicalize(&candidate).unwrap_or(candidate));
-        }
+        // Windows first: npm installs an extensionless POSIX `sh` shim next to `.cmd` wrappers, and
+        // `CreateProcessW` cannot execute the shim (os error 193). Prefer the real executable.
         #[cfg(windows)]
         {
             for ext in [".exe", ".cmd", ".bat"] {
@@ -417,13 +415,45 @@ pub fn resolve_binary_in_path_with_extras(
                     return Some(dunce::canonicalize(&with_ext).unwrap_or(with_ext));
                 }
             }
+            // Extensionless is only usable when it is a genuine PE image (no `.cmd` on offer).
+            let candidate = dir.join(program);
+            if is_pe_image(&candidate) {
+                return Some(dunce::canonicalize(&candidate).unwrap_or(candidate));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join(program);
+            if is_executable_file(&candidate) {
+                return Some(dunce::canonicalize(&candidate).unwrap_or(candidate));
+            }
         }
     }
     None
 }
 
+/// True when `path` is a Windows PE image (`MZ` magic).
+///
+/// `is_executable_file` only proves the file exists on Windows, so an extensionless POSIX shim
+/// (which npm writes for Git Bash) would otherwise be mistaken for an executable and fail later
+/// with `os error 193` at spawn time.
+#[cfg(windows)]
+fn is_pe_image(path: &Path) -> bool {
+    use std::io::Read;
+    if !is_executable_file(path) {
+        return false;
+    }
+    let mut magic = [0u8; 2];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok_and(|()| &magic == b"MZ")
+}
+
 /// Probes `--version` with a short timeout (1.5s), returning the first non-empty line.
-async fn probe_binary_version(bin_path: &Path) -> Option<String> {
+///
+/// Return values: `Ok(Some(version))` when the binary answered, `Ok(None)` when it ran but printed
+/// nothing, `Err(reason)` when it could not be executed at all (missing, not a valid image, timeout).
+async fn probe_binary_version(bin_path: &Path) -> Result<Option<String>, String> {
     let mut cmd = tokio::process::Command::new(bin_path);
     cmd.arg("--version")
         .stdin(Stdio::null())
@@ -437,17 +467,18 @@ async fn probe_binary_version(bin_path: &Path) -> Option<String> {
     }
     let output = tokio::time::timeout(Duration::from_millis(1500), cmd.output())
         .await
-        .ok()?
-        .ok()?;
+        .map_err(|_| "`--version` probe timed out".to_string())?
+        .map_err(|e| format!("`--version` probe failed: {e}"))?;
     let text = if !output.stdout.is_empty() {
         String::from_utf8_lossy(&output.stdout).into_owned()
     } else {
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
-    text.lines()
+    Ok(text
+        .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .map(|l| l.chars().take(96).collect())
+        .map(|l| l.chars().take(96).collect()))
 }
 
 /// Scans `PATH` + `extra_dirs` for installed ACP-compatible agents not already in `configured_ids`.
@@ -467,7 +498,20 @@ pub async fn discover_acp_profiles(
         else {
             continue;
         };
-        let version = probe_binary_version(&bin_path).await;
+        // An unspawnable binary must not be registered as healthy: that turns a resolution bug into
+        // a late `os error 193` at turn start. Log it and report the profile as unavailable.
+        let (version, available) = match probe_binary_version(&bin_path).await {
+            Ok(version) => (version, true),
+            Err(reason) => {
+                tracing::warn!(
+                    preset = preset.preset,
+                    binary = %bin_path.display(),
+                    reason,
+                    "skipping auto-discovered agent: binary is not executable"
+                );
+                continue;
+            }
+        };
         let auth_status = probe_preset_auth_status(Some(preset.preset));
         let bin_str = bin_path.to_string_lossy().into_owned();
         let available_models = crate::harness::acp::model_catalog::cached_model_catalog(
@@ -495,7 +539,7 @@ pub async fn discover_acp_profiles(
             max_access: AgentAccessLevel::Workspace,
             default_model: None,
             mcp_refs: Vec::new(),
-            available: true,
+            available,
             version,
             available_models,
             capabilities: AgentHarnessCapabilities {
@@ -562,6 +606,48 @@ mod tests {
             Some(v) => std::env::set_var("PI_CODING_AGENT_DIR", v),
             None => std::env::remove_var("PI_CODING_AGENT_DIR"),
         }
+    }
+
+    /// A binary that cannot be executed must not be reported as `available`.
+    ///
+    /// Regression guard for the Windows npm-shim bug (os error 193): resolution picked an
+    /// extensionless POSIX shim, the `--version` probe failed, and the profile was still registered
+    /// with `available: true`, so the failure only surfaced at turn start.
+    #[tokio::test]
+    async fn discovery_skips_binaries_that_cannot_execute() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Not a real executable: no shebang on unix, no PE header on windows.
+        let broken = bin_dir.join("pi-acp");
+        std::fs::write(&broken, b"this is not an executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let found =
+            discover_acp_profiles(&HashSet::new(), Some(""), std::slice::from_ref(&bin_dir)).await;
+        assert!(
+            !found.iter().any(|(id, _, _)| id == "pi"),
+            "an unexecutable binary must not be registered as a healthy profile: {found:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_prefers_the_executable_candidate_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("gemini");
+        std::fs::write(&real, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolved =
+            resolve_binary_in_path_with_extras("gemini", Some(""), &[dir.path().to_path_buf()]);
+        assert_eq!(resolved.as_deref(), Some(real.as_path()));
     }
 
     #[test]
