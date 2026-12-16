@@ -647,7 +647,9 @@ mod tests {
 
         let resolved =
             resolve_binary_in_path_with_extras("gemini", Some(""), &[dir.path().to_path_buf()]);
-        assert_eq!(resolved.as_deref(), Some(real.as_path()));
+        // Resolution canonicalizes, which on macOS rewrites `/var` to `/private/var`; compare
+        // against the canonical form rather than the raw tempdir path.
+        assert_eq!(resolved, Some(dunce::canonicalize(&real).unwrap()));
     }
 
     #[test]
