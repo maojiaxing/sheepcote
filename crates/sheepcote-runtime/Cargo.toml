@@ -6,38 +6,44 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["worker", "cloud"]
-worker = ["dep:libghostty-vt", "dep:dunce", "dep:redb", "dep:sheepcote-holder", "dep:nix", "dep:windows-sys"]
-cloud = ["dep:sheepcote-storage"]
+default = ["supervisor", "cloud", "worker", "holder"]
+supervisor = ["dep:ed25519-dalek", "dep:hex", "dep:sha2", "dep:toml", "dep:toml_edit", "dep:base64"]
+cloud = ["dep:sheepcote-storage", "dep:async-trait", "dep:base64", "dep:hex", "dep:rand", "dep:sha2"]
+worker = ["dep:libghostty-vt", "dep:dunce", "dep:redb", "dep:futures", "dep:async-trait", "dep:base64", "dep:hex", "dep:rand", "dep:sha2"]
+holder = ["dep:futures", "dep:portable-pty"]
 
 [dependencies]
 anyhow = { workspace = true }
-async-trait = { workspace = true }
-base64 = { workspace = true }
+async-trait = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 bytes = { workspace = true }
 dunce = { workspace = true, optional = true }
-hex = { workspace = true }
+ed25519-dalek = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
 libghostty-vt = { workspace = true, optional = true }
-rand = { workspace = true }
+rand = { workspace = true, optional = true }
 redb = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
+sha2 = { workspace = true, optional = true }
 sheepcote-core = { workspace = true }
-sheepcote-holder = { workspace = true, optional = true, features = ["client"] }
 sheepcote-proto = { workspace = true }
 sheepcote-storage = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+toml = { workspace = true, optional = true }
+toml_edit = { workspace = true, optional = true }
 tracing = { workspace = true }
 ulid = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, optional = true }
+nix = { workspace = true }
+portable-pty = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true }
+windows-sys = { workspace = true }
 
 [dev-dependencies]
 futures = { workspace = true }

@@ -1,7 +1,6 @@
 //! `sheepcote connect <cloud_url> --token <short_token>`, `connect --stdio` bridge, and `sheepcote rpc`.
 
-use crate::cli::config::load_config;
-use crate::cli::core::{self as core_cli, CoreArgs};
+use crate::cli::config::{active_standard_paths, default_hostname, load_config};
 use anyhow::{anyhow, Context, Result};
 use clap::Args;
 use sheepcote_core::local_transport::{LocalEndpointKind, LocalStream};
@@ -28,9 +27,6 @@ pub struct ConnectArgs {
     /// Explicitly trust and pin the Cloud fingerprint on first enrollment over SSH or TLS
     #[arg(long)]
     pub trust_on_first_use: bool,
-    /// Immediately start the `sheepcote core` loop after enrollment
-    #[arg(long)]
-    pub run: bool,
     /// Hidden: transparent bidirectional byte bridge `stdin/stdout <-> LocalTransport` (used by `--via`)
     #[arg(long, hide = true)]
     pub stdio: bool,
@@ -88,7 +84,7 @@ pub async fn run(config_path: Option<&Path>, args: ConnectArgs) -> Result<()> {
     }
 
     std::fs::create_dir_all(&state_dir)?;
-    let machine_id = args.machine_id.unwrap_or_else(core_cli::default_hostname);
+    let machine_id = args.machine_id.unwrap_or_else(default_hostname);
 
     let key_path = state_dir.join("node_identity.key");
     let key = load_or_generate_identity_key(&key_path)?;
@@ -154,30 +150,29 @@ pub async fn run(config_path: Option<&Path>, args: ConnectArgs) -> Result<()> {
             "token_file": token_path.display().to_string(),
         })
     );
-
-    if args.run {
-        core_cli::run(
-            config_path,
-            CoreArgs {
-                machine_id: Some(machine_id),
-                state_dir: Some(state_dir),
-            },
-        )
-        .await?;
-    }
     Ok(())
 }
 
 /// Transparent bidirectional byte bridge between `stdin`/`stdout` and `LocalTransport` (`--via` endpoint).
 async fn run_stdio_bridge(state_dir: &Path) -> Result<()> {
-    let mut local = LocalStream::connect(state_dir, LocalEndpointKind::Rpc)
-        .await
-        .with_context(|| {
-            format!(
-                "failed connecting to LocalTransport endpoint for state_dir {}",
-                state_dir.display()
-            )
-        })?;
+    let local_res = LocalStream::connect(state_dir, LocalEndpointKind::WorkerRpc).await;
+    let mut local = match local_res {
+        Ok(s) => s,
+        Err(_) => match LocalStream::connect(state_dir, LocalEndpointKind::Rpc).await {
+            Ok(s) => s,
+            Err(_) => {
+                let paths = active_standard_paths()?;
+                LocalStream::connect_in_dir(&paths.runtime_dir, LocalEndpointKind::WorkerRpc)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed connecting to LocalTransport endpoint for state_dir {}",
+                            state_dir.display()
+                        )
+                    })?
+            }
+        },
+    };
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let (mut local_r, mut local_w) = tokio::io::split(&mut local);
@@ -197,14 +192,23 @@ pub async fn call_local_once(
     method: &str,
     params: serde_json::Value,
 ) -> Result<RpcResponse> {
-    let stream = LocalStream::connect(state_dir, LocalEndpointKind::Rpc)
-        .await
-        .with_context(|| {
-            format!(
-                "failed connecting to LocalTransport in {}",
-                state_dir.display()
-            )
-        })?;
+    let stream = match LocalStream::connect(state_dir, LocalEndpointKind::CloudRpc).await {
+        Ok(s) => s,
+        Err(_) => match LocalStream::connect(state_dir, LocalEndpointKind::Rpc).await {
+            Ok(s) => s,
+            Err(_) => {
+                let paths = active_standard_paths()?;
+                LocalStream::connect_in_dir(&paths.runtime_dir, LocalEndpointKind::CloudRpc)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed connecting to LocalTransport in {}",
+                            state_dir.display()
+                        )
+                    })?
+            }
+        },
+    };
     let (r, mut w) = tokio::io::split(stream);
     let req = RpcRequest::new(RpcId::Number(1), method, params);
     let mut line = serde_json::to_vec(&req)?;

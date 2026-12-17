@@ -6,34 +6,13 @@
 mod common;
 
 use serde_json::json;
-use sheepcote_core::config::{CloudConfig, CloudRole, WorkerConfig};
+use sheepcote_core::config::{CloudConfig, WorkerConfig};
 use sheepcote_core::ports::{CallContext, PrincipalRecord, RpcDispatcher, TransportKind};
 use sheepcote_proto::methods::TerminalStatus;
 use sheepcote_proto::rpc::{RpcId, RpcRequest};
 use sheepcote_runtime::{CloudRuntime, WorkerRuntime};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-
-fn sheepcote_bin() -> PathBuf {
-    let exe_suffix = std::env::consts::EXE_SUFFIX;
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let target_dir = std::env::var("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| manifest_dir.join("target"));
-    let candidate = target_dir
-        .join("debug")
-        .join(format!("sheepcote{exe_suffix}"));
-    if candidate.exists() {
-        return candidate;
-    }
-    let status = std::process::Command::new(env!("CARGO"))
-        .args(["build", "--offline", "--bin", "sheepcote"])
-        .status()
-        .expect("build sheepcote binary");
-    assert!(status.success());
-    candidate
-}
 
 #[cfg(unix)]
 fn pid_is_alive(pid: u32) -> bool {
@@ -54,7 +33,6 @@ fn pid_is_alive(pid: u32) -> bool {
 
 #[tokio::test]
 async fn holder_auto_spawn_survives_core_and_cloud_restart_stream_gap_and_tree_kill() {
-    let bin = sheepcote_bin();
     let cloud_dir = TempDir::new().unwrap();
     let worker_dir = TempDir::new().unwrap();
     let work_root = TempDir::new().unwrap();
@@ -67,12 +45,14 @@ async fn holder_auto_spawn_survives_core_and_cloud_restart_stream_gap_and_tree_k
         ..WorkerConfig::default()
     };
 
-    // ---- 1. Start Cloud + Standalone Worker #1 -> auto-spawns detached `sheepcote holder` ----
+    // Start independent detached Holder process (managed by Supervisor in production)
+    let mut _holder_proc = common::spawn_test_holder_for_state_dir(&worker_cfg.state_dir).await;
+
+    // ---- 1. Start Cloud + Standalone Worker #1 -> attaches to independent Holder ----
     let child_pid_file = work_root.path().join("grandchild.pid");
     let (terminal_id, orig_pty_pid, grandchild_pid) = {
         let hub1 = CloudRuntime::start(
             CloudConfig {
-                role: CloudRole::Standalone,
                 state_dir: cloud_dir.path().to_path_buf(),
                 ..CloudConfig::default()
             },
@@ -82,10 +62,8 @@ async fn holder_auto_spawn_survives_core_and_cloud_restart_stream_gap_and_tree_k
         .await
         .unwrap();
 
-        let worker1 =
-            WorkerRuntime::new("local".into(), worker_cfg.clone(), Some(bin.clone()), None)
-                .unwrap();
-        hub1.attach_local_worker(worker1.clone());
+        let worker1 = WorkerRuntime::new("local".into(), worker_cfg.clone(), None).unwrap();
+        let _local_sess1 = common::connect_standalone_worker(&hub1, &worker1).await;
 
         // Spawn a shell that forks a background `sleep 60` grandchild, prints its PID, and stays alive
         let cmd = format!(
@@ -200,7 +178,6 @@ async fn holder_auto_spawn_survives_core_and_cloud_restart_stream_gap_and_tree_k
     // ---- 2. Start fresh Cloud #2 + fresh Worker #2 -> MUST reconnect surviving `holder`! ----
     let hub2 = CloudRuntime::start(
         CloudConfig {
-            role: CloudRole::Standalone,
             state_dir: cloud_dir.path().to_path_buf(),
             ..CloudConfig::default()
         },
@@ -210,14 +187,13 @@ async fn holder_auto_spawn_survives_core_and_cloud_restart_stream_gap_and_tree_k
     .await
     .unwrap();
 
-    let worker2 =
-        WorkerRuntime::new("local".into(), worker_cfg.clone(), Some(bin.clone()), None).unwrap();
+    let worker2 = WorkerRuntime::new("local".into(), worker_cfg.clone(), None).unwrap();
     let recovered = worker2.terminals.reconcile_existing_holder().await;
     assert_eq!(
         recovered, 1,
         "worker2 must recover 1 surviving PTY from holder"
     );
-    hub2.attach_local_worker(worker2.clone());
+    let _local_sess2 = common::connect_standalone_worker(&hub2, &worker2).await;
 
     // Surviving PTY PID MUST be unchanged!
     let rec = worker2

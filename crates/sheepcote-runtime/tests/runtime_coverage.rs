@@ -3,27 +3,27 @@ use base64::Engine;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
-use sheepcote_core::config::{BootstrapPrincipal, CloudConfig, CloudRole, WorkerConfig};
+use sheepcote_core::config::{BootstrapPrincipal, CloudConfig, WorkerConfig};
 use sheepcote_core::local_transport::{LocalEndpointKind, LocalListener};
 use sheepcote_core::ports::{
     Authenticator, CallContext, ConfigReloader, EventStreamSource, HealthMetricsSource,
     InMemoryTransport, PrincipalRecord, RpcDispatcher, SessionAcceptor, SessionTransport,
     TransportDialer, TransportKind,
 };
-use sheepcote_holder::protocol::{
-    HolderActiveTerminal, HolderCodec, HolderErrorPayload, HolderFrame, HOLDER_PROTOCOL_VERSION,
-};
-use sheepcote_holder::HolderClient;
 use sheepcote_proto::frame::{ClosePayload, FocusState, Frame, FrameKind};
 use sheepcote_proto::methods::{
     AgentPresence, EventPayload, EventScope, FeatureFlag, InboxState, NamespaceAccess,
     TerminalStatus, TokenMode,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcId, RpcRequest, RpcResponse};
+use sheepcote_runtime::holder::protocol::{
+    HolderActiveTerminal, HolderCodec, HolderErrorPayload, HolderFrame, HOLDER_PROTOCOL_VERSION,
+};
 use sheepcote_runtime::{
     await_stream_barrier, classify_method, spawn_framed_session, AuditLogger, CloudPolicyEngine,
-    CloudRuntime, ConcurrencyTier, OutboundScheduler, SessionConfig, SessionHandle, SessionHandler,
-    SessionRegistry, SnapshotMode, VtActorHandle, WorkerLocalSandbox, WorkerRuntime,
+    CloudRuntime, ConcurrencyTier, HolderClient, OutboundScheduler, SessionConfig, SessionHandle,
+    SessionHandler, SessionRegistry, SnapshotMode, VtActorHandle, WorkerLocalSandbox,
+    WorkerRuntime,
 };
 use sheepcote_storage::sha256_hex;
 use std::collections::{BTreeMap, HashMap};
@@ -440,7 +440,6 @@ async fn comprehensive_cloud_worker_relay_terminal_fs_inbox_store_security_audit
     let mock_holder = MockHolderServer::spawn(local_w_dir.path());
 
     let cloud_cfg = CloudConfig {
-        role: CloudRole::Standalone,
         state_dir: cloud_dir.path().to_path_buf(),
         max_blob_size: "128KB".into(),
         total_blobs_quota: "512KB".into(),
@@ -508,10 +507,17 @@ async fn comprehensive_cloud_worker_relay_terminal_fs_inbox_store_security_audit
             ..WorkerConfig::default()
         },
         None,
-        None,
     )
     .unwrap();
-    cloud.attach_local_worker(local_worker.clone());
+    let (lw_cloud_t, lw_worker_t) =
+        InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
+    cloud
+        .accept_session(PrincipalRecord::local_admin(), lw_cloud_t)
+        .await;
+    let _lw_sess = local_worker
+        .register_over_framed_transport(lw_worker_t, Some("local"))
+        .await
+        .unwrap();
 
     let via_worker = WorkerRuntime::new(
         "via-1".into(),
@@ -521,7 +527,6 @@ async fn comprehensive_cloud_worker_relay_terminal_fs_inbox_store_security_audit
             allowed_exec_prefixes: vec![vec!["echo".into()], vec!["sh".into()]],
             ..WorkerConfig::default()
         },
-        None,
         None,
     )
     .unwrap();
@@ -623,7 +628,7 @@ async fn comprehensive_cloud_worker_relay_terminal_fs_inbox_store_security_audit
         .is_some());
     assert!(cloud.verify_bearer_token("nope").await.unwrap().is_none());
     let snap = cloud.health_status();
-    assert_eq!(snap.role, "standalone");
+    assert_eq!(snap.role, "cloud");
     assert!(cloud
         .render_prometheus_metrics()
         .contains("sheepcote_active_sessions"));
@@ -1192,7 +1197,7 @@ async fn comprehensive_cloud_worker_relay_terminal_fs_inbox_store_security_audit
         .is_none());
 
     // Simulate Holder reconnect from a second TerminalService via `reconcile_existing_holder`
-    let (hcli2, _hev2) = HolderClient::new(local_w_dir.path().to_path_buf(), None, None);
+    let (hcli2, _hev2) = HolderClient::new(local_w_dir.path().to_path_buf(), None);
     assert!(hcli2.try_reconnect_existing().await.unwrap());
     let active_list = hcli2.list_active().await.unwrap();
     assert_eq!(active_list.len(), 1);
@@ -1471,7 +1476,6 @@ async fn deep_branch_coverage_pass2() {
 
     let cloud = CloudRuntime::start(
         CloudConfig {
-            role: CloudRole::Standalone,
             state_dir: cloud_dir.path().to_path_buf(),
             max_blob_size: "128KB".into(),
             total_blobs_quota: "200KB".into(),
@@ -1537,10 +1541,17 @@ async fn deep_branch_coverage_pass2() {
         max_terminals_per_node: 2,
         ..WorkerConfig::default()
     };
-    let w1 = WorkerRuntime::new("local".into(), w_cfg.clone(), None, None).unwrap();
+    let w1 = WorkerRuntime::new("local".into(), w_cfg.clone(), None).unwrap();
     // Exercise WorkerRuntime::apply_reloaded_config
     w1.apply_reloaded_config(w_cfg.clone()).unwrap();
-    cloud.attach_local_worker(w1.clone());
+    let (w1_c, w1_w) = InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
+    cloud
+        .accept_session(PrincipalRecord::local_admin(), w1_c)
+        .await;
+    let _w1_sess = w1
+        .register_over_framed_transport(w1_w, Some("local"))
+        .await
+        .unwrap();
 
     let adm_rec = cloud.storage.get_principal("admin").unwrap();
     let u1_rec = cloud.storage.get_principal("u1").unwrap();
@@ -2104,7 +2115,7 @@ async fn deep_branch_coverage_pass2() {
     );
 
     // Recover surviving PTYs from a fresh WorkerRuntime via `reconcile_existing_holder`
-    let w2 = WorkerRuntime::new("local-2".into(), w_cfg, None, None).unwrap();
+    let w2 = WorkerRuntime::new("local-2".into(), w_cfg, None).unwrap();
     assert_eq!(w2.terminals.reconcile_existing_holder().await, 2);
     w2.shutdown();
 
@@ -2218,7 +2229,6 @@ async fn deep_branch_coverage_pass3() {
 
     let cloud = CloudRuntime::start(
         CloudConfig {
-            role: CloudRole::Cloud,
             state_dir: cloud_dir.path().to_path_buf(),
             agent_heartbeat_timeout_s: 0, // immediate sweep expiry test
             event_bus_ring_capacity: 64,
@@ -2316,7 +2326,6 @@ async fn deep_branch_coverage_pass3() {
             ..WorkerConfig::default()
         },
         None,
-        None,
     )
     .unwrap();
     let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
@@ -2410,8 +2419,15 @@ async fn deep_branch_coverage_pass3() {
         .is_none());
     w_cli.close();
 
-    // Also attach "local" worker pointing to same work_root + test Cloud sessions
-    cloud.attach_local_worker(rev_worker.clone());
+    // Also register "local" worker pointing to same work_root + test Cloud sessions
+    let (rw_c, rw_w) = InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
+    cloud
+        .accept_session(PrincipalRecord::local_admin(), rw_c)
+        .await;
+    let _rw_local_sess = rev_worker
+        .register_over_framed_transport(rw_w, Some("local"))
+        .await
+        .unwrap();
 
     let (ha, ca) = InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 128);
     cloud.accept_session(adm_rec.clone(), ha).await;
@@ -2983,7 +2999,6 @@ async fn libghostty_vt_runtime_acceptance_matrix() {
                 ..WorkerConfig::default()
             },
             None,
-            None,
         )
         .unwrap();
         let count = w_reconcile.terminals.reconcile_existing_holder().await;
@@ -3012,7 +3027,6 @@ async fn libghostty_vt_runtime_acceptance_matrix() {
     // ---- 2. Active Viewer arbitration, CloudRelay Resize filtering, Focus, Facts pixels, Attach cols/rows ----
     let cloud = CloudRuntime::start(
         CloudConfig {
-            role: CloudRole::Cloud,
             state_dir: cloud_dir.path().to_path_buf(),
             ..CloudConfig::default()
         },
@@ -3030,7 +3044,6 @@ async fn libghostty_vt_runtime_acceptance_matrix() {
             max_terminals_per_node: 100,
             ..WorkerConfig::default()
         },
-        None,
         None,
     )
     .unwrap();

@@ -214,13 +214,92 @@ pub struct DiscoverParams {}
 pub struct StatusParams {}
 
 /// `system.status` response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StatusResult {
     pub role: String,
     pub uptime_s: u64,
     pub active_sessions: u32,
     pub active_tunnels: u32,
     pub active_terminals: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draining: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_route_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_health: Option<BTreeMap<String, bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_agent_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approvals: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_transfers: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+}
+
+/// `system.drain` parameters (local Supervisor lifecycle control only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DrainParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// `system.drain` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DrainResult {
+    pub draining: bool,
+    pub drained: bool,
+    pub active_requests: u32,
+    pub active_agent_turns: u32,
+    pub pending_approvals: u32,
+    pub active_transfers: u32,
+    #[serde(default)]
+    pub blocking_reasons: Vec<String>,
+}
+
+/// `system.resume` parameters (local Supervisor lifecycle control only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResumeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_generation: Option<String>,
+}
+
+/// `system.resume` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResumeResult {
+    pub resumed: bool,
+    pub draining: bool,
+}
+
+/// `system.shutdown` parameters (local Supervisor lifecycle control only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ShutdownParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// `system.shutdown` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ShutdownResult {
+    pub accepted: bool,
 }
 
 /// `system.reload` parameters.

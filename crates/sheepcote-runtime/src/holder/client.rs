@@ -1,21 +1,25 @@
-//! `core <-> holder` IPC client with detached auto-spawn (`50ms -> 200ms`, `5s` timeout)
-//! and automatic reconnect + `ListActive`/`AttachFromOffset` reconciliation.
+//! `worker <-> holder` multiplexed IPC client.
+//!
+//! Never auto-spawns a holder process directly (§5.2, §8.2): when no Holder is reachable,
+//! delegates creation to the local Supervisor via `SupervisorClient::holder_ensure`.
 
-use crate::protocol::{HolderActiveTerminal, HolderCodec, HolderFrame, HOLDER_PROTOCOL_VERSION};
-use anyhow::{anyhow, Context, Result};
+use crate::holder::protocol::{
+    HolderActiveTerminal, HolderCodec, HolderFrame, HOLDER_PROTOCOL_VERSION,
+};
+use crate::supervisor::client::SupervisorClient;
+use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use sheepcote_core::local_transport::{LocalEndpointKind, LocalStream};
+use sheepcote_core::local_transport::{resolve_runtime_dir, LocalEndpointKind, LocalStream};
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{FramedRead, FramedWrite};
 
-/// Async events pushed from `sheepcote-holder` into `TerminalService`.
+/// Async events pushed from Holder into `TerminalService`.
 #[derive(Debug, Clone)]
 pub enum HolderClientEvent {
     Output {
@@ -36,13 +40,10 @@ pub enum HolderClientEvent {
     Disconnected,
 }
 
-/// Optional custom launcher for `holder` (used by tests or CLI binary `sheepcote holder`).
-pub type HolderSpawner = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
-
 struct HolderClientInner {
-    state_dir: PathBuf,
-    holder_bin: Option<PathBuf>,
-    custom_spawner: Option<HolderSpawner>,
+    runtime_dir: PathBuf,
+    supervisor: Mutex<Option<SupervisorClient>>,
+    worker_generation: Mutex<Option<String>>,
     out_tx: Mutex<Option<mpsc::UnboundedSender<HolderFrame>>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>,
     next_req_id: AtomicU64,
@@ -52,24 +53,33 @@ struct HolderClientInner {
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
-/// Multiplexed client managing the single `core <-> holder` IPC connection.
+/// Multiplexed client managing the single `worker <-> holder` IPC connection.
 #[derive(Clone)]
 pub struct HolderClient {
     inner: Arc<HolderClientInner>,
 }
 
 impl HolderClient {
+    /// Creates a `HolderClient` targeting `<resolve_runtime_dir(state_dir)>/holder.sock`.
     pub fn new(
         state_dir: PathBuf,
-        holder_bin: Option<PathBuf>,
-        custom_spawner: Option<HolderSpawner>,
+        supervisor: Option<SupervisorClient>,
+    ) -> (Self, mpsc::UnboundedReceiver<HolderClientEvent>) {
+        Self::with_runtime_dir(resolve_runtime_dir(&state_dir), supervisor, None)
+    }
+
+    /// Creates a `HolderClient` targeting `<runtime_dir>/holder.sock` directly.
+    pub fn with_runtime_dir(
+        runtime_dir: PathBuf,
+        supervisor: Option<SupervisorClient>,
+        worker_generation: Option<String>,
     ) -> (Self, mpsc::UnboundedReceiver<HolderClientEvent>) {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let client = Self {
             inner: Arc::new(HolderClientInner {
-                state_dir,
-                holder_bin,
-                custom_spawner,
+                runtime_dir,
+                supervisor: Mutex::new(supervisor),
+                worker_generation: Mutex::new(worker_generation),
                 out_tx: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 next_req_id: AtomicU64::new(1),
@@ -82,12 +92,25 @@ impl HolderClient {
         (client, event_rx)
     }
 
+    /// Configures or updates the local Supervisor client used for `holder.ensure`.
+    pub fn set_supervisor(
+        &self,
+        supervisor: Option<SupervisorClient>,
+        worker_generation: Option<String>,
+    ) {
+        *self.inner.supervisor.lock().unwrap() = supervisor;
+        *self.inner.worker_generation.lock().unwrap() = worker_generation;
+    }
+
     pub fn is_connected(&self) -> bool {
         self.inner.connected.load(Ordering::Acquire)
     }
 
-    /// Connects to an already-running `holder`, or auto-spawns a detached `sheepcote holder`
-    /// daemon and polls with `50ms -> 200ms` backoff up to `5s`.
+    /// Ensures a live connection to Holder exists.
+    ///
+    /// - Reuses an already-active connection even if Supervisor is temporarily unavailable (§5.2.1).
+    /// - Probes an existing Holder endpoint first.
+    /// - If absent, asks Supervisor via `holder.ensure` (never spawns Holder directly).
     pub async fn ensure_connected(&self) -> Result<()> {
         if self.is_connected() {
             return Ok(());
@@ -97,23 +120,32 @@ impl HolderClient {
             return Ok(());
         }
 
-        // First probe existing holder endpoint
+        // 1. Try existing Holder endpoint first
         if let Ok(stream) =
-            LocalStream::connect(&self.inner.state_dir, LocalEndpointKind::Holder).await
+            LocalStream::connect_in_dir(&self.inner.runtime_dir, LocalEndpointKind::Holder).await
         {
             if self.attach_stream(stream).await.is_ok() {
                 return Ok(());
             }
         }
 
-        // Auto-spawn detached holder process
-        self.spawn_detached_holder()?;
+        // 2. Ask Supervisor to ensure Holder is running (no direct spawn fallback)
+        let sup = self.inner.supervisor.lock().unwrap().clone();
+        let Some(supervisor) = sup else {
+            return Err(anyhow!(
+                "holder is not running and no Supervisor client is configured for holder.ensure"
+            ));
+        };
+        let worker_gen = self.inner.worker_generation.lock().unwrap().clone();
+        supervisor.holder_ensure(worker_gen.as_deref()).await?;
 
-        // Poll with 50ms -> 200ms backoff up to 5s total timeout
+        // 3. Connect to ensured Holder endpoint with bounded backoff up to 5s
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut delay = Duration::from_millis(50);
         loop {
-            match LocalStream::connect(&self.inner.state_dir, LocalEndpointKind::Holder).await {
+            match LocalStream::connect_in_dir(&self.inner.runtime_dir, LocalEndpointKind::Holder)
+                .await
+            {
                 Ok(stream) => {
                     self.attach_stream(stream).await?;
                     return Ok(());
@@ -121,7 +153,7 @@ impl HolderClient {
                 Err(e) => {
                     if Instant::now() >= deadline {
                         return Err(anyhow!(
-                            "timed out after 5s waiting for sheepcote-holder IPC readiness: {e}"
+                            "timed out after 5s waiting for Holder IPC readiness after holder.ensure: {e}"
                         ));
                     }
                     tokio::time::sleep(delay).await;
@@ -131,62 +163,20 @@ impl HolderClient {
         }
     }
 
-    /// Probes existing `holder` without auto-spawning (returns `Ok(true)` if reconnected).
+    /// Probes existing Holder without calling `holder.ensure` (returns `Ok(true)` if reconnected).
     pub async fn try_reconnect_existing(&self) -> Result<bool> {
         let _guard = self.inner.connect_lock.lock().await;
         if self.is_connected() {
             return Ok(true);
         }
-        match LocalStream::connect(&self.inner.state_dir, LocalEndpointKind::Holder).await {
+        match LocalStream::connect_in_dir(&self.inner.runtime_dir, LocalEndpointKind::Holder).await
+        {
             Ok(stream) => {
                 self.attach_stream(stream).await?;
                 Ok(true)
             }
             Err(_) => Ok(false),
         }
-    }
-
-    fn spawn_detached_holder(&self) -> Result<()> {
-        if let Some(ref spawner) = self.inner.custom_spawner {
-            return spawner(&self.inner.state_dir);
-        }
-        let exe = match &self.inner.holder_bin {
-            Some(p) => p.clone(),
-            None => {
-                std::env::current_exe().context("cannot locate current sheepcote executable")?
-            }
-        };
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("holder")
-            .arg("--state-dir")
-            .arg(&self.inner.state_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: `setsid()` is async-signal-safe and detaches holder into its own session.
-            unsafe {
-                cmd.pre_exec(|| {
-                    let _ = nix::unistd::setsid();
-                    Ok(())
-                });
-            }
-        }
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-        }
-
-        cmd.spawn()
-            .with_context(|| format!("failed spawning detached holder via {}", exe.display()))?;
-        Ok(())
     }
 
     async fn attach_stream(&self, stream: LocalStream) -> Result<()> {
@@ -321,7 +311,7 @@ impl HolderClient {
         Ok(())
     }
 
-    /// Disconnects from `holder` and aborts background reader/writer IPC tasks.
+    /// Disconnects from Holder WITHOUT sending `Kill` (preserves live PTYs across Worker stops).
     pub fn disconnect(&self) {
         self.inner.connected.store(false, Ordering::Release);
         *self.inner.out_tx.lock().unwrap() = None;
@@ -354,6 +344,13 @@ impl HolderClient {
             .map_err(|_| anyhow!("holder IPC dropped reply"))?
     }
 
+    /// Spawns a PTY on Holder.
+    ///
+    /// Handles idle-exit concurrency per §5.2.3:
+    /// - If Holder explicitly reports `shutting_down` (guaranteed not created), re-calls
+    ///   `holder.ensure` and retries once.
+    /// - If connection drops ambiguously mid-spawn, reconciles via `ListActive` by `terminal_id`
+    ///   first and refuses to blindly duplicate a shell.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_pty(
         &self,
@@ -365,19 +362,56 @@ impl HolderClient {
         cols: u16,
         rows: u16,
     ) -> Result<u32> {
-        let val = self
+        let first = self
             .call(|req_id| HolderFrame::Spawn {
                 req_id,
-                terminal_id,
-                argv,
-                cwd,
-                env,
-                strip_env_prefixes,
+                terminal_id: terminal_id.clone(),
+                argv: argv.clone(),
+                cwd: cwd.clone(),
+                env: env.clone(),
+                strip_env_prefixes: strip_env_prefixes.clone(),
                 cols,
                 rows,
             })
-            .await?;
-        Ok(val.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32)
+            .await;
+
+        match first {
+            Ok(val) => Ok(val.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32),
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.starts_with("shutting_down:") {
+                    // Holder explicitly confirmed no PTY was created; wait briefly for old holder to exit, then re-ensure & retry once.
+                    self.disconnect();
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let val = self
+                        .call(|req_id| HolderFrame::Spawn {
+                            req_id,
+                            terminal_id,
+                            argv,
+                            cwd,
+                            env,
+                            strip_env_prefixes,
+                            cols,
+                            rows,
+                        })
+                        .await?;
+                    return Ok(val.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32);
+                }
+                if msg.contains("holder connection dropped") {
+                    // Outcome unknown: reconcile by terminal_id before returning error (never duplicate shell).
+                    if self.try_reconnect_existing().await.unwrap_or(false) {
+                        if let Ok(active) = self.list_active().await {
+                            if let Some(found) =
+                                active.into_iter().find(|t| t.terminal_id == terminal_id)
+                            {
+                                return Ok(found.pid);
+                            }
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     pub async fn write_input(&self, terminal_id: String, data: Bytes) -> Result<()> {

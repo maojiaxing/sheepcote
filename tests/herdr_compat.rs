@@ -6,8 +6,10 @@
 use base64::Engine;
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
+mod common;
+
 use serde_json::{json, Value};
-use sheepcote_core::config::{CloudConfig, CloudRole, WorkerConfig};
+use sheepcote_core::config::{CloudConfig, WorkerConfig};
 use sheepcote_core::local_transport::LocalStream;
 use sheepcote_core::ports::{CallContext, PrincipalRecord, RpcDispatcher, TransportKind};
 use sheepcote_proto::frame::{Frame, FrameKind};
@@ -27,23 +29,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::codec::{Encoder, FramedRead, FramedWrite};
 
 fn sheepcote_bin() -> PathBuf {
-    let exe_suffix = std::env::consts::EXE_SUFFIX;
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let target_dir = std::env::var("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| manifest_dir.join("target"));
-    let candidate = target_dir
-        .join("debug")
-        .join(format!("sheepcote{exe_suffix}"));
-    if candidate.exists() {
-        return candidate;
-    }
-    let status = std::process::Command::new(env!("CARGO"))
-        .args(["build", "--offline", "--bin", "sheepcote"])
-        .status()
-        .expect("build sheepcote binary");
-    assert!(status.success(), "failed building sheepcote binary");
-    candidate
+    common::runtime_bin()
 }
 
 async fn start_standalone_cloud_with_herdr() -> (
@@ -61,21 +47,20 @@ async fn start_standalone_cloud_with_herdr() -> (
     std::fs::create_dir_all(&work_root).unwrap();
 
     let cloud_cfg = CloudConfig {
-        role: CloudRole::Standalone,
         state_dir: cloud_state,
         ..CloudConfig::default()
     };
     let cloud = CloudRuntime::start(cloud_cfg, None, None).await.unwrap();
 
     let worker_cfg = WorkerConfig {
-        state_dir: worker_state,
+        state_dir: worker_state.clone(),
         machine_allowed_roots: vec![work_root.clone()],
         allowed_exec_prefixes: vec![vec!["sh".into()], vec!["cat".into()]],
         ..WorkerConfig::default()
     };
-    let worker =
-        WorkerRuntime::new("local".to_string(), worker_cfg, Some(sheepcote_bin()), None).unwrap();
-    cloud.attach_local_worker(worker);
+    let mut holder = common::spawn_test_holder_for_state_dir(&worker_state).await;
+    let worker = WorkerRuntime::new("local".to_string(), worker_cfg, None).unwrap();
+    let local_sess = common::connect_standalone_worker(&cloud, &worker).await;
 
     let sock_path = dir.path().join("herdr-test.sock");
     let herdr_cfg = HerdrConfig {
@@ -87,7 +72,11 @@ async fn start_standalone_cloud_with_herdr() -> (
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let cloud_c = Arc::clone(&cloud);
     let server_task = tokio::spawn(async move {
+        let _keep_worker = worker;
+        let _keep_sess = local_sess;
         let _ = serve_herdr(herdr_cfg, cloud_c.clone(), cloud_c, shutdown_rx).await;
+        let _ = holder.kill();
+        let _ = holder.wait();
     });
 
     // Wait until socket binds
@@ -314,7 +303,7 @@ async fn plain_mode_status_docs_cas_exec_file_and_schema() {
     // 1. server.status
     let st = plain_rpc(&mut w, &mut br, 1, "server.status", json!({})).await;
     assert!(st.get("error").is_none());
-    assert_eq!(st["result"]["role"], "standalone");
+    assert_eq!(st["result"]["role"], "cloud");
     assert!(st["result"]["pid"].as_u64().is_some());
 
     // 2. rpc.discover via query_herdr_schema helper (independent 31-method herdr schema)
@@ -827,7 +816,6 @@ async fn silent_framed_herdr_client_survives_cloud_keepalive_eviction_window() {
     let dir = TempDir::new().unwrap();
     let cloud = CloudRuntime::start(
         CloudConfig {
-            role: CloudRole::Cloud,
             state_dir: dir.path().join("cloud"),
             ..CloudConfig::default()
         },
@@ -1105,7 +1093,6 @@ async fn terminal_run_without_cwd_uses_allowed_default_and_second_space_inherits
 
         let hub2 = CloudRuntime::start(
             CloudConfig {
-                role: CloudRole::Standalone,
                 state_dir: cloud_state,
                 ..CloudConfig::default()
             },
@@ -1114,6 +1101,7 @@ async fn terminal_run_without_cwd_uses_allowed_default_and_second_space_inherits
         )
         .await
         .unwrap();
+        let _holder2 = common::spawn_test_holder_for_state_dir(&worker_state).await;
         let worker2 = WorkerRuntime::new(
             "local".to_string(),
             WorkerConfig {
@@ -1122,11 +1110,10 @@ async fn terminal_run_without_cwd_uses_allowed_default_and_second_space_inherits
                 allowed_exec_prefixes: vec![vec!["sh".into()]],
                 ..WorkerConfig::default()
             },
-            Some(sheepcote_bin()),
             None,
         )
         .unwrap();
-        hub2.attach_local_worker(worker2);
+        let _local_sess2 = common::connect_standalone_worker(&hub2, &worker2).await;
 
         let sock2 = dir2.path().join("herdr-home.sock");
         let (tx2, rx2) = tokio::sync::watch::channel(false);

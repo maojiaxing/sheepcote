@@ -1,0 +1,13 @@
+[Unit]
+Description=Sheepcote Supervisor (User)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sheepcote --config %h/.config/sheepcote/sheepcote.toml supervisor start --foreground
+Restart=on-failure
+RestartSec=5s
+KillMode=process
+
+[Install]
+WantedBy=default.target

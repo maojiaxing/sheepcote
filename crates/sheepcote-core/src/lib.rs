@@ -15,9 +15,13 @@ pub mod local_ipc {
     };
 }
 
-pub use config::{parse_byte_size, CloudConfig, CloudRole, SheepcoteConfig, WorkerConfig};
+pub use config::{
+    parse_byte_size, parse_duration_str, CloudConfig, MaintenanceWindow, SheepcoteConfig,
+    SupervisorConfigView, UpdateConfig, UpdateMode, WorkerConfig,
+};
 pub use local_transport::{
-    resolve_runtime_dir, session_id_for_state_dir, LocalEndpointKind, LocalListener, LocalStream,
+    resolve_runtime_dir, session_id_for_state_dir, LocalEndpointKind, LocalListener, LocalPeerCred,
+    LocalStream,
 };
 pub use ports::{
     Authenticator, CallContext, ConfigReloader, EnrollmentResult, EventReceiver, EventStreamSource,

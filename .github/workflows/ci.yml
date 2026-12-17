@@ -56,32 +56,40 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Format, Clippy & OpenRPC Schema Guard (Linux)
+      - name: Format, Clippy, Feature Isolation & OpenRPC Schema Guard (Linux)
         if: matrix.os == 'ubuntu-latest'
         env:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
         run: |
           cargo fmt --all -- --check
           cargo check --package sheepcote-proto --no-default-features --locked
+          cargo check --package sheepcote-runtime --lib --no-default-features --features supervisor --locked
+          cargo check --package sheepcote-runtime --lib --no-default-features --features cloud --locked
+          cargo check --package sheepcote-runtime --lib --no-default-features --features worker --locked
+          cargo check --package sheepcote-runtime --lib --no-default-features --features holder --locked
           cargo test --package sheepcote-proto --test schema_guard --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Build Binary (reused by audit & integration tests)
+      - name: Build Binaries (Launcher + Runtime)
         env:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
-        run: cargo build --bin sheepcote --locked
+        run: cargo build -p sheepcote --bins --locked
 
       - name: Dynamic Link Audit (Linux)
         if: runner.os == 'Linux'
         run: |
-          ldd target/debug/sheepcote
-          ! ldd target/debug/sheepcote | grep -vE 'linux-vdso|libc\.so|libm\.so|libgcc_s\.so|ld-linux|libdl\.so|libpthread\.so|librt\.so|statically linked'
+          for bin in target/debug/sheepcote target/debug/sheepcote-runtime; do
+            ldd "$bin"
+            ! ldd "$bin" | grep -vE 'linux-vdso|libc\.so|libm\.so|libgcc_s\.so|ld-linux|libdl\.so|libpthread\.so|librt\.so|statically linked'
+          done
 
       - name: Dynamic Link Audit (macOS)
         if: runner.os == 'macOS'
         run: |
-          otool -L target/debug/sheepcote
-          ! otool -L target/debug/sheepcote | tail -n +2 | grep -vE '/usr/lib/libSystem|/System/Library/Frameworks|/usr/lib/libobjc|/usr/lib/libiconv'
+          for bin in target/debug/sheepcote target/debug/sheepcote-runtime; do
+            otool -L "$bin"
+            ! otool -L "$bin" | tail -n +2 | grep -vE '/usr/lib/libSystem|/System/Library/Frameworks|/usr/lib/libobjc|/usr/lib/libiconv'
+          done
 
       - name: Dynamic Link Audit (Windows)
         if: runner.os == 'Windows'
@@ -89,11 +97,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $deps = dumpbin /dependents target\debug\sheepcote.exe
-          $deps
-          if ($deps -match '(?i)(ghostty-vt\.dll|libgcc|libstdc\+\+|libwinpthread|zig)') {
-            Write-Error "Unexpected third-party runtime DLL dependency detected!"
-            exit 1
+          foreach ($bin in @('target\debug\sheepcote.exe', 'target\debug\sheepcote-runtime.exe')) {
+            $deps = dumpbin /dependents $bin
+            $deps
+            if ($deps -match '(?i)(ghostty-vt\.dll|libgcc|libstdc\+\+|libwinpthread|zig)') {
+              Write-Error "Unexpected third-party runtime DLL dependency detected in $bin!"
+              exit 1
+            }
           }
 
       - name: Unit Tests
@@ -115,7 +125,7 @@ jobs:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: cargo test --locked --test parity_stage2_stub --test parity_suite --test herdr_compat --test backpressure_relay --test holder_recovery
+        run: cargo test --locked --test parity_stage2_stub --test parity_suite --test herdr_compat --test backpressure_relay --test holder_recovery --test supervisor_lifecycle
 
   musl-static-audit:
     name: Linux musl Static Build Audit
@@ -138,17 +148,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-musl
-      - name: Build static musl binary (fast non-LTO audit)
+      - name: Build static musl binaries (fast non-LTO audit)
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: cargo build --release --locked --bin sheepcote --target x86_64-unknown-linux-musl
+        run: cargo build --release --locked -p sheepcote --bins --target x86_64-unknown-linux-musl
       - name: Assert no NEEDED dynamic entries
         run: |
-          file target/x86_64-unknown-linux-musl/release/sheepcote
-          ! readelf -d target/x86_64-unknown-linux-musl/release/sheepcote 2>/dev/null | grep '(NEEDED)'
+          for bin in target/x86_64-unknown-linux-musl/release/sheepcote target/x86_64-unknown-linux-musl/release/sheepcote-runtime; do
+            file "$bin"
+            ! readelf -d "$bin" 2>/dev/null | grep '(NEEDED)'
+          done
 
   coverage:
     name: Coverage Report (>= 60% lines)

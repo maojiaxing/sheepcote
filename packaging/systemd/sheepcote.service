@@ -1,0 +1,21 @@
+[Unit]
+Description=Sheepcote Supervisor
+After=network.target
+
+[Service]
+Type=simple
+User=sheepcote
+Group=sheepcote
+ExecStart=/usr/local/bin/sheepcote --config /etc/sheepcote/sheepcote.toml supervisor start --foreground
+Restart=on-failure
+RestartSec=5s
+KillMode=process
+RuntimeDirectory=sheepcote
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+StateDirectory=sheepcote
+CacheDirectory=sheepcote
+LogsDirectory=sheepcote
+
+[Install]
+WantedBy=multi-user.target

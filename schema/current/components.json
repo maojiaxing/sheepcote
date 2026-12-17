@@ -2556,6 +2556,79 @@
       "description": "`rpc.discover` parameters.",
       "type": "object"
     },
+    "DrainParams": {
+      "description": "`system.drain` parameters (local Supervisor lifecycle control only).",
+      "properties": {
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "supervisor_generation": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DrainResult": {
+      "description": "`system.drain` response.",
+      "properties": {
+        "active_agent_turns": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "active_requests": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "active_transfers": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "blocking_reasons": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "drained": {
+          "type": "boolean"
+        },
+        "draining": {
+          "type": "boolean"
+        },
+        "pending_approvals": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "active_agent_turns",
+        "active_requests",
+        "active_transfers",
+        "drained",
+        "draining",
+        "pending_approvals"
+      ],
+      "type": "object"
+    },
     "ErrorKind": {
       "description": "Open semantic error kind (known values: invalid_params, internal, not_found, unauthorized, forbidden, conflict, blocked, busy, unavailable, unsupported_mode, quota_exceeded, rate_limited; forward-compatible with unknown strings).",
       "type": "string"
@@ -4792,6 +4865,64 @@
       },
       "type": "object"
     },
+    "ResumeParams": {
+      "description": "`system.resume` parameters (local Supervisor lifecycle control only).",
+      "properties": {
+        "supervisor_generation": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ResumeResult": {
+      "description": "`system.resume` response.",
+      "properties": {
+        "draining": {
+          "type": "boolean"
+        },
+        "resumed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "draining",
+        "resumed"
+      ],
+      "type": "object"
+    },
+    "ShutdownParams": {
+      "description": "`system.shutdown` parameters (local Supervisor lifecycle control only).",
+      "properties": {
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "supervisor_generation": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ShutdownResult": {
+      "description": "`system.shutdown` response.",
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "accepted"
+      ],
+      "type": "object"
+    },
     "StatusParams": {
       "description": "`system.status` parameters.",
       "type": "object"
@@ -4799,6 +4930,14 @@
     "StatusResult": {
       "description": "`system.status` response.",
       "properties": {
+        "active_agent_turns": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "active_sessions": {
           "format": "uint32",
           "minimum": 0.0,
@@ -4809,18 +4948,99 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "active_transfers": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "active_tunnels": {
           "format": "uint32",
           "minimum": 0.0,
           "type": "integer"
         },
+        "degraded": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "draining": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "generation": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "holder_status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "listener_health": {
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "local_route_ready": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "managed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "pending_approvals": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ready": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "role": {
           "type": "string"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "uptime_s": {
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

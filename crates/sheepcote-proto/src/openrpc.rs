@@ -126,6 +126,24 @@ fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) 
             "Hot-reload quotas and sandbox settings from disk without overwriting redb principals",
             vec![Unauthorized, Forbidden, Internal],
         ),
+        desc::<DrainParams, DrainResult>(
+            &mut gen,
+            "system.drain",
+            "Stop accepting new work and report active in-flight operations (local Supervisor only)",
+            vec![Unauthorized, Forbidden, Internal],
+        ),
+        desc::<ResumeParams, ResumeResult>(
+            &mut gen,
+            "system.resume",
+            "Resume accepting new work after an aborted drain (local Supervisor only)",
+            vec![Unauthorized, Forbidden, Internal],
+        ),
+        desc::<ShutdownParams, ShutdownResult>(
+            &mut gen,
+            "system.shutdown",
+            "Initiate graceful service shutdown (local Supervisor only)",
+            vec![Unauthorized, Forbidden, Internal],
+        ),
         desc::<InspectParams, InspectResult>(
             &mut gen,
             "system.inspect",

@@ -341,6 +341,15 @@ mod cloud_machine {
                 "machine_id must not be empty",
             ));
         }
+        // §4.2: `machine_id = "local"` is strictly reserved for locally authenticated standalone Worker connections.
+        if params.machine_id == "local"
+            && session.transport_kind() != sheepcote_core::ports::TransportKind::Local
+        {
+            return Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                "machine_id `local` is reserved for local standalone Worker registration",
+            ));
+        }
         let principal = session.principal();
         policy.check_machine_allowed(principal, &params.machine_id)?;
         relay

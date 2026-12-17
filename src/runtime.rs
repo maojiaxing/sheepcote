@@ -9,7 +9,7 @@ async fn main() -> Result<()> {
     install_ring_crypto_provider();
 
     let cli_args = cli::Cli::parse();
-    // Avoid polluting stdout when running transparent `--stdio` bridge or `schema`/`debug` JSON output
+    // Avoid polluting stdout when running transparent `--stdio` bridge or JSON-output CLI commands
     let quiet_stdout = matches!(
         &cli_args.command,
         cli::Command::Connect(c) if c.stdio
@@ -20,6 +20,10 @@ async fn main() -> Result<()> {
             | cli::Command::Rpc(_)
             | cli::Command::HerdrConnect(_)
             | cli::Command::HerdrSchema(_)
+            | cli::Command::Supervisor(_)
+            | cli::Command::Cloud(_)
+            | cli::Command::Worker(_)
+            | cli::Command::Update(_)
     );
 
     if !quiet_stdout {

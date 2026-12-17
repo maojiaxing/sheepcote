@@ -9,7 +9,7 @@ use base64::Engine;
 use common::stub_services::ClientStubHandler;
 use common::{generate_test_ssh_key, generate_test_tls, sha256_hex};
 use serde_json::json;
-use sheepcote_core::config::{BootstrapPrincipal, CloudConfig, CloudRole, WorkerConfig};
+use sheepcote_core::config::{BootstrapPrincipal, CloudConfig, WorkerConfig};
 use sheepcote_core::ports::{NamespaceAccess, PrincipalRecord};
 use sheepcote_proto::frame::{ClosePayload, FactsPayload, Frame, FrameKind};
 use sheepcote_proto::methods::{
@@ -37,23 +37,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 
 fn sheepcote_bin() -> PathBuf {
-    let exe_suffix = std::env::consts::EXE_SUFFIX;
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let target_dir = std::env::var("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| manifest_dir.join("target"));
-    let candidate = target_dir
-        .join("debug")
-        .join(format!("sheepcote{exe_suffix}"));
-    if candidate.exists() {
-        return candidate;
-    }
-    let status = std::process::Command::new(env!("CARGO"))
-        .args(["build", "--offline", "--bin", "sheepcote"])
-        .status()
-        .expect("build sheepcote binary");
-    assert!(status.success(), "failed building sheepcote binary");
-    candidate
+    common::runtime_bin()
 }
 
 async fn connect_client_ssh(
@@ -163,7 +147,6 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     user_b_ns.insert("userb:*".to_string(), NamespaceAccess::ReadWrite);
 
     let cloud_cfg = CloudConfig {
-        role: CloudRole::Standalone,
         state_dir: cloud_dir.path().to_path_buf(),
         bootstrap_principals: vec![
             BootstrapPrincipal {
@@ -224,10 +207,10 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         strip_env_prefixes: vec!["SHEEPCOTE_".into()],
         ..WorkerConfig::default()
     };
+    let _local_holder = common::spawn_test_holder_for_state_dir(&local_worker_cfg.state_dir).await;
     let local_worker =
-        WorkerRuntime::new("local".into(), local_worker_cfg, Some(bin.clone()), None)
-            .expect("local worker");
-    cloud.attach_local_worker(local_worker);
+        WorkerRuntime::new("local".into(), local_worker_cfg, None).expect("local worker");
+    let _local_sess = common::connect_standalone_worker(&cloud, &local_worker).await;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -331,6 +314,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     .is_err());
 
     // Start real WorkerRuntime for `worker-ssh` connected via SSH reverse tunnel
+    let _ssh_holder = common::spawn_test_holder_for_state_dir(worker_ssh_dir.path()).await;
     let w_ssh_rt = WorkerRuntime::new(
         "worker-ssh".into(),
         WorkerConfig {
@@ -345,7 +329,6 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
             strip_env_prefixes: vec!["SHEEPCOTE_".into()],
             ..WorkerConfig::default()
         },
-        Some(bin.clone()),
         None,
     )
     .unwrap();
@@ -420,6 +403,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     .await
     .expect("HTTPS enrollment should succeed");
 
+    let _ws_holder = common::spawn_test_holder_for_state_dir(worker_ws_dir.path()).await;
     let w_ws_rt = WorkerRuntime::new(
         "worker-ws".into(),
         WorkerConfig {
@@ -434,7 +418,6 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
             strip_env_prefixes: vec!["SHEEPCOTE_".into()],
             ..WorkerConfig::default()
         },
-        Some(bin.clone()),
         None,
     )
     .unwrap();
@@ -487,6 +470,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     assert!(r.error.is_none());
 
     // 2c. Start a `--via` worker listening on LocalTransport and add it via `machine.add` using real `sheepcote connect --stdio`!
+    let _via_holder = common::spawn_test_holder_for_state_dir(worker_via_dir.path()).await;
     let w_via_rt = WorkerRuntime::new(
         "worker-via".into(),
         WorkerConfig {
@@ -496,7 +480,6 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
             strip_env_prefixes: vec!["SHEEPCOTE_".into()],
             ..WorkerConfig::default()
         },
-        Some(bin.clone()),
         None,
     )
     .unwrap();

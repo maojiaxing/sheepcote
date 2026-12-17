@@ -17,27 +17,52 @@ pub use unix::{LocalListener, LocalStream};
 #[cfg(windows)]
 pub use windows::{LocalListener, LocalStream};
 
-/// Distinguishes the OpenRPC endpoint from the `core <-> holder` internal endpoint.
+/// OS-kernel-verified peer credentials for a `LocalStream` connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocalPeerCred {
+    pub pid: Option<u32>,
+    pub uid: Option<u32>,
+}
+
+/// Distinguishes local IPC endpoints by service role so endpoints never collide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalEndpointKind {
-    /// OpenRPC endpoint (`sheepcote.sock` / `\\.\pipe\sheepcote-rpc-<session>`).
+    /// Generic OpenRPC endpoint (`sheepcote.sock` / `\\.\pipe\sheepcote-rpc-<session>`).
     Rpc,
+    /// Cloud OpenRPC endpoint (`cloud.sock` / `\\.\pipe\sheepcote-cloud-<session>`).
+    CloudRpc,
+    /// Worker OpenRPC endpoint (`worker.sock` / `\\.\pipe\sheepcote-worker-<session>`).
+    WorkerRpc,
     /// Holder daemon endpoint (`holder.sock` / `\\.\pipe\sheepcote-holder-<session>`).
     Holder,
+    /// Supervisor management endpoint (`supervisor.sock` / `\\.\pipe\sheepcote-supervisor`).
+    Supervisor,
 }
 
 impl LocalEndpointKind {
     pub fn unix_filename(self) -> &'static str {
         match self {
             LocalEndpointKind::Rpc => "sheepcote.sock",
+            LocalEndpointKind::CloudRpc => "cloud.sock",
+            LocalEndpointKind::WorkerRpc => "worker.sock",
             LocalEndpointKind::Holder => "holder.sock",
+            LocalEndpointKind::Supervisor => "supervisor.sock",
         }
     }
 
     pub fn windows_pipe_name(self, session: &str) -> String {
         match self {
             LocalEndpointKind::Rpc => format!(r"\\.\pipe\sheepcote-rpc-{session}"),
+            LocalEndpointKind::CloudRpc => format!(r"\\.\pipe\sheepcote-cloud-{session}"),
+            LocalEndpointKind::WorkerRpc => format!(r"\\.\pipe\sheepcote-worker-{session}"),
             LocalEndpointKind::Holder => format!(r"\\.\pipe\sheepcote-holder-{session}"),
+            LocalEndpointKind::Supervisor => {
+                if session.is_empty() {
+                    r"\\.\pipe\sheepcote-supervisor".to_string()
+                } else {
+                    format!(r"\\.\pipe\sheepcote-supervisor-{session}")
+                }
+            }
         }
     }
 }

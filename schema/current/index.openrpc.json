@@ -39,6 +39,15 @@
       "$ref": "./system.json#/methods/9"
     },
     {
+      "$ref": "./system.json#/methods/10"
+    },
+    {
+      "$ref": "./system.json#/methods/11"
+    },
+    {
+      "$ref": "./system.json#/methods/12"
+    },
+    {
       "$ref": "./terminal.json#/methods/0"
     },
     {

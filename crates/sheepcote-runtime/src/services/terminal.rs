@@ -13,13 +13,13 @@
 //! - Human-vs-Agent conflict avoidance (`3s` quiet window + draft lock; `RespectHuman` / `NoDraftWait` / `Force`)
 //! - `OSC 7501 blocked` protection & `StreamGap` `CAN (0x18)` reset + `holder.trigger_redraw()`
 
+use crate::holder::{HolderClient, HolderClientEvent};
 use crate::security::WorkerLocalSandbox;
 use crate::services::filesystem::FilesystemService;
 use crate::session::SessionHandle;
 use crate::vt::{slice_text_last_lines, SnapshotMode, VtActorHandle, VtError};
 use bytes::Bytes;
 use sheepcote_core::ports::CallContext;
-use sheepcote_holder::{HolderClient, HolderClientEvent};
 use sheepcote_proto::frame::{ClosePayload, FocusState, Frame, FrameKind};
 use sheepcote_proto::methods::{
     ConflictMode, FeatureFlag, TerminalAttachParams, TerminalAttachResult, TerminalGetParams,
@@ -378,19 +378,27 @@ impl TerminalService {
             .collect()
     }
 
-    /// Reconnects to an already-running `sheepcote-holder` on `core` startup/restart and
+    /// Reconnects to an already-running Holder on Worker startup/restart and
     /// re-attaches all surviving PTYs from offset 0 while suppressing headless `WRITE_PTY`
     /// replies until `info.current_offset` is reached.
-    pub async fn reconcile_existing_holder(&self) -> usize {
+    ///
+    /// Returns `(recovered_count, status_label)` distinguishing `"none"`, `"no_terminals"`,
+    /// `"recovered"`, and `"recovery_failed"` (§5.1).
+    pub async fn reconcile_existing_holder_status(&self) -> (usize, String) {
         let Ok(true) = self.holder.try_reconnect_existing().await else {
-            return 0;
+            return (0, "none".to_string());
         };
         let Ok(active) = self.holder.list_active().await else {
-            return 0;
+            return (0, "recovery_failed".to_string());
         };
+        let live_total = active.iter().filter(|info| !info.exited).count();
+        if live_total == 0 {
+            return (0, "no_terminals".to_string());
+        }
         let scrollback = self.vt_scrollback_bytes.load(Ordering::Relaxed);
         let kitty_limit = self.vt_kitty_image_storage_bytes.load(Ordering::Relaxed);
         let mut recovered = 0usize;
+        let mut failed = false;
 
         for info in active {
             if info.exited {
@@ -414,6 +422,7 @@ impl TerminalService {
                     .await
                     .is_err()
                 {
+                    failed = true;
                     continue;
                 }
                 let mut map = self.terminals.lock().unwrap();
@@ -460,9 +469,20 @@ impl TerminalService {
                 .is_ok()
             {
                 recovered += 1;
+            } else {
+                failed = true;
             }
         }
-        recovered
+        let label = if failed && recovered < live_total {
+            "recovery_failed".to_string()
+        } else {
+            "recovered".to_string()
+        };
+        (recovered, label)
+    }
+
+    pub async fn reconcile_existing_holder(&self) -> usize {
+        self.reconcile_existing_holder_status().await.0
     }
 
     fn emit_worker_event(&self, ev: WorkerEvent) {

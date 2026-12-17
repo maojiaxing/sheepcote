@@ -1721,10 +1721,7 @@ pub(super) fn translate_response_with_addresses(
             let st: StatusResult =
                 serde_json::from_value(result).unwrap_or_else(|_| StatusResult {
                     role: "cloud".to_string(),
-                    uptime_s: 0,
-                    active_sessions: 0,
-                    active_tunnels: 0,
-                    active_terminals: 0,
+                    ..StatusResult::default()
                 });
             let out = HerdrServerStatusResult {
                 core: HerdrCoreInfo {

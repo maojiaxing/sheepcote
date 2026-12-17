@@ -3,7 +3,7 @@
 
 use super::PtyEvent;
 
-use crate::ring::OffsetRingBuffer;
+use crate::holder::ring::OffsetRingBuffer;
 use anyhow::{anyhow, Context, Result};
 use nix::sys::signal::{killpg, Signal};
 use nix::unistd::Pid;

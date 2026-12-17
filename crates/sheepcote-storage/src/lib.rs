@@ -252,6 +252,24 @@ pub fn open_readonly_dump(db_path: &Path) -> Result<Value> {
     }))
 }
 
+/// Reads `META_SCHEMA` version from a `state.redb` file strictly read-only (never mutating disk).
+pub fn inspect_schema_version_readonly(db_path: &Path) -> Result<Option<u32>> {
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    let backend = ReadOnlyFileBackend::open(db_path)
+        .with_context(|| format!("failed to open read-only redb at {}", db_path.display()))?;
+    let db = Database::builder()
+        .create_with_backend(backend)
+        .with_context(|| format!("failed to load read-only redb at {}", db_path.display()))?;
+    let tx = db.begin_read()?;
+    let schema_version = tx
+        .open_table(META_SCHEMA)
+        .ok()
+        .and_then(|t| t.get(SCHEMA_VERSION_KEY).ok().flatten().map(|v| v.value()));
+    Ok(schema_version)
+}
+
 /// Offline maintenance compaction loop (`while db.compact()? {}`) reclaiming fragmented CoW pages.
 pub fn compact_database(db_path: &Path) -> Result<u32> {
     let mut db = Database::open(db_path).with_context(|| {

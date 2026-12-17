@@ -8,6 +8,7 @@
 
 use crate::scheduler::{InboundConcurrency, OutboundScheduler};
 use async_trait::async_trait;
+use sheepcote_core::local_transport::LocalPeerCred;
 use sheepcote_core::ports::{CallContext, PrincipalRecord, SessionTransport, TransportKind};
 use sheepcote_proto::frame::{
     ClosePayload, Frame, FrameKind, DEFAULT_STREAM_CHUNK_LEN, INITIAL_CHANNEL_CREDIT,
@@ -104,6 +105,7 @@ struct SessionInner {
     conn_id: u64,
     principal: PrincipalRecord,
     transport_kind: TransportKind,
+    peer_cred: Option<LocalPeerCred>,
     scheduler: OutboundScheduler,
     channel_alloc: ChannelAllocator,
     next_rpc_id: AtomicU64,
@@ -134,12 +136,21 @@ impl SessionHandle {
         self.inner.transport_kind
     }
 
+    pub fn peer_credentials(&self) -> Option<LocalPeerCred> {
+        self.inner.peer_cred
+    }
+
     pub fn call_context(&self) -> CallContext {
-        CallContext::new(
+        let mut ctx = CallContext::new(
             self.inner.principal.clone(),
             self.inner.transport_kind,
             self.inner.conn_id,
-        )
+        );
+        if let Some(cred) = self.inner.peer_cred {
+            ctx.peer_pid = cred.pid;
+            ctx.peer_uid = cred.uid;
+        }
+        ctx
     }
 
     pub fn alloc_channel(&self) -> u32 {
@@ -487,6 +498,16 @@ impl SessionRegistry {
             .sum()
     }
 
+    pub fn broadcast_maintenance(&self, reason: &str) {
+        let targets: Vec<SessionHandle> = self.sessions.lock().unwrap().values().cloned().collect();
+        for s in targets {
+            let _ = s.send_notification(
+                "system.maintenance",
+                serde_json::json!({ "reason": reason }),
+            );
+        }
+    }
+
     /// Immediately closes all active sessions belonging to `principal_id` and returns count.
     pub fn evict_principal(&self, principal_id: &str) -> u32 {
         let targets: Vec<SessionHandle> = {
@@ -561,6 +582,7 @@ pub fn spawn_framed_session(
 ) -> SessionHandle {
     let conn_id = next_conn_id();
     let transport_kind = transport.kind();
+    let peer_cred = transport.peer_credentials();
     let mut initial_features = transport.initial_features();
     if !initial_features.contains(&FeatureFlag::FramedBinary) {
         initial_features.push(FeatureFlag::FramedBinary);
@@ -572,6 +594,7 @@ pub fn spawn_framed_session(
             conn_id,
             principal: principal.clone(),
             transport_kind,
+            peer_cred,
             scheduler: OutboundScheduler::new(),
             channel_alloc: ChannelAllocator::new(cfg.is_initiator),
             next_rpc_id: AtomicU64::new(1),
@@ -777,6 +800,7 @@ mod tests {
                     allowed_agent_profiles: None,
                 },
                 transport_kind: TransportKind::Local,
+                peer_cred: None,
                 scheduler: OutboundScheduler::new(),
                 channel_alloc: ChannelAllocator::new(false),
                 next_rpc_id: AtomicU64::new(1),

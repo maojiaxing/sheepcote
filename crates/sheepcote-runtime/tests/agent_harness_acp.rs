@@ -4,12 +4,11 @@
 use async_trait::async_trait;
 use serde_json::json;
 use sheepcote_core::config::{
-    AgentInboxBridgeConfig, AgentProfileConfig, BootstrapPrincipal, CloudConfig, CloudRole,
-    WorkerConfig,
+    AgentInboxBridgeConfig, AgentProfileConfig, BootstrapPrincipal, CloudConfig, WorkerConfig,
 };
 use sheepcote_core::ports::{
-    CallContext, InMemoryTransport, PrincipalRecord, RpcDispatcher, SessionTransport,
-    TransportDialer, TransportKind,
+    CallContext, InMemoryTransport, PrincipalRecord, RpcDispatcher, SessionAcceptor,
+    SessionTransport, TransportDialer, TransportKind,
 };
 use sheepcote_proto::frame::{Frame, FrameKind};
 use sheepcote_proto::methods::{
@@ -1144,7 +1143,6 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
     member_ns.insert("*".into(), NamespaceAccess::ReadWrite);
 
     let cloud_cfg = CloudConfig {
-        role: CloudRole::Standalone,
         state_dir: dir.path().join("cloud_state"),
         bootstrap_principals: vec![
             BootstrapPrincipal {
@@ -1319,6 +1317,7 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
                 "agent.session_open",
                 json!({
                     "_meta": { "idempotency_key": "open-1" },
+                    "machine": "local",
                     "profile_id": "mock"
                 }),
             ),
@@ -1343,6 +1342,7 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
                 "agent.session_open",
                 json!({
                     "_meta": { "idempotency_key": "open-1" },
+                    "machine": "local",
                     "profile_id": "mock"
                 }),
             ),
@@ -1394,8 +1394,16 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
         agent_profiles: profiles,
         ..Default::default()
     };
-    let worker = WorkerRuntime::new("local".into(), worker_cfg, None, None).unwrap();
-    cloud.attach_local_worker(worker.clone());
+    let worker = WorkerRuntime::new("local".into(), worker_cfg, None).unwrap();
+    let (cloud_side, worker_side) =
+        InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
+    cloud
+        .accept_session(PrincipalRecord::local_admin(), cloud_side)
+        .await;
+    let _local_sess = worker
+        .register_over_framed_transport(worker_side, Some("local"))
+        .await
+        .unwrap();
 
     // Subscribe to Cloud EventBus as Alice (owner) & Bob (non-owner) to verify EventBus visibility
     let mut alice_events = cloud.events.subscribe(alice_rec.clone(), None, vec![]);
@@ -1783,7 +1791,6 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
             ..Default::default()
         },
         None,
-        None,
     )
     .unwrap();
     cloud.set_dialer(Arc::new(InMemoryViaDialer {
@@ -1890,7 +1897,6 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
 
     let cloud = CloudRuntime::start(
         CloudConfig {
-            role: CloudRole::Standalone,
             state_dir: dir.path().join("cloud_state"),
             ..Default::default()
         },
@@ -1952,10 +1958,17 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
             ..Default::default()
         },
         None,
-        None,
     )
     .unwrap();
-    cloud.attach_local_worker(worker);
+    let (cloud_side, worker_side) =
+        InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
+    cloud
+        .accept_session(PrincipalRecord::local_admin(), cloud_side)
+        .await;
+    let _local_sess = worker
+        .register_over_framed_transport(worker_side, Some("local"))
+        .await
+        .unwrap();
 
     // Wait for InboxBridge to register `worker-mock-agent`
     let mut registered = false;

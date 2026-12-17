@@ -3,8 +3,6 @@
 //! `HealthMetricsSource`) and `SessionHandler`.
 
 use crate::audit::AuditLogger;
-#[cfg(all(feature = "cloud", feature = "worker"))]
-use crate::cloud_relay::ConnectedMachine;
 #[cfg(feature = "cloud")]
 use crate::cloud_relay::{
     is_cloud_local_stream_method, is_cross_machine_stream_method, CloudRelay,
@@ -19,7 +17,10 @@ use crate::harness::{
     WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnStartParams, WorkerTurnSteerParams,
 };
 #[cfg(feature = "worker")]
+use crate::holder::HolderClient;
+#[cfg(feature = "worker")]
 use crate::local_sessions::LocalSessionStore;
+use crate::runtime_record::{verify_record_matches_os, ServiceRuntimeRecord};
 #[cfg(feature = "cloud")]
 use crate::security::CloudPolicyEngine;
 #[cfg(feature = "worker")]
@@ -54,6 +55,8 @@ use crate::services::SlidingWindowRateLimiter;
 use crate::session::{
     spawn_framed_session, SessionConfig, SessionHandle, SessionHandler, SessionRegistry,
 };
+#[cfg(feature = "worker")]
+use crate::supervisor::SupervisorClient;
 use anyhow::Result;
 use async_trait::async_trait;
 #[cfg(feature = "cloud")]
@@ -63,10 +66,10 @@ use serde::Serialize;
 #[cfg(feature = "worker")]
 use serde_json::json;
 use serde_json::Value;
+#[cfg(feature = "cloud")]
+use sheepcote_core::config::CloudConfig;
 #[cfg(feature = "worker")]
 use sheepcote_core::config::WorkerConfig;
-#[cfg(feature = "cloud")]
-use sheepcote_core::config::{CloudConfig, CloudRole};
 #[cfg(all(feature = "worker", not(feature = "cloud")))]
 use sheepcote_core::ports::TransportDialer;
 #[cfg(feature = "cloud")]
@@ -76,11 +79,8 @@ use sheepcote_core::ports::{
 };
 use sheepcote_core::ports::{
     CallContext, ConfigReloader, PrincipalRecord, RpcDispatcher, SessionAcceptor, SessionTransport,
+    TransportKind,
 };
-#[cfg(all(feature = "cloud", feature = "worker"))]
-use sheepcote_core::ports::{InMemoryTransport, TransportKind};
-#[cfg(feature = "worker")]
-use sheepcote_holder::{HolderClient, HolderSpawner};
 use sheepcote_proto::frame::Frame;
 use sheepcote_proto::methods::*;
 #[cfg(feature = "cloud")]
@@ -94,12 +94,171 @@ use sheepcote_storage::{
     StorageCommand, StorageHandle, DEFAULT_GC_GRACE_MS,
 };
 #[cfg(feature = "cloud")]
+use std::collections::BTreeMap;
+#[cfg(feature = "cloud")]
 use std::collections::HashSet;
 use std::collections::VecDeque;
-#[cfg(feature = "worker")]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
+
+/// Shared Supervisor-managed lifecycle state attached to `CloudRuntime` and `WorkerRuntime`.
+pub(crate) struct RuntimeControlState {
+    pub generation: RwLock<Option<String>>,
+    pub version: RwLock<String>,
+    pub managed: AtomicBool,
+    pub runtime_dir: RwLock<Option<PathBuf>>,
+    pub supervisor_pid: RwLock<Option<u32>>,
+    pub supervisor_generation: RwLock<Option<String>>,
+    pub draining: AtomicBool,
+    pub in_flight: AtomicU32,
+    pub shutdown_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    #[cfg(feature = "cloud")]
+    pub listener_health: RwLock<BTreeMap<String, bool>>,
+    #[cfg(feature = "worker")]
+    pub holder_status: RwLock<Option<String>>,
+}
+
+impl RuntimeControlState {
+    pub fn new() -> Self {
+        Self {
+            generation: RwLock::new(None),
+            version: RwLock::new(env!("CARGO_PKG_VERSION").to_string()),
+            managed: AtomicBool::new(false),
+            runtime_dir: RwLock::new(None),
+            supervisor_pid: RwLock::new(None),
+            supervisor_generation: RwLock::new(None),
+            draining: AtomicBool::new(false),
+            in_flight: AtomicU32::new(0),
+            shutdown_tx: Mutex::new(None),
+            #[cfg(feature = "cloud")]
+            listener_health: RwLock::new(BTreeMap::new()),
+            #[cfg(feature = "worker")]
+            holder_status: RwLock::new(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure(
+        &self,
+        runtime_dir: PathBuf,
+        generation: String,
+        version: String,
+        managed: bool,
+        supervisor_pid: Option<u32>,
+        supervisor_generation: Option<String>,
+        shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    ) {
+        *self.runtime_dir.write().unwrap() = Some(runtime_dir);
+        *self.generation.write().unwrap() = Some(generation);
+        *self.version.write().unwrap() = version;
+        self.managed.store(managed, AtomicOrdering::Release);
+        *self.supervisor_pid.write().unwrap() = supervisor_pid;
+        *self.supervisor_generation.write().unwrap() = supervisor_generation;
+        if let Some(tx) = shutdown_tx {
+            *self.shutdown_tx.lock().unwrap() = Some(tx);
+        }
+    }
+
+    /// Strictly verifies that `system.drain`, `system.resume`, or `system.shutdown` originates
+    /// from the verified local Supervisor over `LocalTransport` (§4, §4.1).
+    pub fn verify_supervisor_caller(
+        &self,
+        ctx: &CallContext,
+        req_sup_gen: Option<&str>,
+    ) -> Result<(), RpcError> {
+        if ctx.transport_kind != TransportKind::Local {
+            return Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                "lifecycle control methods are restricted to local Supervisor transport",
+            ));
+        }
+        let caller_pid = ctx.peer_pid.ok_or_else(|| {
+            RpcError::from_kind(
+                ErrorKind::Forbidden,
+                "lifecycle control requires OS-verified local peer PID",
+            )
+        })?;
+
+        if let Some(ref rdir) = *self.runtime_dir.read().unwrap() {
+            let sup_rec = ServiceRuntimeRecord::read_from(rdir, "supervisor")
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    RpcError::from_kind(
+                        ErrorKind::Forbidden,
+                        "no active supervisor.json record found for caller verification",
+                    )
+                })?;
+            if sup_rec.pid != caller_pid || !verify_record_matches_os(&sup_rec) {
+                return Err(RpcError::from_kind(
+                    ErrorKind::Forbidden,
+                    format!(
+                        "peer pid {caller_pid} does not match verified local Supervisor pid {}",
+                        sup_rec.pid
+                    ),
+                ));
+            }
+            match req_sup_gen {
+                Some(expected_gen) if expected_gen == sup_rec.generation => {}
+                _ => {
+                    return Err(RpcError::from_kind(
+                        ErrorKind::Forbidden,
+                        "missing or mismatched supervisor_generation",
+                    ));
+                }
+            }
+            return Ok(());
+        }
+
+        // Fallback when configured directly in tests without runtime_dir
+        if let Some(expected_pid) = *self.supervisor_pid.read().unwrap() {
+            if caller_pid != expected_pid {
+                return Err(RpcError::from_kind(
+                    ErrorKind::Forbidden,
+                    "peer pid does not match configured Supervisor pid",
+                ));
+            }
+            if let (Some(req_g), Some(exp_g)) = (
+                req_sup_gen,
+                self.supervisor_generation.read().unwrap().as_deref(),
+            ) {
+                if req_g != exp_g {
+                    return Err(RpcError::from_kind(
+                        ErrorKind::Forbidden,
+                        "supervisor_generation mismatch",
+                    ));
+                }
+            }
+            return Ok(());
+        }
+
+        Err(RpcError::from_kind(
+            ErrorKind::Forbidden,
+            "service is not supervised; refusing lifecycle control without verified Supervisor",
+        ))
+    }
+
+    pub fn trigger_shutdown(&self) {
+        if let Some(ref tx) = *self.shutdown_tx.lock().unwrap() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+struct InFlightGuard<'a>(&'a AtomicU32);
+impl<'a> InFlightGuard<'a> {
+    fn enter(counter: &'a AtomicU32) -> Self {
+        counter.fetch_add(1, AtomicOrdering::AcqRel);
+        Self(counter)
+    }
+}
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::AcqRel);
+    }
+}
 
 #[cfg(feature = "cloud")]
 const CLOUD_IDEMPOTENT_METHODS: &[&str] = &[
@@ -185,8 +344,6 @@ struct CloudLifecycleGuard {
     relay: CloudRelay,
     registry: SessionRegistry,
     bg_aborts: Mutex<Vec<tokio::task::AbortHandle>>,
-    #[cfg(feature = "worker")]
-    local_workers: Mutex<Vec<Arc<WorkerRuntime>>>,
 }
 
 #[cfg(feature = "cloud")]
@@ -197,8 +354,6 @@ impl CloudLifecycleGuard {
         }
         self.relay.shutdown();
         self.registry.close_all();
-        #[cfg(feature = "worker")]
-        self.local_workers.lock().unwrap().clear();
     }
 }
 
@@ -271,6 +426,7 @@ pub struct CloudRuntime {
     forward_latencies_us: Arc<Mutex<VecDeque<u64>>>,
     self_weak: Arc<RwLock<Weak<CloudRuntime>>>,
     lifecycle: Arc<CloudLifecycleGuard>,
+    control: Arc<RuntimeControlState>,
 }
 
 #[cfg(feature = "cloud")]
@@ -302,7 +458,7 @@ impl CloudRuntime {
             cfg.total_blobs_quota_bytes()?,
         );
         let inbox = InboxService::new(storage.clone(), agents.clone(), events.clone(), &cfg);
-        let audit = AuditLogger::spawn(&cfg.state_dir, cfg.role.as_str());
+        let audit = AuditLogger::spawn(&cfg.state_dir, "cloud");
 
         // Bootstrap principals ONLY on first start when redb::principals is empty
         if !cfg.bootstrap_principals.is_empty() {
@@ -321,8 +477,6 @@ impl CloudRuntime {
             relay: relay.clone(),
             registry: registry.clone(),
             bg_aborts: Mutex::new(Vec::new()),
-            #[cfg(feature = "worker")]
-            local_workers: Mutex::new(Vec::new()),
         });
         let cloud = Arc::new(Self {
             config: Arc::new(RwLock::new(cfg.clone())),
@@ -344,6 +498,7 @@ impl CloudRuntime {
             forward_latencies_us: Arc::new(Mutex::new(VecDeque::new())),
             self_weak: Arc::new(RwLock::new(Weak::new())),
             lifecycle,
+            control: Arc::new(RuntimeControlState::new()),
         });
         *cloud.self_weak.write().unwrap() = Arc::downgrade(&cloud);
 
@@ -374,6 +529,46 @@ impl CloudRuntime {
         Arc::new(WeakCloudSessionHandler(
             self.self_weak.read().unwrap().clone(),
         ))
+    }
+
+    /// Configures Supervisor-managed lifecycle metadata, identity verification, and shutdown channel.
+    pub fn configure_managed(
+        &self,
+        runtime_dir: PathBuf,
+        generation: String,
+        version: String,
+        supervisor_pid: Option<u32>,
+        supervisor_generation: Option<String>,
+        shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    ) {
+        self.control.configure(
+            runtime_dir,
+            generation,
+            version,
+            true,
+            supervisor_pid,
+            supervisor_generation,
+            shutdown_tx,
+        );
+    }
+
+    /// Updates reported listener health (`local`, `http`, `ssh`, `herdr`).
+    /// Any configured listener reporting `false` marks Cloud not ready (§5.1).
+    pub fn set_listener_health(&self, name: impl Into<String>, healthy: bool) {
+        self.control
+            .listener_health
+            .write()
+            .unwrap()
+            .insert(name.into(), healthy);
+    }
+
+    pub fn is_ready(&self) -> bool {
+        let map = self.control.listener_health.read().unwrap();
+        map.values().all(|&ok| ok)
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.control.draining.load(AtomicOrdering::Acquire)
     }
 
     /// Gracefully stops background loops, relay tunnels, and active client sessions.
@@ -430,67 +625,6 @@ impl CloudRuntime {
             "cloud.inbox_*".into(),
             "cloud.rpc_rate_limit_per_principal_min".into(),
         ])
-    }
-
-    /// Attaches an in-process `"local"` `WorkerRuntime` via `InMemoryTransport::pair`
-    /// (`Standalone` / `--with-local-worker` mode), routing both Ch 0 and `Ch >= 1` through `CloudRelay`.
-    #[cfg(feature = "worker")]
-    pub fn attach_local_worker(self: &Arc<Self>, worker: Arc<WorkerRuntime>) {
-        self.lifecycle
-            .local_workers
-            .lock()
-            .unwrap()
-            .push(Arc::clone(&worker));
-        let (cloud_side, worker_side) =
-            InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
-
-        let worker_sess = spawn_framed_session(
-            PrincipalRecord::local_admin(),
-            worker_side,
-            worker.weak_session_handler(),
-            worker.registry.clone(),
-            SessionConfig {
-                is_initiator: true,
-                enable_keepalive: false,
-                ..SessionConfig::client_default()
-            },
-        );
-        let negotiated = vec![
-            FeatureFlag::FramedBinary,
-            FeatureFlag::AutomaticInput,
-            FeatureFlag::ResizeNotifications,
-            FeatureFlag::ExecStderrFrame,
-        ];
-        worker_sess.set_negotiated_features(negotiated.clone());
-        worker.bind_upstream_session(worker_sess);
-
-        let cloud_sess = spawn_framed_session(
-            PrincipalRecord::local_admin(),
-            cloud_side,
-            self.weak_session_handler(),
-            self.registry.clone(),
-            SessionConfig {
-                is_initiator: false,
-                enable_keepalive: false,
-                ..SessionConfig::server_default(64, 16)
-            },
-        );
-        cloud_sess.set_negotiated_features(negotiated.clone());
-        self.relay.register_machine(ConnectedMachine {
-            machine_id: "local".to_string(),
-            conn_id: cloud_sess.conn_id(),
-            session: cloud_sess,
-            capabilities: negotiated,
-            os: std::env::consts::OS.to_string(),
-            arch: std::env::consts::ARCH.to_string(),
-            labels: std::collections::BTreeMap::new(),
-            owner_user_id: Some("default".to_string()),
-            agent_profiles: Vec::new(),
-            is_via: false,
-        });
-        if let Some(ws) = worker.upstream_session.lock().unwrap().clone() {
-            worker.start_inbox_bridges(ws);
-        }
     }
 
     fn spawn_background_tasks(self: &Arc<Self>) {
@@ -729,6 +863,44 @@ impl CloudRuntime {
             };
 
         let method = req.method.clone();
+        // Reject new mutating work while Cloud is draining (§7.2); allow control, cancellation, approvals, read-only status
+        if self.is_draining()
+            && matches!(
+                method.as_str(),
+                "inbox.send"
+                    | "store.put"
+                    | "store.delete"
+                    | "store.stream_put_begin"
+                    | "agent.register"
+                    | "agent.session_open"
+                    | "agent.session_fork"
+                    | "agent.turn_start"
+                    | "machine.add"
+                    | "machine.remove"
+                    | "terminal.run"
+                    | "filesystem.write"
+                    | "filesystem.edit"
+                    | "filesystem.upload_begin"
+                    | "machine.exec"
+                    | "machine.exec_stream"
+            )
+        {
+            return RpcResponse::err(
+                Some(req.id),
+                RpcError::from_kind(
+                    ErrorKind::Unavailable,
+                    "cloud is draining and not accepting new work",
+                ),
+            );
+        }
+        let _in_flight = if !matches!(
+            method.as_str(),
+            "system.ping" | "system.status" | "system.drain" | "system.resume" | "system.shutdown"
+        ) {
+            Some(InFlightGuard::enter(&self.control.in_flight))
+        } else {
+            None
+        };
         let target_machine_opt = req
             .params
             .get("machine")
@@ -744,18 +916,92 @@ impl CloudRuntime {
             "system.ping" => ok_json(req.id, handle_ping(self.storage.now_ms())),
             "rpc.discover" => RpcResponse::ok(req.id, sheepcote_proto::generate_openrpc_document()),
             "system.status" => {
-                let role = self.config.read().unwrap().role.as_str();
-                ok_json(
-                    req.id,
-                    handle_status(
-                        role,
-                        self.started_at,
-                        &self.registry,
-                        &self.relay,
-                        &self.storage,
-                    ),
-                )
+                let mut st = handle_status(
+                    "cloud",
+                    self.started_at,
+                    &self.registry,
+                    &self.relay,
+                    &self.storage,
+                );
+                st.version = Some(self.control.version.read().unwrap().clone());
+                st.generation = self.control.generation.read().unwrap().clone();
+                st.managed = Some(self.control.managed.load(AtomicOrdering::Acquire));
+                let listeners = self.control.listener_health.read().unwrap().clone();
+                let ready = listeners.values().all(|&ok| ok);
+                st.ready = Some(ready);
+                st.draining = Some(self.is_draining());
+                st.degraded = Some(!ready);
+                st.local_route_ready = Some(self.relay.is_machine_online("local"));
+                if !listeners.is_empty() {
+                    st.listener_health = Some(listeners);
+                }
+                ok_json(req.id, st)
             }
+            "system.drain" => match parse_params::<DrainParams>(&req.params) {
+                Ok(p) => match self
+                    .control
+                    .verify_supervisor_caller(ctx, p.supervisor_generation.as_deref())
+                {
+                    Ok(()) => {
+                        self.control.draining.store(true, AtomicOrdering::Release);
+                        let active_reqs = self.control.in_flight.load(AtomicOrdering::Acquire);
+                        let blocking = if active_reqs > 0 {
+                            vec![format!("{active_reqs} in-flight cloud requests")]
+                        } else {
+                            Vec::new()
+                        };
+                        ok_json(
+                            req.id,
+                            DrainResult {
+                                draining: true,
+                                drained: active_reqs == 0,
+                                active_requests: active_reqs,
+                                active_agent_turns: 0,
+                                pending_approvals: 0,
+                                active_transfers: 0,
+                                blocking_reasons: blocking,
+                            },
+                        )
+                    }
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "system.resume" => match parse_params::<ResumeParams>(&req.params) {
+                Ok(p) => match self
+                    .control
+                    .verify_supervisor_caller(ctx, p.supervisor_generation.as_deref())
+                {
+                    Ok(()) => {
+                        self.control.draining.store(false, AtomicOrdering::Release);
+                        ok_json(
+                            req.id,
+                            ResumeResult {
+                                resumed: true,
+                                draining: false,
+                            },
+                        )
+                    }
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "system.shutdown" => match parse_params::<ShutdownParams>(&req.params) {
+                Ok(p) => match self
+                    .control
+                    .verify_supervisor_caller(ctx, p.supervisor_generation.as_deref())
+                {
+                    Ok(()) => {
+                        self.control.draining.store(true, AtomicOrdering::Release);
+                        let reason = p.reason.as_deref().unwrap_or("maintenance");
+                        self.registry.broadcast_maintenance(reason);
+                        self.control.trigger_shutdown();
+                        ok_json(req.id, ShutdownResult { accepted: true })
+                    }
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
             "system.reload" => {
                 let rel = self.reloader.read().unwrap().clone();
                 match handle_reload(rel.as_ref()).await {
@@ -947,6 +1193,12 @@ impl CloudRuntime {
             },
             "agent.session_open" => match parse_params::<AgentSessionOpenParams>(&req.params) {
                 Ok(p) => {
+                    if let Err(e) = self
+                        .policy
+                        .check_agent_profile_allowed(&ctx.principal, &p.profile_id)
+                    {
+                        return RpcResponse::err(Some(req.id), e);
+                    }
                     let machine_id = match self.resolve_target_machine_with_selector(
                         &ctx.principal,
                         p.machine.as_deref(),
@@ -1460,12 +1712,12 @@ impl CloudRuntime {
         match machine {
             Some(mid) if !mid.is_empty() => Ok(mid.to_string()),
             _ => {
-                if self.config.read().unwrap().role == CloudRole::Standalone {
+                if self.relay.is_machine_online("local") {
                     Ok("local".to_string())
                 } else {
                     Err(RpcError::from_kind(
                         ErrorKind::NotFound,
-                        "pure Cloud has no local worker; specify `machine`",
+                        "no local worker connected; specify `machine`",
                     ))
                 }
             }
@@ -2392,7 +2644,7 @@ impl EventStreamSource for CloudRuntime {
 #[cfg(feature = "cloud")]
 impl HealthMetricsSource for CloudRuntime {
     fn health_status(&self) -> HealthSnapshot {
-        let role = self.config.read().unwrap().role.as_str().to_string();
+        let role = "cloud".to_string();
         let active_terminals = self
             .storage
             .list_terminals_active()
@@ -2530,15 +2782,71 @@ pub struct WorkerRuntime {
     started_at: Instant,
     self_weak: Arc<RwLock<Weak<WorkerRuntime>>>,
     lifecycle: Arc<WorkerLifecycleGuard>,
+    control: Arc<RuntimeControlState>,
 }
 
 #[cfg(feature = "worker")]
 impl WorkerRuntime {
+    /// Creates an unmanaged `WorkerRuntime` (for unit/integration tests or direct debugging).
+    /// Uses `SupervisorClient` for on-demand `holder.ensure` if provided; never spawns Holder directly.
     pub fn new(
         machine_id: String,
         cfg: WorkerConfig,
-        holder_bin: Option<PathBuf>,
-        custom_holder_spawner: Option<HolderSpawner>,
+        supervisor: Option<SupervisorClient>,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_options(
+            machine_id, cfg, None, supervisor, None, None, None, None, false,
+        )
+    }
+
+    /// Creates a Supervisor-managed `WorkerRuntime` bound to `runtime_dir` with strict
+    /// `worker_sessions.redb` lock enforcement (§7.2) and verified Supervisor lifecycle control.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_managed(
+        machine_id: String,
+        cfg: WorkerConfig,
+        runtime_dir: PathBuf,
+        generation: String,
+        version: String,
+        supervisor: SupervisorClient,
+        supervisor_pid: Option<u32>,
+        supervisor_generation: Option<String>,
+        shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    ) -> Result<Arc<Self>> {
+        let worker = Self::new_with_options(
+            machine_id,
+            cfg,
+            Some(runtime_dir.clone()),
+            Some(supervisor),
+            Some(generation.clone()),
+            Some(version.clone()),
+            supervisor_pid,
+            supervisor_generation.clone(),
+            true,
+        )?;
+        worker.control.configure(
+            runtime_dir,
+            generation,
+            version,
+            true,
+            supervisor_pid,
+            supervisor_generation,
+            shutdown_tx,
+        );
+        Ok(worker)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_options(
+        machine_id: String,
+        cfg: WorkerConfig,
+        runtime_dir: Option<PathBuf>,
+        supervisor: Option<SupervisorClient>,
+        worker_generation: Option<String>,
+        version: Option<String>,
+        supervisor_pid: Option<u32>,
+        supervisor_generation: Option<String>,
+        strict_session_db_lock: bool,
     ) -> Result<Arc<Self>> {
         cfg.validate()?;
         std::fs::create_dir_all(&cfg.state_dir)?;
@@ -2553,8 +2861,12 @@ impl WorkerRuntime {
             cfg.terminal_staging_quota_bytes()?,
             cfg.node_staging_quota_bytes()?,
         );
-        let (holder, holder_events) =
-            HolderClient::new(cfg.state_dir.clone(), holder_bin, custom_holder_spawner);
+        let (holder, holder_events) = match runtime_dir.clone() {
+            Some(rdir) => {
+                HolderClient::with_runtime_dir(rdir, supervisor, worker_generation.clone())
+            }
+            None => HolderClient::new(cfg.state_dir.clone(), supervisor),
+        };
         let terminals = TerminalService::new(
             machine_id.clone(),
             holder,
@@ -2568,7 +2880,8 @@ impl WorkerRuntime {
             cfg.max_terminals_per_node,
         );
         let harness = HarnessManager::new(machine_id.clone(), &cfg, Arc::clone(&sandbox));
-        let local_sessions = LocalSessionStore::open(&cfg.state_dir)?;
+        let local_sessions =
+            LocalSessionStore::open_with_lock_policy(&cfg.state_dir, strict_session_db_lock)?;
         let audit = AuditLogger::spawn(&cfg.state_dir, "worker");
         let (local_event_tx, _) = tokio::sync::broadcast::channel(512);
         let epoch_id = format!("wep_{}", ulid::Ulid::new());
@@ -2582,6 +2895,18 @@ impl WorkerRuntime {
             upstream_session: Arc::clone(&upstream_session),
             inbox_bridge_cancel: Arc::clone(&inbox_bridge_cancel),
         });
+        let control = Arc::new(RuntimeControlState::new());
+        if let Some(rdir) = runtime_dir {
+            control.configure(
+                rdir,
+                worker_generation.unwrap_or_else(|| format!("w-{}", ulid::Ulid::new())),
+                version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+                strict_session_db_lock,
+                supervisor_pid,
+                supervisor_generation,
+                None,
+            );
+        }
 
         let worker = Arc::new(Self {
             machine_id: machine_id.clone(),
@@ -2606,6 +2931,7 @@ impl WorkerRuntime {
             started_at: Instant::now(),
             self_weak: Arc::new(RwLock::new(Weak::new())),
             lifecycle,
+            control,
         });
         *worker.self_weak.write().unwrap() = Arc::downgrade(&worker);
 
@@ -2869,6 +3195,125 @@ impl WorkerRuntime {
         }
     }
 
+    pub fn is_draining(&self) -> bool {
+        self.control.draining.load(AtomicOrdering::Acquire)
+    }
+
+    /// Actively reconciles any already-running Holder at Worker startup without spawning one (§3.1.4).
+    /// Records the recovery status label (`"none"`, `"no_terminals"`, `"recovered"`, `"recovery_failed"`).
+    pub async fn reconcile_holder_on_startup(&self) -> usize {
+        let (count, label) = self.terminals.reconcile_existing_holder_status().await;
+        *self.control.holder_status.write().unwrap() = Some(label);
+        count
+    }
+
+    /// Registers this Worker as `machine_id` (e.g. `"local"` for Standalone) over an already
+    /// framed `SessionTransport`, reconciling active terminals, local sessions, and profiles (§4.2).
+    pub async fn register_over_framed_transport(
+        self: &Arc<Self>,
+        transport: Box<dyn SessionTransport>,
+        register_machine_id: Option<&str>,
+    ) -> Result<SessionHandle> {
+        let sess = spawn_framed_session(
+            PrincipalRecord::local_admin(),
+            transport,
+            self.weak_session_handler(),
+            self.registry.clone(),
+            SessionConfig {
+                is_initiator: true,
+                enable_keepalive: false,
+                ..SessionConfig::client_default()
+            },
+        );
+        self.bind_upstream_session(sess.clone());
+
+        let mid = register_machine_id.unwrap_or(&self.machine_id);
+        let _ = sess
+            .call_rpc(
+                "system.hello",
+                json!({
+                    "client_name": format!("worker-{mid}"),
+                    "protocol_generation": 1,
+                    "features": [
+                        FeatureFlag::FramedBinary,
+                        FeatureFlag::AutomaticInput,
+                        FeatureFlag::ResizeNotifications,
+                        FeatureFlag::ReverseTunnel,
+                        FeatureFlag::ExecStderrFrame
+                    ]
+                }),
+            )
+            .await;
+
+        let active_terminals: Vec<TerminalSummary> = self
+            .terminals
+            .list()
+            .items
+            .into_iter()
+            .map(|t| TerminalSummary {
+                terminal_id: t.terminal_id,
+                labels: t.labels,
+            })
+            .collect();
+        let active_tids: Vec<String> = active_terminals
+            .iter()
+            .map(|t| t.terminal_id.clone())
+            .collect();
+        let active_turns = self.harness.active_turn_ids();
+        let active_sessions: Vec<WorkerSessionSummary> = self
+            .active_local_sessions()
+            .into_iter()
+            .map(|s| WorkerSessionSummary {
+                session_id: s.session_id,
+                profile_id: s.profile_id,
+                cwd: s.cwd,
+                extra_dirs: s.extra_dirs,
+                model: s.model,
+                access: s.access,
+                native_session_id: s.native_session_id,
+                labels: s.labels,
+                active_turn_id: s.active_turn_id,
+                active_turn_state: s.active_turn_state,
+                created_at_ms: s.created_at_ms,
+            })
+            .collect();
+        let agent_profiles = self.harness.profile_list().await.items;
+
+        let reg = sess
+            .call_rpc(
+                "machine.register_tunnel",
+                json!({
+                    "machine_id": mid,
+                    "capabilities": [
+                        FeatureFlag::FramedBinary,
+                        FeatureFlag::AutomaticInput,
+                        FeatureFlag::ResizeNotifications,
+                        FeatureFlag::ExecStderrFrame
+                    ],
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "agent_profiles": agent_profiles,
+                    "active_terminals": active_terminals,
+                    "active_sessions": active_sessions,
+                    "active_terminal_ids": active_tids,
+                    "active_turn_ids": active_turns
+                }),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("machine.register_tunnel failed: {e}"))?;
+        if let Some(err) = reg.error {
+            sess.close();
+            return Err(anyhow::anyhow!(
+                "machine.register_tunnel rejected ({}): {}",
+                err.code,
+                err.message
+            ));
+        }
+
+        self.start_inbox_bridges(sess.clone());
+        Ok(sess)
+    }
+
     pub fn bind_upstream_session(&self, session: SessionHandle) {
         *self.upstream_session.lock().unwrap() = Some(session);
     }
@@ -2942,8 +3387,8 @@ impl WorkerRuntime {
         dialer: Arc<dyn TransportDialer>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        // Reconnect to any surviving `sheepcote-holder` PTYs before registering with Cloud!
-        let _ = self.terminals.reconcile_existing_holder().await;
+        // Reconnect to any surviving Holder PTYs before registering with Cloud!
+        let _ = self.reconcile_holder_on_startup().await;
 
         let backoffs = [1u64, 2, 5, 15, 30];
         let mut attempt = 0usize;
@@ -3091,6 +3536,41 @@ impl WorkerRuntime {
         let trace_id = req.extract_meta().ok().flatten().and_then(|m| m.trace_id);
         let method = req.method.clone();
 
+        // Reject new tasks while Worker is draining (§7.2); allow existing approvals, cancellations, IO, and system.*
+        if self.is_draining()
+            && matches!(
+                method.as_str(),
+                "terminal.run"
+                    | "machine.exec"
+                    | "machine.exec_stream"
+                    | "filesystem.write"
+                    | "filesystem.edit"
+                    | "filesystem.upload_begin"
+                    | "filesystem.download_begin"
+                    | "agent.session_open"
+                    | "agent.session_fork"
+                    | "agent.turn_start"
+                    | "agent._worker_turn_start"
+                    | "agent._worker_session_fork"
+            )
+        {
+            return RpcResponse::err(
+                Some(req.id),
+                RpcError::from_kind(
+                    ErrorKind::Unavailable,
+                    "worker is draining and not accepting new tasks",
+                ),
+            );
+        }
+        let _in_flight = if !matches!(
+            method.as_str(),
+            "system.ping" | "system.status" | "system.drain" | "system.resume" | "system.shutdown"
+        ) {
+            Some(InFlightGuard::enter(&self.control.in_flight))
+        } else {
+            None
+        };
+
         let resp = match method.as_str() {
             "system.hello" => match parse_params::<HelloParams>(&req.params) {
                 Ok(p) => ok_json(req.id, handle_hello(session, p, &self.epoch_id)),
@@ -3106,17 +3586,111 @@ impl WorkerRuntime {
                 ),
             ),
             "rpc.discover" => RpcResponse::ok(req.id, sheepcote_proto::generate_openrpc_document()),
-            "system.status" => ok_json(
-                req.id,
-                StatusResult {
-                    role: "worker".to_string(),
-                    uptime_s: self.started_at.elapsed().as_secs(),
-                    active_sessions: self.registry.count(),
-                    active_tunnels: usize::from(self.upstream_session.lock().unwrap().is_some())
-                        as u32,
-                    active_terminals: self.terminals.active_terminal_ids().len() as u32,
+            "system.status" => {
+                let active_turns = self.harness.active_turn_ids().len() as u32;
+                let upstream_online = self
+                    .upstream_session
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|s| !s.is_closed());
+                let holder_status = self.control.holder_status.read().unwrap().clone();
+                let degraded = holder_status.as_deref() == Some("recovery_failed");
+                ok_json(
+                    req.id,
+                    StatusResult {
+                        role: "worker".to_string(),
+                        uptime_s: self.started_at.elapsed().as_secs(),
+                        active_sessions: self.registry.count(),
+                        active_tunnels: u32::from(upstream_online),
+                        active_terminals: self.terminals.active_terminal_ids().len() as u32,
+                        version: Some(self.control.version.read().unwrap().clone()),
+                        generation: self.control.generation.read().unwrap().clone(),
+                        managed: Some(self.control.managed.load(AtomicOrdering::Acquire)),
+                        ready: Some(true),
+                        draining: Some(self.is_draining()),
+                        degraded: Some(degraded),
+                        local_route_ready: Some(upstream_online),
+                        holder_status,
+                        listener_health: None,
+                        active_agent_turns: Some(active_turns),
+                        pending_approvals: Some(0),
+                        active_transfers: Some(
+                            self.control.in_flight.load(AtomicOrdering::Acquire),
+                        ),
+                        schema_version: None,
+                    },
+                )
+            }
+            "system.drain" => match parse_params::<DrainParams>(&req.params) {
+                Ok(p) => match self
+                    .control
+                    .verify_supervisor_caller(ctx, p.supervisor_generation.as_deref())
+                {
+                    Ok(()) => {
+                        self.control.draining.store(true, AtomicOrdering::Release);
+                        let active_turns = self.harness.active_turn_ids().len() as u32;
+                        let active_reqs = self.control.in_flight.load(AtomicOrdering::Acquire);
+                        let mut blocking = Vec::new();
+                        if active_turns > 0 {
+                            blocking.push(format!("{active_turns} active agent turns"));
+                        }
+                        if active_reqs > 0 {
+                            blocking.push(format!("{active_reqs} active worker requests"));
+                        }
+                        ok_json(
+                            req.id,
+                            DrainResult {
+                                draining: true,
+                                drained: active_turns == 0 && active_reqs == 0,
+                                active_requests: active_reqs,
+                                active_agent_turns: active_turns,
+                                pending_approvals: 0,
+                                active_transfers: active_reqs,
+                                blocking_reasons: blocking,
+                            },
+                        )
+                    }
+                    Err(e) => RpcResponse::err(Some(req.id), e),
                 },
-            ),
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "system.resume" => match parse_params::<ResumeParams>(&req.params) {
+                Ok(p) => match self
+                    .control
+                    .verify_supervisor_caller(ctx, p.supervisor_generation.as_deref())
+                {
+                    Ok(()) => {
+                        self.control.draining.store(false, AtomicOrdering::Release);
+                        ok_json(
+                            req.id,
+                            ResumeResult {
+                                resumed: true,
+                                draining: false,
+                            },
+                        )
+                    }
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "system.shutdown" => match parse_params::<ShutdownParams>(&req.params) {
+                Ok(p) => match self
+                    .control
+                    .verify_supervisor_caller(ctx, p.supervisor_generation.as_deref())
+                {
+                    Ok(()) => {
+                        self.control.draining.store(true, AtomicOrdering::Release);
+                        // Disconnect Holder WITHOUT sending Kill (PTYs stay alive, §7.2)
+                        self.terminals.shutdown();
+                        self.stop_inbox_bridges();
+                        self.control.trigger_shutdown();
+                        ok_json(req.id, ShutdownResult { accepted: true })
+                    }
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
             "system.reload" => {
                 let rel = self.reloader.read().unwrap().clone();
                 match handle_reload(rel.as_ref()).await {

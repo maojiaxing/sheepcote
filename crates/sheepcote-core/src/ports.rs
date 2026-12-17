@@ -1,6 +1,7 @@
 //! Dyn-compatible cross-crate port traits and transport abstractions.
 
 use crate::config::WorkerConfig;
+use crate::local_transport::LocalPeerCred;
 use anyhow::Result;
 use async_trait::async_trait;
 use sheepcote_proto::frame::Frame;
@@ -49,6 +50,10 @@ pub struct CallContext {
     pub is_framed: bool,
     pub max_blocking_timeout: Option<Duration>,
     pub conn_id: u64,
+    /// OS-verified peer process ID for `TransportKind::Local` connections (never self-reported).
+    pub peer_pid: Option<u32>,
+    /// OS-verified peer user ID on Unix for `TransportKind::Local` connections.
+    pub peer_uid: Option<u32>,
 }
 
 impl CallContext {
@@ -65,7 +70,15 @@ impl CallContext {
             is_framed,
             max_blocking_timeout,
             conn_id,
+            peer_pid: None,
+            peer_uid: None,
         }
+    }
+
+    pub fn with_peer_cred(mut self, pid: Option<u32>, uid: Option<u32>) -> Self {
+        self.peer_pid = pid;
+        self.peer_uid = uid;
+        self
     }
 }
 
@@ -85,6 +98,10 @@ pub trait FrameWriter: Send + 'static {
 /// Full-duplex 9-byte framed transport accepted by `SessionAcceptor`.
 pub trait SessionTransport: Send + 'static {
     fn kind(&self) -> TransportKind;
+    /// Optional OS-verified peer credentials (populated for `TransportKind::Local`).
+    fn peer_credentials(&self) -> Option<LocalPeerCred> {
+        None
+    }
     /// Optional pre-negotiated session feature flags (e.g. for `herdr` connections whose
     /// `hello` upgrade occurred in Plain NDJSON mode before framing began).
     fn initial_features(&self) -> Vec<sheepcote_proto::methods::FeatureFlag> {

@@ -1,6 +1,6 @@
 //! Windows Named Pipe `local_transport` with current-user SID DACL + `reject_remote_clients`.
 
-use super::{session_id_for_state_dir, LocalEndpointKind};
+use super::{session_id_for_state_dir, LocalEndpointKind, LocalPeerCred};
 use std::ffi::c_void;
 use std::io;
 use std::path::Path;
@@ -138,7 +138,11 @@ pub struct LocalListener {
 
 impl LocalListener {
     pub fn bind(state_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
-        let session = session_id_for_state_dir(state_dir);
+        Self::bind_in_dir(state_dir, kind)
+    }
+
+    pub fn bind_in_dir(runtime_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
+        let session = session_id_for_state_dir(runtime_dir);
         let pipe_name = kind.windows_pipe_name(&session);
         Self::bind_name(pipe_name)
     }
@@ -174,9 +178,33 @@ pub enum LocalStream {
 
 impl LocalStream {
     pub async fn connect(state_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
-        let session = session_id_for_state_dir(state_dir);
+        Self::connect_in_dir(state_dir, kind).await
+    }
+
+    pub async fn connect_in_dir(runtime_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
+        let session = session_id_for_state_dir(runtime_dir);
         let pipe_name = kind.windows_pipe_name(&session);
         Self::connect_name(&pipe_name).await
+    }
+
+    pub fn peer_credentials(&self) -> io::Result<LocalPeerCred> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+        match self {
+            LocalStream::Server(s) => {
+                let mut pid: u32 = 0;
+                let ok =
+                    unsafe { GetNamedPipeClientProcessId(s.as_raw_handle() as HANDLE, &mut pid) };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(LocalPeerCred {
+                    pid: Some(pid),
+                    uid: None,
+                })
+            }
+            LocalStream::Client(_) => Ok(LocalPeerCred::default()),
+        }
     }
 
     pub async fn connect_name(pipe_name: &str) -> io::Result<Self> {

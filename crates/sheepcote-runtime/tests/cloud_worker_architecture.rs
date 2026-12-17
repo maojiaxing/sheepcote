@@ -42,7 +42,7 @@ async fn worker_offline_local_agent_facade_and_event_ring_poll() {
         machine_allowed_roots: vec![dir.path().to_path_buf()],
         ..WorkerConfig::default()
     };
-    let worker = WorkerRuntime::new("m_offline_1".into(), cfg.clone(), None, None).unwrap();
+    let worker = WorkerRuntime::new("m_offline_1".into(), cfg.clone(), None).unwrap();
     let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 1);
 
     // 1. Offline `agent.profile_list` works directly on WorkerRuntime without Cloud
@@ -120,7 +120,7 @@ async fn worker_offline_local_agent_facade_and_event_ring_poll() {
     drop(worker);
 
     // 4. Persisted sessions survive WorkerRuntime restart via worker_sessions.redb
-    let worker2 = WorkerRuntime::new("m_offline_1".into(), cfg.clone(), None, None).unwrap();
+    let worker2 = WorkerRuntime::new("m_offline_1".into(), cfg.clone(), None).unwrap();
     let get_resp = worker2
         .dispatch(
             &ctx,
@@ -160,7 +160,7 @@ async fn worker_offline_local_agent_facade_and_event_ring_poll() {
     worker2.shutdown();
     drop(worker2);
 
-    let worker3 = WorkerRuntime::new("m_offline_1".into(), cfg, None, None).unwrap();
+    let worker3 = WorkerRuntime::new("m_offline_1".into(), cfg, None).unwrap();
     let get_closed = worker3
         .dispatch(
             &ctx,

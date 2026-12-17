@@ -146,7 +146,7 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Build release binary (Linux musl)
+      - name: Build release binaries (Linux musl)
         if: matrix.musl
         shell: bash
         env:
@@ -154,31 +154,35 @@ jobs:
         run: |
           set -euo pipefail
           export "${{ matrix.cc_env }}=musl-gcc"
-          cargo build --release --locked --bin sheepcote --target "${{ matrix.target }}"
+          cargo build --release --locked -p sheepcote --bins --target "${{ matrix.target }}"
 
-      - name: Build release binary (macOS / Windows)
+      - name: Build release binaries (macOS / Windows)
         if: ${{ !matrix.musl }}
         env:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
-        run: cargo build --release --locked --bin sheepcote --target "${{ matrix.target }}"
+        run: cargo build --release --locked -p sheepcote --bins --target "${{ matrix.target }}"
 
       - name: Static Link Audit (Linux musl)
         if: matrix.musl
         shell: bash
         run: |
           set -euo pipefail
-          BIN="target/${{ matrix.target }}/release/sheepcote"
-          file "$BIN"
-          ! readelf -d "$BIN" 2>/dev/null | grep '(NEEDED)'
+          for name in sheepcote sheepcote-runtime; do
+            BIN="target/${{ matrix.target }}/release/${name}"
+            file "$BIN"
+            ! readelf -d "$BIN" 2>/dev/null | grep '(NEEDED)'
+          done
 
       - name: Dynamic Link Audit (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          BIN="target/${{ matrix.target }}/release/sheepcote"
-          otool -L "$BIN"
-          ! otool -L "$BIN" | tail -n +2 | grep -vE '/usr/lib/libSystem|/System/Library/Frameworks|/usr/lib/libobjc|/usr/lib/libiconv'
+          for name in sheepcote sheepcote-runtime; do
+            BIN="target/${{ matrix.target }}/release/${name}"
+            otool -L "$BIN"
+            ! otool -L "$BIN" | tail -n +2 | grep -vE '/usr/lib/libSystem|/System/Library/Frameworks|/usr/lib/libobjc|/usr/lib/libiconv'
+          done
 
       - name: Dynamic Link Audit (Windows)
         if: runner.os == 'Windows'
@@ -186,31 +190,33 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $bin = "target\${{ matrix.target }}\release\sheepcote.exe"
-          $deps = dumpbin /dependents $bin
-          $deps
-          if ($deps -match '(?i)(ghostty-vt\.dll|libgcc|libstdc\+\+|libwinpthread|zig)') {
-            Write-Error "Unexpected third-party runtime DLL dependency detected!"
-            exit 1
+          foreach ($name in @('sheepcote.exe', 'sheepcote-runtime.exe')) {
+            $bin = "target\${{ matrix.target }}\release\$name"
+            $deps = dumpbin /dependents $bin
+            $deps
+            if ($deps -match '(?i)(ghostty-vt\.dll|libgcc|libstdc\+\+|libwinpthread|zig)') {
+              Write-Error "Unexpected third-party runtime DLL dependency detected in $bin!"
+              exit 1
+            }
           }
 
-      - name: Smoke Test Binary (Unix)
+      - name: Smoke Test Runtime Binary (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          BIN="target/${{ matrix.target }}/release/sheepcote"
+          BIN="target/${{ matrix.target }}/release/sheepcote-runtime"
           "$BIN" --version
           "$BIN" --help >/dev/null
           "$BIN" schema --namespace system | grep -q '"system.hello"'
 
-      - name: Smoke Test Binary (Windows)
+      - name: Smoke Test Runtime Binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $bin = "target\${{ matrix.target }}\release\sheepcote.exe"
+          $bin = "target\${{ matrix.target }}\release\sheepcote-runtime.exe"
           & $bin --version
           & $bin --help | Out-Null
           $schema = (& $bin schema --namespace system) -join "`n"
@@ -229,21 +235,28 @@ jobs:
           ARCHIVE="sheepcote-${TAG}-${{ matrix.target }}.tar.gz"
           mkdir -p "$STAGE" dist/out
           cp "target/${{ matrix.target }}/release/sheepcote" "$STAGE/"
-          chmod +x "$STAGE/sheepcote"
+          cp "target/${{ matrix.target }}/release/sheepcote-runtime" "$STAGE/"
+          chmod +x "$STAGE/sheepcote" "$STAGE/sheepcote-runtime"
           cp sheepcote.example.toml "$STAGE/"
+          cp scripts/install.sh "$STAGE/"
           for doc in README.md LICENSE LICENSE-MIT LICENSE-APACHE; do
             if [[ -f "$doc" ]]; then cp "$doc" "$STAGE/"; fi
           done
           tar -C dist -czf "dist/out/${ARCHIVE}" "sheepcote-${TAG}-${{ matrix.target }}"
           if [[ "${{ matrix.export_schema }}" == "true" ]]; then
-            "target/${{ matrix.target }}/release/sheepcote" schema > "dist/out/sheepcote-${TAG}-openrpc.json"
+            "target/${{ matrix.target }}/release/sheepcote-runtime" schema > "dist/out/sheepcote-${TAG}-openrpc.json"
             cp schema/herdr.openrpc.json "dist/out/sheepcote-${TAG}-herdr.openrpc.json"
           fi
-          (cd dist/out && if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
-          else
-            shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
-          fi)
+          sha_cmd() {
+            if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi
+          }
+          ARCH_SHA="$(sha_cmd "dist/out/${ARCHIVE}")"
+          RT_SHA="$(sha_cmd "target/${{ matrix.target }}/release/sheepcote-runtime")"
+          ARCH_SIZE="$(wc -c < "dist/out/${ARCHIVE}" | tr -d ' ')"
+          printf '{"target":"%s","file":"%s","size":%s,"sha256":"%s","runtime_sha256":"%s"}\n' \
+            "${{ matrix.target }}" "${ARCHIVE}" "${ARCH_SIZE}" "${ARCH_SHA}" "${RT_SHA}" \
+            > "dist/out/artifact-${{ matrix.target }}.json"
+          (cd dist/out && printf '%s  %s\n' "${ARCH_SHA}" "${ARCHIVE}" > "${ARCHIVE}.sha256")
           ls -lh dist/out
 
       - name: Package Archive (Windows zip)
@@ -256,14 +269,19 @@ jobs:
           $archive = "$dirName.zip"
           New-Item -ItemType Directory -Force -Path $stage, "dist\out" | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\sheepcote.exe" "$stage\"
+          Copy-Item "target\${{ matrix.target }}\release\sheepcote-runtime.exe" "$stage\"
           Copy-Item "sheepcote.example.toml" "$stage\"
           foreach ($doc in @("README.md", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE")) {
             if (Test-Path $doc) { Copy-Item $doc "$stage\" }
           }
           Compress-Archive -Path $stage -DestinationPath "dist\out\$archive"
           $hash = (Get-FileHash "dist\out\$archive" -Algorithm SHA256).Hash.ToLower()
+          $rtHash = (Get-FileHash "target\${{ matrix.target }}\release\sheepcote-runtime.exe" -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item "dist\out\$archive").Length
           "$hash  $archive" | Out-File -Encoding ascii -NoNewline "dist\out\$archive.sha256"
           "`n" | Out-File -Encoding ascii -Append -NoNewline "dist\out\$archive.sha256"
+          $meta = @{ target = "${{ matrix.target }}"; file = $archive; size = $size; sha256 = $hash; runtime_sha256 = $rtHash } | ConvertTo-Json -Compress
+          $meta | Out-File -Encoding utf8 -NoNewline "dist\out\artifact-${{ matrix.target }}.json"
           Get-ChildItem dist\out
 
       - name: Upload build artifact
@@ -288,11 +306,43 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate combined SHA256SUMS.txt
+      - name: Generate signed manifest.json, manifest.sig & combined SHA256SUMS.txt
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_KEY_ID: ${{ vars.RELEASE_KEY_ID || 'release-01' }}
+          RELEASE_ED25519_PRIVATE_KEY_PEM: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY_PEM }}
         run: |
           set -euo pipefail
           cd release-assets
+          VER="${RELEASE_TAG#v}"
+          python3 - "$VER" "$RELEASE_KEY_ID" <<'PY'
+          import glob, json, sys
+          ver, key_id = sys.argv[1], sys.argv[2]
+          artifacts = []
+          for p in sorted(glob.glob("artifact-*.json")):
+              with open(p, "r", encoding="utf-8") as f:
+                  artifacts.append(json.load(f))
+          manifest = {
+              "version": ver,
+              "key_id": key_id,
+              "min_supervisor_version": "0.2.2",
+              "holder_protocol_version": 1,
+              "cloud_schema_version": 2,
+              "min_rollback_schema_version": 2,
+              "artifacts": artifacts,
+          }
+          with open("manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+          rm -f artifact-*.json
+          if [[ -n "${RELEASE_ED25519_PRIVATE_KEY_PEM:-}" ]]; then
+            printf '%s\n' "$RELEASE_ED25519_PRIVATE_KEY_PEM" > /tmp/release_ed25519.pem
+            chmod 600 /tmp/release_ed25519.pem
+            openssl pkeyutl -sign -inkey /tmp/release_ed25519.pem -rawin -in manifest.json -out manifest.sig
+            rm -f /tmp/release_ed25519.pem
+          fi
           rm -f SHA256SUMS.txt
           find . -maxdepth 1 -type f ! -name '*.sha256' ! -name 'SHA256SUMS.txt' -printf '%f\n' \
             | LC_ALL=C sort \

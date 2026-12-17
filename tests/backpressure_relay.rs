@@ -129,7 +129,6 @@ async fn backpressure_slow_reader_isolation_p95_and_abrupt_disconnect_cleanup() 
             ..WorkerConfig::default()
         },
         None,
-        None,
     )
     .unwrap();
     let w_transport = connect_ws_tunnel(

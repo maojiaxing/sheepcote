@@ -242,6 +242,10 @@ impl CloudRelay {
             .cloned()
     }
 
+    pub fn is_machine_online(&self, machine_id: &str) -> bool {
+        self.get_machine(machine_id).is_some()
+    }
+
     pub fn get_machine(&self, machine_id: &str) -> Option<ConnectedMachine> {
         self.state.lock().unwrap().machines.get(machine_id).cloned()
     }

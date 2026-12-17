@@ -91,6 +91,19 @@ pub fn handle_status(
         active_sessions: registry.count(),
         active_tunnels: relay.active_tunnels_count(),
         active_terminals,
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        generation: None,
+        managed: None,
+        ready: Some(true),
+        draining: Some(false),
+        degraded: Some(false),
+        local_route_ready: Some(relay.is_machine_online("local")),
+        holder_status: None,
+        listener_health: None,
+        active_agent_turns: None,
+        pending_approvals: None,
+        active_transfers: None,
+        schema_version: Some(sheepcote_storage::CURRENT_SCHEMA_VERSION),
     }
 }
 

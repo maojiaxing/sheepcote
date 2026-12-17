@@ -14,7 +14,7 @@ use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use sheepcote_core::local_transport::{
-    LocalEndpointKind, LocalListener, LocalStream, PrefixedStream,
+    LocalEndpointKind, LocalListener, LocalPeerCred, LocalStream, PrefixedStream,
 };
 use sheepcote_core::ports::{
     CallContext, FrameReader, FrameWriter, PrincipalRecord, RpcDispatcher, SessionAcceptor,
@@ -67,11 +67,21 @@ pub struct NodeTokenFile {
 pub struct FramedStreamTransport<S> {
     kind: TransportKind,
     stream: S,
+    peer_cred: Option<LocalPeerCred>,
 }
 
 impl<S> FramedStreamTransport<S> {
     pub fn new(kind: TransportKind, stream: S) -> Self {
-        Self { kind, stream }
+        Self {
+            kind,
+            stream,
+            peer_cred: None,
+        }
+    }
+
+    pub fn with_peer_cred(mut self, peer_cred: Option<LocalPeerCred>) -> Self {
+        self.peer_cred = peer_cred;
+        self
     }
 }
 
@@ -113,6 +123,10 @@ where
 {
     fn kind(&self) -> TransportKind {
         self.kind
+    }
+
+    fn peer_credentials(&self) -> Option<LocalPeerCred> {
+        self.peer_cred
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn FrameReader>, Box<dyn FrameWriter>) {
@@ -179,11 +193,54 @@ pub async fn serve_local(
     state_dir: &Path,
     dispatcher: Arc<dyn RpcDispatcher>,
     acceptor: Arc<dyn SessionAcceptor>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    serve_local_kind(
+        state_dir,
+        LocalEndpointKind::Rpc,
+        dispatcher,
+        acceptor,
+        shutdown,
+    )
+    .await
+}
+
+/// Starts `LocalTransport` for a specific role endpoint derived from `state_dir`.
+pub async fn serve_local_kind(
+    state_dir: &Path,
+    kind: LocalEndpointKind,
+    dispatcher: Arc<dyn RpcDispatcher>,
+    acceptor: Arc<dyn SessionAcceptor>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let listener = LocalListener::bind(state_dir, kind)
+        .with_context(|| format!("failed to bind LocalTransport in {}", state_dir.display()))?;
+    serve_local_listener(listener, dispatcher, acceptor, shutdown).await
+}
+
+/// Starts `LocalTransport` directly inside `runtime_dir` for a specific `LocalEndpointKind`.
+pub async fn serve_local_in_dir(
+    runtime_dir: &Path,
+    kind: LocalEndpointKind,
+    dispatcher: Arc<dyn RpcDispatcher>,
+    acceptor: Arc<dyn SessionAcceptor>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let listener = LocalListener::bind_in_dir(runtime_dir, kind).with_context(|| {
+        format!(
+            "failed to bind LocalTransport ({kind:?}) in {}",
+            runtime_dir.display()
+        )
+    })?;
+    serve_local_listener(listener, dispatcher, acceptor, shutdown).await
+}
+
+async fn serve_local_listener(
+    listener: LocalListener,
+    dispatcher: Arc<dyn RpcDispatcher>,
+    acceptor: Arc<dyn SessionAcceptor>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let listener = LocalListener::bind(state_dir, LocalEndpointKind::Rpc)
-        .with_context(|| format!("failed to bind LocalTransport in {}", state_dir.display()))?;
-
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -224,6 +281,7 @@ async fn handle_local_connection(
     dispatcher: Arc<dyn RpcDispatcher>,
     acceptor: Arc<dyn SessionAcceptor>,
 ) -> Result<()> {
+    let peer_cred = stream.peer_credentials().ok();
     let principal = PrincipalRecord::local_admin();
     let mut buf = BytesMut::with_capacity(4096);
     let mut tmp = [0u8; 4096];
@@ -262,6 +320,10 @@ async fn handle_local_connection(
 
                     let mut ctx = CallContext::new(principal.clone(), TransportKind::Local, 0);
                     ctx.is_framed = false;
+                    if let Some(cred) = peer_cred {
+                        ctx.peer_pid = cred.pid;
+                        ctx.peer_uid = cred.uid;
+                    }
                     let resp = dispatcher.dispatch(&ctx, req).await;
                     let mut out = serde_json::to_vec(&resp)?;
                     out.push(b'\n');
@@ -271,8 +333,10 @@ async fn handle_local_connection(
                     if wants_framed && resp.error.is_none() {
                         // Losslessly hand off remaining BytesMut prefix + LocalStream to framed mode.
                         let prefixed = PrefixedStream::new(buf, stream);
-                        let transport =
-                            Box::new(FramedStreamTransport::new(TransportKind::Local, prefixed));
+                        let transport = Box::new(
+                            FramedStreamTransport::new(TransportKind::Local, prefixed)
+                                .with_peer_cred(peer_cred),
+                        );
                         acceptor.accept_session(principal, transport).await;
                         return Ok(());
                     }

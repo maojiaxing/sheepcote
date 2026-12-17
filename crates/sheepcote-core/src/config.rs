@@ -38,12 +38,246 @@ where
 pub enum ConfigError {
     #[error("invalid byte size `{0}`")]
     InvalidByteSize(String),
+    #[error("invalid duration `{0}`")]
+    InvalidDuration(String),
     #[error("invalid configuration: {0}")]
     Validation(String),
     #[error("failed to parse TOML: {0}")]
     Toml(#[from] toml::de::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Parses human-readable durations (`"30m"`, `"6h"`, `"24h"`, `"7d"`, `"5m"`, `"90s"`).
+pub fn parse_duration_str(input: &str) -> Result<std::time::Duration, ConfigError> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err(ConfigError::InvalidDuration(input.to_string()));
+    }
+    let split_idx = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let num_part = &s[..split_idx];
+    let unit_part = s[split_idx..].trim().to_ascii_lowercase();
+    let base: u64 = num_part
+        .parse()
+        .map_err(|_| ConfigError::InvalidDuration(input.to_string()))?;
+    let mult_secs: u64 = match unit_part.as_str() {
+        "s" | "sec" | "secs" => 1,
+        "m" | "min" | "mins" => 60,
+        "h" | "hr" | "hrs" => 3600,
+        "d" | "day" | "days" => 86_400,
+        _ => return Err(ConfigError::InvalidDuration(input.to_string())),
+    };
+    let secs = base
+        .checked_mul(mult_secs)
+        .ok_or_else(|| ConfigError::InvalidDuration(input.to_string()))?;
+    Ok(std::time::Duration::from_secs(secs))
+}
+
+/// Local-time maintenance window (`"HH:MM-HH:MM"`, supports cross-midnight such as `"23:00-05:00"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaintenanceWindow {
+    pub start_minute: u16,
+    pub end_minute: u16,
+}
+
+impl MaintenanceWindow {
+    pub fn parse(input: &str) -> Result<Self, ConfigError> {
+        let s = input.trim();
+        let (start_str, end_str) = s.split_once('-').ok_or_else(|| {
+            ConfigError::Validation(format!(
+                "invalid update.maintenance_window `{input}`: expected HH:MM-HH:MM"
+            ))
+        })?;
+        let start_minute = parse_hhmm(start_str.trim(), input)?;
+        let end_minute = parse_hhmm(end_str.trim(), input)?;
+        if start_minute == end_minute {
+            return Err(ConfigError::Validation(format!(
+                "update.maintenance_window `{input}` must have distinct start and end times"
+            )));
+        }
+        Ok(Self {
+            start_minute,
+            end_minute,
+        })
+    }
+
+    /// Returns true if the local `(hour, minute)` falls inside `[start, end)`, wrapping midnight if `start > end`.
+    pub fn contains_hm(&self, hour: u32, minute: u32) -> bool {
+        if hour >= 24 || minute >= 60 {
+            return false;
+        }
+        let m = (hour * 60 + minute) as u16;
+        if self.start_minute < self.end_minute {
+            m >= self.start_minute && m < self.end_minute
+        } else {
+            // Cross-midnight window, e.g., 23:00-05:00
+            m >= self.start_minute || m < self.end_minute
+        }
+    }
+}
+
+fn parse_hhmm(part: &str, full: &str) -> Result<u16, ConfigError> {
+    let (h_str, m_str) = part.split_once(':').ok_or_else(|| {
+        ConfigError::Validation(format!(
+            "invalid update.maintenance_window `{full}`: expected HH:MM-HH:MM"
+        ))
+    })?;
+    if h_str.len() != 2 || m_str.len() != 2 {
+        return Err(ConfigError::Validation(format!(
+            "invalid update.maintenance_window `{full}`: expected two-digit HH:MM"
+        )));
+    }
+    let h: u16 = h_str.parse().map_err(|_| {
+        ConfigError::Validation(format!(
+            "invalid hour in update.maintenance_window `{full}`"
+        ))
+    })?;
+    let m: u16 = m_str.parse().map_err(|_| {
+        ConfigError::Validation(format!(
+            "invalid minute in update.maintenance_window `{full}`"
+        ))
+    })?;
+    if h >= 24 || m >= 60 {
+        return Err(ConfigError::Validation(format!(
+            "out-of-range time in update.maintenance_window `{full}`"
+        )));
+    }
+    Ok(h * 60 + m)
+}
+
+/// Update automation mode under `[update]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    Manual,
+    #[default]
+    Notify,
+    Auto,
+}
+
+impl UpdateMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpdateMode::Manual => "manual",
+            UpdateMode::Notify => "notify",
+            UpdateMode::Auto => "auto",
+        }
+    }
+}
+
+/// `[update]` section configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    pub mode: UpdateMode,
+    pub check_interval: String,
+    pub drain_timeout: String,
+    pub maintenance_window: Option<String>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            mode: UpdateMode::Notify,
+            check_interval: "24h".to_string(),
+            drain_timeout: "5m".to_string(),
+            maintenance_window: None,
+        }
+    }
+}
+
+impl UpdateConfig {
+    /// Minimum allowed background check interval (30 minutes).
+    pub const MIN_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    pub fn check_interval_duration(&self) -> Result<std::time::Duration, ConfigError> {
+        parse_duration_str(&self.check_interval)
+    }
+
+    pub fn drain_timeout_duration(&self) -> Result<std::time::Duration, ConfigError> {
+        parse_duration_str(&self.drain_timeout)
+    }
+
+    pub fn parsed_maintenance_window(&self) -> Result<Option<MaintenanceWindow>, ConfigError> {
+        self.maintenance_window
+            .as_deref()
+            .map(MaintenanceWindow::parse)
+            .transpose()
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let interval = self.check_interval_duration()?;
+        if interval < Self::MIN_CHECK_INTERVAL {
+            return Err(ConfigError::Validation(format!(
+                "update.check_interval `{}` must be at least 30m",
+                self.check_interval
+            )));
+        }
+        let drain = self.drain_timeout_duration()?;
+        if drain.is_zero() {
+            return Err(ConfigError::Validation(
+                "update.drain_timeout must be >= 1s".to_string(),
+            ));
+        }
+        let _ = self.parsed_maintenance_window()?;
+        Ok(())
+    }
+}
+
+/// Minimal Supervisor-only view of `sheepcote.toml` that ignores unrelated business fields
+/// added by newer Runtime versions (§2.3).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SupervisorConfigView {
+    #[serde(default, alias = "hub")]
+    pub cloud: SupervisorCloudSection,
+    #[serde(default)]
+    pub worker: SupervisorWorkerSection,
+    #[serde(default)]
+    pub update: UpdateConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SupervisorCloudSection {
+    pub enabled: bool,
+    pub state_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SupervisorWorkerSection {
+    pub enabled: bool,
+    pub state_dir: Option<PathBuf>,
+    pub holder_ring_buffer: String,
+}
+
+impl Default for SupervisorWorkerSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            state_dir: None,
+            holder_ring_buffer: "2MiB".to_string(),
+        }
+    }
+}
+
+impl SupervisorConfigView {
+    pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
+        let view: Self = toml::from_str(s)?;
+        view.validate()?;
+        Ok(view)
+    }
+
+    pub fn load_file(path: &std::path::Path) -> Result<Self, ConfigError> {
+        let content = std::fs::read_to_string(path)?;
+        Self::from_toml_str(&content)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.update.validate()?;
+        parse_byte_size(&self.worker.holder_ring_buffer)?;
+        Ok(())
+    }
 }
 
 /// Parses human-readable byte sizes (`"128MiB"`, `"10GiB"`, `"64KiB"`, `"1024"`, etc.).
@@ -80,6 +314,8 @@ pub struct SheepcoteConfig {
     #[serde(default)]
     pub worker: WorkerConfig,
     #[serde(default)]
+    pub update: UpdateConfig,
+    #[serde(default)]
     pub herdr: HerdrCompatConfig,
 }
 
@@ -98,6 +334,7 @@ impl SheepcoteConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.cloud.validate()?;
         self.worker.validate()?;
+        self.update.validate()?;
         self.herdr.validate()?;
         Ok(())
     }
@@ -165,25 +402,6 @@ impl HerdrCompatConfig {
     }
 }
 
-/// Cloud process operating mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CloudRole {
-    #[default]
-    #[serde(alias = "hub")]
-    Cloud,
-    Standalone,
-}
-
-impl CloudRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CloudRole::Cloud => "cloud",
-            CloudRole::Standalone => "standalone",
-        }
-    }
-}
-
 /// Bootstrap principal entry (loaded ONLY on first start when `redb::principals` is empty).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapPrincipal {
@@ -225,11 +443,11 @@ impl From<BootstrapPrincipal> for PrincipalRecord {
     }
 }
 
-/// `[cloud]` section configuration (legacy `[cloud]` alias supported).
+/// `[cloud]` section configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CloudConfig {
-    pub role: CloudRole,
+    pub enabled: bool,
     pub ssh_listen: String,
     pub http_listen: String,
     pub tls_cert: Option<PathBuf>,
@@ -272,7 +490,7 @@ pub struct CloudConfig {
 impl Default for CloudConfig {
     fn default() -> Self {
         Self {
-            role: CloudRole::Cloud,
+            enabled: false,
             ssh_listen: "127.0.0.1:2222".to_string(),
             http_listen: "127.0.0.1:8443".to_string(),
             tls_cert: None,
@@ -545,6 +763,7 @@ impl AgentProfileConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerConfig {
+    pub enabled: bool,
     pub state_dir: PathBuf,
     pub machine_allowed_roots: Vec<PathBuf>,
     pub allowed_exec_prefixes: Vec<Vec<String>>,
@@ -582,6 +801,7 @@ pub struct WorkerConfig {
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             state_dir: PathBuf::from("./state/sheepcote/worker"),
             machine_allowed_roots: Vec::new(),
             allowed_exec_prefixes: Vec::new(),
@@ -979,5 +1199,67 @@ allow_from = ["role:admin", "role:member"]
             "[worker.agent_profiles.pi]\nkind = \"acp\"\npreset = \"pi\"\n[worker.agent_profiles.pi.inbox_bridge]\nenabled = true\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn update_config_defaults_durations_maintenance_window_and_supervisor_view() {
+        let def = SheepcoteConfig::from_toml_str("").unwrap();
+        assert!(!def.cloud.enabled);
+        assert!(def.worker.enabled);
+        assert_eq!(def.update.mode, UpdateMode::Notify);
+        assert_eq!(
+            def.update.check_interval_duration().unwrap(),
+            std::time::Duration::from_secs(24 * 3600)
+        );
+        assert_eq!(
+            def.update.drain_timeout_duration().unwrap(),
+            std::time::Duration::from_secs(5 * 60)
+        );
+        assert!(def.update.maintenance_window.is_none());
+
+        // Minimum 30m check_interval enforced
+        assert!(SheepcoteConfig::from_toml_str("[update]\ncheck_interval = \"29m\"\n").is_err());
+        assert!(SheepcoteConfig::from_toml_str("[update]\ncheck_interval = \"30m\"\n").is_ok());
+        assert!(SheepcoteConfig::from_toml_str("[update]\ncheck_interval = \"7d\"\n").is_ok());
+        assert!(SheepcoteConfig::from_toml_str("[update]\ndrain_timeout = \"0s\"\n").is_err());
+
+        // Maintenance window (normal + cross-midnight)
+        let normal = MaintenanceWindow::parse("02:00-05:00").unwrap();
+        assert!(normal.contains_hm(2, 0));
+        assert!(normal.contains_hm(4, 59));
+        assert!(!normal.contains_hm(5, 0));
+        assert!(!normal.contains_hm(1, 59));
+
+        let overnight = MaintenanceWindow::parse("23:00-05:00").unwrap();
+        assert!(overnight.contains_hm(23, 30));
+        assert!(overnight.contains_hm(0, 0));
+        assert!(overnight.contains_hm(4, 59));
+        assert!(!overnight.contains_hm(5, 0));
+        assert!(!overnight.contains_hm(12, 0));
+
+        assert!(MaintenanceWindow::parse("02:00-02:00").is_err());
+        assert!(MaintenanceWindow::parse("25:00-05:00").is_err());
+
+        // SupervisorConfigView ignores unknown future business fields
+        let view = SupervisorConfigView::from_toml_str(
+            r#"
+[cloud]
+enabled = true
+future_unknown_field = "abc"
+
+[worker]
+enabled = false
+another_future_field = 123
+
+[update]
+mode = "auto"
+check_interval = "6h"
+maintenance_window = "23:00-05:00"
+"#,
+        )
+        .unwrap();
+        assert!(view.cloud.enabled);
+        assert!(!view.worker.enabled);
+        assert_eq!(view.update.mode, UpdateMode::Auto);
     }
 }

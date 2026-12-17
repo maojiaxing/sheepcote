@@ -9,10 +9,14 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
-fn sheepcote(dir: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sheepcote"));
+fn sheepcote_runtime(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sheepcote-runtime"));
     command
         .current_dir(dir)
+        .env("XDG_CONFIG_HOME", dir.join("xdg_config"))
+        .env("XDG_DATA_HOME", dir.join("xdg_data"))
+        .env("XDG_STATE_HOME", dir.join("xdg_state"))
+        .env("XDG_CACHE_HOME", dir.join("xdg_cache"))
         .args(["--config", "sheepcote.toml"])
         .kill_on_drop(true);
     command
@@ -41,8 +45,16 @@ allowed_machines = ["*"]
     )
     .unwrap();
 
-    let mut cloud = sheepcote(dir.path())
-        .arg("cloud")
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut cloud = sheepcote_runtime(dir.path())
+        .args([
+            "_run-cloud",
+            "--runtime-dir",
+            run_dir.to_str().unwrap(),
+            "--generation",
+            "cloud-test-1",
+        ])
         .env("RUST_LOG", "info")
         .stderr(Stdio::piped())
         .spawn()
@@ -92,7 +104,7 @@ allowed_machines = ["*"]
     assert!(response.error.is_none(), "{:?}", response.error);
     let result = response.result.unwrap();
     let token = result["raw_token"].as_str().unwrap();
-    let mut worker = sheepcote(dir.path())
+    let enroll_out = sheepcote_runtime(dir.path())
         .args([
             "connect",
             &ws_url,
@@ -100,7 +112,24 @@ allowed_machines = ["*"]
             "test-worker",
             "--token",
             token,
-            "--run",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        enroll_out.status.success(),
+        "enroll failed: {}",
+        String::from_utf8_lossy(&enroll_out.stderr)
+    );
+    let mut worker = sheepcote_runtime(dir.path())
+        .args([
+            "_run-worker",
+            "--runtime-dir",
+            run_dir.to_str().unwrap(),
+            "--machine-id",
+            "test-worker",
+            "--generation",
+            "worker-test-1",
         ])
         .spawn()
         .unwrap();
@@ -136,9 +165,19 @@ async fn cloud_rejects_bad_tls_files_and_implicit_non_loopback_plaintext() {
         ),
     ] {
         std::fs::write(dir.path().join("sheepcote.toml"), config).unwrap();
+        let run_dir = dir.path().join("run-bad");
+        std::fs::create_dir_all(&run_dir).unwrap();
         let output = tokio::time::timeout(
             Duration::from_secs(10),
-            sheepcote(dir.path()).arg("cloud").output(),
+            sheepcote_runtime(dir.path())
+                .args([
+                    "_run-cloud",
+                    "--runtime-dir",
+                    run_dir.to_str().unwrap(),
+                    "--generation",
+                    "cloud-bad",
+                ])
+                .output(),
         )
         .await
         .expect("Cloud should exit on invalid configuration")

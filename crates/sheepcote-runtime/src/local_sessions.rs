@@ -24,13 +24,14 @@ pub(crate) struct LocalSessionStore {
 }
 
 impl LocalSessionStore {
-    pub(crate) fn open(state_dir: &Path) -> Result<Self> {
+    /// Opens `worker_sessions.redb`. When `strict_lock` is true (managed Worker, §7.2),
+    /// database lock conflicts fail readiness instead of falling back to ephemeral memory.
+    pub(crate) fn open_with_lock_policy(state_dir: &Path, strict_lock: bool) -> Result<Self> {
         let db_path = state_dir.join("worker_sessions.redb");
         let db = match Database::create(&db_path) {
             Ok(db) => db,
-            Err(DatabaseError::DatabaseAlreadyOpen) => {
-                // Secondary WorkerRuntime sharing the same state_dir (e.g. holder-recovery probes):
-                // fall back to ephemeral in-memory state instead of failing startup.
+            Err(DatabaseError::DatabaseAlreadyOpen) if !strict_lock => {
+                // Unmanaged/test secondary WorkerRuntime sharing state_dir: ephemeral fallback.
                 tracing::warn!(
                     path = %db_path.display(),
                     "worker_sessions.redb already open; using ephemeral in-memory session store"

@@ -1,6 +1,6 @@
 //! POSIX Unix Domain Socket `local_transport` (`0700` runtime dir + `0600` socket + stale probe).
 
-use super::{resolve_runtime_dir, LocalEndpointKind};
+use super::{resolve_runtime_dir, LocalEndpointKind, LocalPeerCred};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,11 @@ pub struct LocalListener {
 impl LocalListener {
     pub fn bind(state_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
         let runtime_dir = resolve_runtime_dir(state_dir);
-        ensure_private_dir(&runtime_dir)?;
+        Self::bind_in_dir(&runtime_dir, kind)
+    }
+
+    pub fn bind_in_dir(runtime_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
+        ensure_private_dir(runtime_dir)?;
         let socket_path = runtime_dir.join(kind.unix_filename());
         Self::bind_path(socket_path)
     }
@@ -85,6 +89,10 @@ pub struct LocalStream {
 impl LocalStream {
     pub async fn connect(state_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
         let runtime_dir = resolve_runtime_dir(state_dir);
+        Self::connect_in_dir(&runtime_dir, kind).await
+    }
+
+    pub async fn connect_in_dir(runtime_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
         let socket_path = runtime_dir.join(kind.unix_filename());
         Self::connect_path(&socket_path).await
     }
@@ -92,6 +100,15 @@ impl LocalStream {
     pub async fn connect_path(socket_path: &Path) -> io::Result<Self> {
         let stream = UnixStream::connect(socket_path).await?;
         Ok(Self { inner: stream })
+    }
+
+    /// Returns OS-kernel-verified peer credentials (`SO_PEERCRED` / `LOCAL_PEERPID`).
+    pub fn peer_credentials(&self) -> io::Result<LocalPeerCred> {
+        let cred = self.inner.peer_cred()?;
+        Ok(LocalPeerCred {
+            pid: cred.pid().and_then(|p| u32::try_from(p).ok()),
+            uid: Some(cred.uid()),
+        })
     }
 }
 

@@ -5,8 +5,8 @@
 #   [RESTART]     Requires process restart to take effect
 
 [cloud]
-# [RESTART] Process role: "cloud" (Cloud only) or "standalone" (Cloud + in-process "local" Worker)
-role = "cloud"
+# [RESTART] Enable the authoritative Cloud service under Supervisor (default: false)
+enabled = false
 
 # [RESTART] Embedded russh SSH listener address (non-privileged port)
 ssh_listen = "127.0.0.1:2222"
@@ -91,6 +91,9 @@ allowed_machines = ["*"]
 "*" = "read_write"
 
 [worker]
+# [RESTART] Enable the Worker service under Supervisor (default: true)
+enabled = true
+
 # [RESTART] Worker state directory (node_identity.key, node_token.json, staging/, audit/, run/)
 state_dir = "./state/sheepcote/worker"
 
@@ -155,11 +158,21 @@ agent_detach_grace_s = 0
 # # agent_id = "worker-dev-pi"
 # # allow_from = ["role:admin", "role:member"]
 
+[update]
+# Update automation mode: "manual", "notify" (default), or "auto"
+mode = "notify"
+# Background check interval (minimum 30m; supports 30m, 6h, 24h, 7d)
+check_interval = "24h"
+# Maximum graceful drain wait before deferring an update
+drain_timeout = "5m"
+# Optional local-time maintenance window for automatic install start (supports cross-midnight, e.g. "23:00-05:00")
+# maintenance_window = "02:00-05:00"
+
 [herdr]
 # [RESTART] Enable the herdr-core compatible local Socket / Named Pipe endpoint (Cloud only).
-# Note: To spawn/attach local terminals without specifying a remote machine, run Cloud in
-# standalone mode (`cloud.role = "standalone"` or `sheepcote cloud --with-local-worker`) and
-# configure `[worker]` `allowed_exec_prefixes` and `machine_allowed_roots` (empty denies all).
+# Note: To spawn/attach local terminals without specifying a remote machine, enable both
+# `[cloud].enabled = true` and `[worker].enabled = true` (Standalone) and configure
+# `[worker]` `allowed_exec_prefixes` and `machine_allowed_roots` (empty denies all).
 enabled = false
 session = "default"
 # Optional explicit socket path (defaults to HC_SOCKET -> XDG runtime/state herdr-core layout)

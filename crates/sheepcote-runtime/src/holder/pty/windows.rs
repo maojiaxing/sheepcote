@@ -8,7 +8,7 @@
 
 use super::PtyEvent;
 
-use crate::ring::OffsetRingBuffer;
+use crate::holder::ring::OffsetRingBuffer;
 use anyhow::{anyhow, Result};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
