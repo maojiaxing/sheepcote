@@ -952,10 +952,10 @@ impl HarnessManager {
                         outcome.stop_reason = cancelled_reason.to_string();
                     }
                     outcome.refused_actions = refused;
-                    let final_state = if outcome.stop_reason == "cancelled" {
-                        AgentTurnState::Cancelled
-                    } else {
-                        AgentTurnState::Completed
+                    let final_state = match outcome.stop_reason.as_str() {
+                        "cancelled" => AgentTurnState::Cancelled,
+                        "error" => AgentTurnState::Failed,
+                        _ => AgentTurnState::Completed,
                     };
                     turn.log.push(AgentTurnStreamEvent::TurnCompleted {
                         native_session_id: outcome.native_session_id.clone(),

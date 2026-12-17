@@ -575,6 +575,13 @@ pub async fn discover_acp_profiles(
             &Default::default(),
         )
         .await;
+        let available_commands = crate::harness::acp::model_catalog::cached_command_catalog(
+            Some(preset.preset),
+            env_path,
+            extra_dirs,
+            &Default::default(),
+        )
+        .await;
         let cfg = AgentProfileConfig {
             kind: "acp".to_string(),
             preset: Some(preset.preset.to_string()),
@@ -597,6 +604,7 @@ pub async fn discover_acp_profiles(
             available: true,
             version,
             available_models,
+            available_commands,
             capabilities: AgentHarnessCapabilities {
                 supports_sessions: true,
                 supports_interactive_permission: true,

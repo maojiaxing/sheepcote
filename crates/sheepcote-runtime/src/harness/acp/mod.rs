@@ -1,4 +1,4 @@
-//! Generic ACP v1 `Harness` implementation (`AcpHarness`) with built-in Presets (Phase 1
+//! Generic ACP v1/v2 `Harness` implementation (`AcpHarness`) with built-in Presets (Phase 1
 //! flagship: `pi` / `pi-acp`), `launch_key` pooling, `session/fork|resume|load|new`,
 //! runtime model/effort/mode switching, attachment routing, and graceful `session/cancel`.
 
@@ -18,7 +18,7 @@ use crate::harness::acp::pool::{
 };
 use crate::harness::acp::presets::{
     binary_fingerprint, gui_extra_search_dirs, preset_display_name, probe_preset_auth_status,
-    resolve_acp_command, resolve_binary_in_path_with_extras,
+    resolve_acp_command, resolve_binary_in_path_with_extras, ResolvedAcpCommand,
 };
 use crate::harness::{
     ForkSessionRequest, ForkSessionResult, Harness, HarnessError, HarnessKind, HostBridges,
@@ -34,7 +34,7 @@ use sheepcote_proto::methods::{
     AgentTurnStreamEvent, McpServerSpec,
 };
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -49,7 +49,7 @@ struct ProbeCache {
     capabilities: AgentHarnessCapabilities,
 }
 
-/// First-class ACP v1 `Harness` implementation.
+/// First-class ACP v1/v2 `Harness` implementation.
 pub struct AcpHarness {
     profile_id: String,
     profile: AgentProfileConfig,
@@ -105,33 +105,110 @@ impl AcpHarness {
         });
     }
 
-    async fn initialize_conn(
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_entry(
         &self,
-        conn: &Arc<AcpConn>,
-    ) -> Result<NegotiatedAgentInfo, HarnessError> {
-        let init_params = json!({
-            "protocolVersion": 1,
-            "clientCapabilities": {},
-            "clientInfo": {
-                "name": "sheepcote",
-                "version": env!("CARGO_PKG_VERSION"),
+        session_id: &str,
+        launch_key: String,
+        command: &ResolvedAcpCommand,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        servers: &[McpServerSpec],
+        sink: Option<&Arc<dyn TurnEventSink>>,
+    ) -> Result<PooledAcpEntry, HarnessError> {
+        let client = json!({"name": "sheepcote", "version": env!("CARGO_PKG_VERSION")});
+        let mut requested = 2;
+        loop {
+            let conn = AcpConn::spawn(
+                &command.program,
+                &command.args,
+                cwd,
+                env,
+                collect_mcp_secrets(servers),
+            )?;
+            self.pool.register_active(session_id, conn.clone()).await;
+            if let Some(sink) = sink {
+                sink.emit(AgentTurnStreamEvent::PhaseChanged {
+                    phase: AgentTurnPhase::Initializing,
+                    detail: None,
+                })
+                .await;
             }
-        });
-        let res = conn
-            .request("initialize", init_params)
-            .await
-            .map_err(|(code, msg)| {
-                HarnessError::Protocol(format!("ACP initialize failed ({code}): {msg}"))
-            })?;
-        let info = parse_initialize_result(&res);
-        self.update_probe_from_initialize(&info);
-        Ok(info)
+            let params = if requested == 2 {
+                json!({"protocolVersion": 2, "info": client, "capabilities": {}})
+            } else {
+                json!({"protocolVersion": 1, "clientInfo": client, "clientCapabilities": {}})
+            };
+            let init =
+                tokio::time::timeout(Duration::from_secs(30), conn.request("initialize", params))
+                    .await
+                    .unwrap_or_else(|_| Err((-32099, "initialize timed out".into())));
+            let res = match init {
+                Ok(res) => res,
+                Err((code, msg)) => {
+                    self.pool.discard_active(session_id, &conn).await;
+                    // Strict v1 adapters may reject v2 or exit. Never retry a session operation.
+                    if requested == 2
+                        && (matches!(code, -32022 | -32602 | -32600 | -32099)
+                            || msg
+                                .to_ascii_lowercase()
+                                .contains("unsupported protocol version"))
+                    {
+                        requested = 1;
+                        continue;
+                    }
+                    return Err(HarnessError::Protocol(format!(
+                        "ACP initialize failed ({code}): {msg}"
+                    )));
+                }
+            };
+            // Some legacy agents echo the requested version but only implement the v1 schema.
+            if requested == 2
+                && res["protocolVersion"] == 2
+                && res.get("capabilities").is_none()
+                && res["agentCapabilities"].is_object()
+            {
+                self.pool.discard_active(session_id, &conn).await;
+                requested = 1;
+                continue;
+            }
+            let agent_info = parse_initialize_result(&res);
+            let valid = match res.get("protocolVersion") {
+                Some(v) => v == 1 || (requested == 2 && v == 2),
+                None => res["agentCapabilities"].is_object() || res["agentInfo"].is_object(),
+            };
+            if !valid || !agent_info.capabilities.supports_sessions {
+                self.pool.discard_active(session_id, &conn).await;
+                return Err(HarnessError::Protocol(
+                    "ACP initialize returned an unsupported version or no session support".into(),
+                ));
+            }
+            self.update_probe_from_initialize(&agent_info);
+            return Ok(PooledAcpEntry {
+                launch_key,
+                session_id: session_id.into(),
+                conn,
+                agent_info,
+                loaded_native_session_id: None,
+                models: None,
+                modes: None,
+                config_options: Vec::new(),
+                available_commands: Vec::new(),
+                applied_options: AppliedSessionOptions::default(),
+                retiring: false,
+                last_used: Instant::now(),
+                idle_reaper: None,
+            });
+        }
     }
 
-    fn format_mcp_servers_for_acp(
+    fn session_params(
         servers: &[McpServerSpec],
         agent_info: &NegotiatedAgentInfo,
-    ) -> Vec<Value> {
+        cwd: &Path,
+        extra_dirs: &[PathBuf],
+        env_path: Option<&str>,
+    ) -> Value {
         let mut out = Vec::new();
         for spec in servers {
             match spec {
@@ -145,12 +222,25 @@ impl AcpHarness {
                         .iter()
                         .map(|(k, v)| json!({ "name": k, "value": v }))
                         .collect();
-                    out.push(json!({
-                        "name": name,
-                        "command": command,
-                        "args": args,
-                        "env": env_arr,
-                    }));
+                    if !agent_info.supports_stdio_mcp {
+                        continue;
+                    }
+                    let mut spec =
+                        json!({"name": name, "command": command, "args": args, "env": env_arr});
+                    if agent_info.protocol_version == 2 {
+                        spec["type"] = json!("stdio");
+                        if !Path::new(command).is_absolute() {
+                            let path = if Path::new(command).components().count() > 1 {
+                                Some(cwd.join(command))
+                            } else {
+                                resolve_binary_in_path_with_extras(command, env_path, &[])
+                            };
+                            if let Some(path) = path {
+                                spec["command"] = json!(path);
+                            }
+                        }
+                    }
+                    out.push(spec);
                 }
                 McpServerSpec::Http { name, url, headers } => {
                     if !agent_info.capabilities.supports_http_mcp {
@@ -184,7 +274,11 @@ impl AcpHarness {
                 }
             }
         }
-        out
+        let mut params = json!({"cwd":cwd, "mcpServers":out});
+        if agent_info.supports_additional_dirs && !extra_dirs.is_empty() {
+            params["additionalDirectories"] = json!(extra_dirs);
+        }
+        params
     }
 
     async fn build_prompt_blocks(
@@ -292,6 +386,33 @@ impl AcpHarness {
         out
     }
 
+    async fn set_config(
+        entry: &PooledAcpEntry,
+        sid: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<Value, (i32, String)> {
+        let mut params = json!({"sessionId":sid, "configId":key, "value":value});
+        if entry.agent_info.protocol_version == 2 {
+            let boolean = entry
+                .config_options
+                .iter()
+                .any(|o| o.id == key && o.value_type.as_deref() == Some("boolean"));
+            if boolean {
+                params["type"] = json!("boolean");
+                params["value"] = json!(value
+                    .parse::<bool>()
+                    .map_err(|_| (-32602, "expected true or false".to_owned()))?);
+            } else {
+                params["type"] = json!("id");
+            }
+        }
+        entry
+            .conn
+            .request("session/set_config_option", params)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn apply_runtime_overrides(
         &self,
@@ -310,55 +431,45 @@ impl AcpHarness {
             if model_strategy != AgentModelStrategy::CliArg
                 && entry.applied_options.model.as_deref() != Some(model)
             {
-                let mut applied = false;
-                if model_strategy == AgentModelStrategy::AcpConfigOption {
-                    if let Ok(res) = entry
-                        .conn
-                        .request(
-                            "session/set_config_option",
-                            json!({
-                                "sessionId": native_session_id,
-                                "configId": model_config_id,
-                                "value": model,
-                            }),
-                        )
-                        .await
-                    {
+                let v2 = entry.agent_info.protocol_version == 2;
+                let model_id = entry
+                    .config_options
+                    .iter()
+                    .find(|o| {
+                        v2 && model_config_id == "model" && o.category.as_deref() == Some("model")
+                    })
+                    .map(|o| o.id.as_str())
+                    .unwrap_or(model_config_id);
+                let set_model = || {
+                    entry.conn.request(
+                        "session/set_model",
+                        json!({"sessionId": native_session_id, "modelId": model}),
+                    )
+                };
+                let result = if !v2 && model_strategy == AgentModelStrategy::AcpSetModel {
+                    set_model().await
+                } else {
+                    match Self::set_config(entry, native_session_id, model_id, model).await {
+                        Err(_) if !v2 => set_model().await,
+                        result => result,
+                    }
+                };
+                match result {
+                    Ok(res) => {
                         refresh_meta_from_config_response(entry, &res);
-                        applied = true;
+                        entry.applied_options.model = Some(model.to_string());
                     }
-                }
-                if !applied {
-                    match entry
-                        .conn
-                        .request(
-                            "session/set_model",
-                            json!({
-                                "sessionId": native_session_id,
-                                "modelId": model,
-                            }),
-                        )
+                    Err((_, msg)) => {
+                        sink.emit(AgentTurnStreamEvent::Warning {
+                            message: format!("failed setting model `{model}`: {msg}"),
+                        })
                         .await
-                    {
-                        Ok(res) => {
-                            refresh_meta_from_config_response(entry, &res);
-                            applied = true;
-                        }
-                        Err((_, msg)) => {
-                            sink.emit(AgentTurnStreamEvent::Warning {
-                                message: format!("failed setting model `{model}`: {msg}"),
-                            })
-                            .await;
-                        }
                     }
-                }
-                if applied {
-                    entry.applied_options.model = Some(model.to_string());
                 }
             }
         }
 
-        // 2) Effort override (maps to `thought_level` config option or `session/set_mode` fallback)
+        // 2) Effort override
         if let Some(effort) = requested_effort {
             if entry.applied_options.effort.as_deref() != Some(effort) {
                 let effort_config_id = entry
@@ -372,18 +483,7 @@ impl AcpHarness {
                     .map(|c| c.id.clone())
                     .unwrap_or_else(|| "thought_level".to_string());
 
-                match entry
-                    .conn
-                    .request(
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": native_session_id,
-                            "configId": effort_config_id,
-                            "value": effort,
-                        }),
-                    )
-                    .await
-                {
+                match Self::set_config(entry, native_session_id, &effort_config_id, effort).await {
                     Ok(res) => {
                         refresh_meta_from_config_response(entry, &res);
                         entry.applied_options.effort = Some(effort.to_string());
@@ -401,17 +501,34 @@ impl AcpHarness {
         // 3) Mode override
         if let Some(mode) = requested_mode {
             if entry.applied_options.mode.as_deref() != Some(mode) {
-                match entry
-                    .conn
-                    .request(
-                        "session/set_mode",
-                        json!({
-                            "sessionId": native_session_id,
-                            "modeId": mode,
-                        }),
+                let result = if entry.agent_info.protocol_version == 2 {
+                    let option = entry
+                        .config_options
+                        .iter()
+                        .find(|o| o.id == "mode" || o.category.as_deref() == Some("mode"))
+                        .or_else(|| {
+                            entry
+                                .config_options
+                                .iter()
+                                .find(|o| o.id == "thought_level")
+                        });
+                    Self::set_config(
+                        entry,
+                        native_session_id,
+                        option.map_or("mode", |o| &o.id),
+                        mode,
                     )
                     .await
-                {
+                } else {
+                    entry
+                        .conn
+                        .request(
+                            "session/set_mode",
+                            json!({"sessionId":native_session_id, "modeId":mode}),
+                        )
+                        .await
+                };
+                match result {
                     Ok(res) => {
                         refresh_meta_from_config_response(entry, &res);
                         if let Some(ref mut ms) = entry.modes {
@@ -440,18 +557,7 @@ impl AcpHarness {
             {
                 continue;
             }
-            match entry
-                .conn
-                .request(
-                    "session/set_config_option",
-                    json!({
-                        "sessionId": native_session_id,
-                        "configId": k,
-                        "value": v,
-                    }),
-                )
-                .await
-            {
+            match Self::set_config(entry, native_session_id, k, v).await {
                 Ok(res) => {
                     refresh_meta_from_config_response(entry, &res);
                     entry
@@ -471,17 +577,15 @@ impl AcpHarness {
 }
 
 fn refresh_meta_from_config_response(entry: &mut PooledAcpEntry, res: &Value) {
-    if let Some(arr) = res.get("configOptions").and_then(Value::as_array) {
-        let parsed: Vec<_> = arr.iter().filter_map(mapper::parse_config_option).collect();
-        if !parsed.is_empty() {
-            entry.config_options = parsed;
-        }
+    let meta = parse_session_meta(res, None);
+    if res["configOptions"].is_array() {
+        entry.config_options = meta.config_options;
     }
-    if let Some(models) = res.get("models").and_then(mapper::parse_models_state) {
-        entry.models = Some(models);
+    if meta.models.is_some() {
+        entry.models = meta.models;
     }
-    if let Some(modes) = res.get("modes").and_then(mapper::parse_modes_state) {
-        entry.modes = Some(modes);
+    if meta.modes.is_some() {
+        entry.modes = meta.modes;
     }
 }
 
@@ -497,6 +601,19 @@ fn make_request_handler(
         Box::pin(async move {
             match req.method.as_str() {
                 "session/request_permission" => {
+                    let subject = &req.params["subject"];
+                    if !subject.is_null() {
+                        let valid = match subject["type"].as_str() {
+                            Some("tool_call") => subject["toolCall"].is_object(),
+                            Some("command") => {
+                                subject["command"].is_string() && subject["cwd"].is_string()
+                            }
+                            _ => false,
+                        };
+                        if !valid {
+                            return Ok(json!({"outcome":{"outcome":"cancelled"}}));
+                        }
+                    }
                     let req_id = format!("perm_{}", ulid::Ulid::new());
                     let prompt = parse_permission_request(req_id, &req.params);
                     let decision = permissions.decide(prompt, cancel).await;
@@ -583,6 +700,13 @@ impl Harness for AcpHarness {
             &self.profile.env,
         )
         .await;
+        let available_commands = model_catalog::cached_command_catalog(
+            self.profile.preset.as_deref(),
+            env_path,
+            &extra_dirs,
+            &self.profile.env,
+        )
+        .await;
         let (available, version, capabilities) = {
             let mut cache = self.probe_cache.lock().unwrap();
             let valid = cache
@@ -627,6 +751,7 @@ impl Harness for AcpHarness {
             available,
             version,
             available_models,
+            available_commands,
             capabilities,
         }
     }
@@ -657,60 +782,35 @@ impl Harness for AcpHarness {
         let mut entry = match existing {
             Some(e) => e,
             None => {
-                let secrets = collect_mcp_secrets(&req.mcp_servers);
-                let conn = AcpConn::spawn(
-                    &resolved.program,
-                    &resolved.args,
+                self.spawn_entry(
+                    &req.new_session_id,
+                    launch_key,
+                    &resolved,
                     &req.cwd,
                     &req.env,
-                    secrets,
-                )?;
-                self.pool
-                    .register_active(&req.new_session_id, Arc::clone(&conn))
-                    .await;
-                let agent_info = match self.initialize_conn(&conn).await {
-                    Ok(info) => info,
-                    Err(e) => {
-                        self.pool.discard_active(&req.new_session_id, &conn).await;
-                        return Err(e);
-                    }
-                };
-                PooledAcpEntry {
-                    launch_key,
-                    session_id: req.new_session_id.clone(),
-                    conn,
-                    agent_info,
-                    loaded_native_session_id: None,
-                    models: None,
-                    modes: None,
-                    config_options: Vec::new(),
-                    applied_options: AppliedSessionOptions::default(),
-                    retiring: false,
-                    last_used: Instant::now(),
-                    idle_reaper: None,
-                }
+                    &req.mcp_servers,
+                    None,
+                )
+                .await?
             }
         };
 
         if !entry.agent_info.capabilities.supports_fork {
             self.pool.release(entry, gen, false).await;
             return Err(HarnessError::Unsupported(
-                "ACP agent does not declare sessionCapabilities.fork".into(),
+                "ACP agent does not advertise session/fork".into(),
             ));
         }
 
-        let mcp_json = Self::format_mcp_servers_for_acp(&req.mcp_servers, &entry.agent_info);
-        let fork_res = entry
-            .conn
-            .request(
-                "session/fork",
-                json!({
-                    "sessionId": req.from_native_session_id,
-                    "cwd": req.cwd.to_string_lossy(),
-                    "mcpServers": mcp_json,
-                }),
-            )
-            .await;
+        let mut params = Self::session_params(
+            &req.mcp_servers,
+            &entry.agent_info,
+            &req.cwd,
+            &req.extra_dirs,
+            env_path,
+        );
+        params["sessionId"] = json!(req.from_native_session_id);
+        let fork_res = entry.conn.request("session/fork", params).await;
 
         let val = match fork_res {
             Ok(v) => v,
@@ -790,44 +890,16 @@ impl Harness for AcpHarness {
                     detail: Some(resolved.program.clone()),
                 })
                 .await;
-                let secrets = collect_mcp_secrets(&req.mcp_servers);
-                let conn = AcpConn::spawn(
-                    &resolved.program,
-                    &resolved.args,
+                self.spawn_entry(
+                    &req.session_id,
+                    launch_key,
+                    &resolved,
                     &req.cwd,
                     &req.env,
-                    secrets,
-                )?;
-                self.pool
-                    .register_active(&req.session_id, Arc::clone(&conn))
-                    .await;
-
-                sink.emit(AgentTurnStreamEvent::PhaseChanged {
-                    phase: AgentTurnPhase::Initializing,
-                    detail: None,
-                })
-                .await;
-                let agent_info = match self.initialize_conn(&conn).await {
-                    Ok(info) => info,
-                    Err(e) => {
-                        self.pool.discard_active(&req.session_id, &conn).await;
-                        return Err(e);
-                    }
-                };
-                PooledAcpEntry {
-                    launch_key,
-                    session_id: req.session_id.clone(),
-                    conn,
-                    agent_info,
-                    loaded_native_session_id: None,
-                    models: None,
-                    modes: None,
-                    config_options: Vec::new(),
-                    applied_options: AppliedSessionOptions::default(),
-                    retiring: false,
-                    last_used: Instant::now(),
-                    idle_reaper: None,
-                }
+                    &req.mcp_servers,
+                    Some(&sink),
+                )
+                .await?
             }
         };
 
@@ -844,11 +916,18 @@ impl Harness for AcpHarness {
             }
         });
 
+        let v2 = entry.agent_info.protocol_version == 2;
+        let (idle_tx, mut idle_rx) = tokio::sync::mpsc::channel(1);
         let notif_handler: codec::NotificationHandler =
             Arc::new(move |notif: InboundAgentNotification| {
                 if notif.method == "session/update" {
                     let mapped = mapper_cb.lock().unwrap().map_session_update(&notif.params);
                     for ev in mapped {
+                        if let AgentTurnStreamEvent::StateUpdated { state, stop_reason } = &ev {
+                            if v2 && state == "idle" {
+                                let _ = idle_tx.try_send(stop_reason.clone());
+                            }
+                        }
                         let _ = ev_tx.send(ev);
                     }
                 }
@@ -859,7 +938,13 @@ impl Harness for AcpHarness {
             .set_handlers(Some(notif_handler), Some(req_handler));
 
         // 2) Session binding: reuse loaded -> resume -> load -> new
-        let mcp_json = Self::format_mcp_servers_for_acp(&req.mcp_servers, &entry.agent_info);
+        let setup = Self::session_params(
+            &req.mcp_servers,
+            &entry.agent_info,
+            &req.cwd,
+            &req.extra_dirs,
+            env_path,
+        );
         let desired_sid = req
             .native_session_id
             .clone()
@@ -884,23 +969,18 @@ impl Harness for AcpHarness {
                 .await;
 
                 // Try `session/resume` first if advertised
+                let mut resume = setup.clone();
+                resume["sessionId"] = json!(sid);
                 let mut tried_resume = false;
                 if entry.agent_info.capabilities.supports_resume {
                     tried_resume = true;
                     match entry
                         .conn
-                        .request(
-                            "session/resume",
-                            json!({
-                                "sessionId": sid,
-                                "cwd": req.cwd.to_string_lossy(),
-                                "mcpServers": mcp_json,
-                            }),
-                        )
+                        .request("session/resume", resume.clone())
                         .await
                     {
                         Ok(val) => return Ok(parse_session_meta(&val, Some(sid))),
-                        Err((-32601, _)) => {
+                        Err((-32601, _)) if entry.agent_info.protocol_version == 1 => {
                             // MethodNotFound -> fall through to session/load
                         }
                         Err((code, msg)) if is_fatal_acp_error(code, &entry.conn) => {
@@ -931,14 +1011,7 @@ impl Harness for AcpHarness {
                 if entry.agent_info.capabilities.supports_load {
                     match entry
                         .conn
-                        .request(
-                            "session/load",
-                            json!({
-                                "sessionId": sid,
-                                "cwd": req.cwd.to_string_lossy(),
-                                "mcpServers": mcp_json,
-                            }),
-                        )
+                        .request("session/load", resume)
                         .await
                     {
                         Ok(val) => return Ok(parse_session_meta(&val, Some(sid))),
@@ -974,13 +1047,7 @@ impl Harness for AcpHarness {
             // Fresh `session/new`
             let val = entry
                 .conn
-                .request(
-                    "session/new",
-                    json!({
-                        "cwd": req.cwd.to_string_lossy(),
-                        "mcpServers": mcp_json,
-                    }),
-                )
+                .request("session/new", setup)
                 .await
                 .map_err(|(code, msg)| {
                     HarnessError::Protocol(format!("ACP session/new failed ({code}): {msg}"))
@@ -1000,6 +1067,14 @@ impl Harness for AcpHarness {
         };
 
         let native_sid = meta.native_session_id.clone();
+        if native_sid.is_empty() {
+            entry.conn.clear_handlers();
+            self.pool.release(entry, gen, true).await;
+            return Err(HarnessError::Protocol(
+                "ACP session missing sessionId".into(),
+            ));
+        }
+        mapper_state.lock().unwrap().session_id = Some(native_sid.clone());
         entry.loaded_native_session_id = Some(native_sid.clone());
         if meta.models.is_some() {
             entry.models = meta.models.clone();
@@ -1017,6 +1092,19 @@ impl Harness for AcpHarness {
                 .set_startup_banner(meta.startup_banner.clone());
         }
 
+        if entry.agent_info.supports_options && meta.config_options.is_empty() {
+            // Some v2 agents only expose the catalog on session/options.
+            if let Ok(options) = entry
+                .conn
+                .request(
+                    "session/options",
+                    json!({"cwd": req.cwd, "sessionId":native_sid}),
+                )
+                .await
+            {
+                refresh_meta_from_config_response(&mut entry, &options);
+            }
+        }
         // 3) Apply optional runtime overrides (only when changed!)
         let effective_model = req
             .model
@@ -1037,12 +1125,18 @@ impl Harness for AcpHarness {
 
         // 4) Emit `SessionBound` and trigger immediate Cloud `AgentSessionUpdated` write-back
         sink.on_session_bound(&native_sid);
+        let bound_commands = mapper_state
+            .lock()
+            .unwrap()
+            .latest_available_commands()
+            .unwrap_or_else(|| entry.available_commands.clone());
         sink.emit(AgentTurnStreamEvent::SessionBound {
             native_session_id: native_sid.clone(),
             capabilities: entry.agent_info.capabilities.clone(),
             models: entry.models.clone(),
             modes: entry.modes.clone(),
             config_options: entry.config_options.clone(),
+            available_commands: bound_commands,
         })
         .await;
 
@@ -1063,72 +1157,80 @@ impl Harness for AcpHarness {
 
         // Enable turn capture and enqueue `session/prompt` BEFORE entering `tokio::select!`
         // so `session/cancel` can never overtake `session/prompt` on stdin!
-        mapper_state.lock().unwrap().start_turn_capture();
         sink.emit(AgentTurnStreamEvent::PhaseChanged {
             phase: AgentTurnPhase::Waiting,
             detail: None,
         })
         .await;
 
-        let mut tainted = false;
-        let prompt_result: Result<Value, HarnessError> = match entry
-            .conn
-            .send_request(
-                "session/prompt",
-                json!({
-                    "sessionId": native_sid,
-                    "prompt": prompt_blocks,
-                }),
-            )
-            .await
-        {
-            Err((code, msg)) => {
-                tainted = true;
-                Err(HarnessError::Protocol(format!(
+        let mut params = json!({"sessionId": native_sid, "prompt":prompt_blocks});
+        if v2 {
+            params["idempotencyKey"] = json!(req.turn_id);
+        }
+        mapper_state.lock().unwrap().start_turn_capture();
+        let response = entry.conn.send_request("session/prompt", params).await;
+        // v2 acknowledges insertion with messageId; idle may arrive before OR after that reply.
+        let finish = async {
+            let rx = response.map_err(|(code, msg)| {
+                HarnessError::Protocol(format!(
                     "ACP session/prompt dispatch failed ({code}): {msg}"
-                )))
+                ))
+            })?;
+            let mut val = rx
+                .await
+                .map_err(|_| HarnessError::Protocol("ACP prompt response channel dropped".into()))?
+                .map_err(|(code, msg)| {
+                    HarnessError::Protocol(format!("ACP session/prompt failed ({code}): {msg}"))
+                })?;
+            if v2 {
+                if !val["messageId"].is_string() {
+                    return Err(HarnessError::Protocol(
+                        "ACP v2 prompt missing messageId".into(),
+                    ));
+                }
+                let reason = idle_rx
+                    .recv()
+                    .await
+                    .ok_or_else(|| HarnessError::Protocol("ACP disconnected before idle".into()))?;
+                val["stopReason"] = json!(reason);
             }
-            Ok(mut prompt_rx) => {
-                tokio::select! {
-                    res = &mut prompt_rx => {
-                        match res {
-                            Ok(Ok(v)) => Ok(v),
-                            Ok(Err((code, msg))) => {
-                                tainted = true;
-                                Err(HarnessError::Protocol(format!("ACP session/prompt failed ({code}): {msg}")))
-                            }
-                            Err(_) => {
-                                tainted = true;
-                                Err(HarnessError::Protocol("ACP prompt response channel dropped".into()))
-                            }
-                        }
-                    }
-                    _ = cancel.cancelled() => {
-                        // Send graceful `session/cancel` notification and wait up to `cancel_grace`.
-                        let _ = entry.conn.notify("session/cancel", json!({ "sessionId": native_sid })).await;
-                        match tokio::time::timeout(self.cancel_grace, &mut prompt_rx).await {
-                            Ok(Ok(Ok(v))) => Ok(v),
-                            Ok(Ok(Err(_))) | Ok(Err(_)) => {
-                                tainted = true;
-                                Err(HarnessError::Cancelled("turn cancelled".into()))
-                            }
-                            Err(_) => {
-                                // Grace timeout exceeded -> taint & force-kill entire process group on release!
-                                tainted = true;
-                                Err(HarnessError::Cancelled("turn cancel grace timeout exceeded; process group killed".into()))
-                            }
-                        }
-                    }
+            Ok(val)
+        };
+        tokio::pin!(finish);
+        let prompt_result = tokio::select! {
+            result = &mut finish => result,
+            _ = cancel.cancelled() => {
+                let _ = entry.conn.notify("session/cancel", json!({ "sessionId": native_sid })).await;
+                match tokio::time::timeout(self.cancel_grace, &mut finish).await {
+                    Ok(Ok(v)) => Ok(v),
+                    Ok(Err(_)) => Err(HarnessError::Cancelled("turn cancelled".into())),
+                    Err(_) => Err(HarnessError::Cancelled("turn cancel grace timeout exceeded; process group killed".into())),
                 }
             }
         };
+        let tainted = prompt_result.is_err();
 
         // Drain any in-flight notification events before returning
         entry.conn.clear_handlers();
         let _ = tokio::time::timeout(Duration::from_secs(2), ev_forwarder).await;
 
-        let final_text = mapper_state.lock().unwrap().take_final_text();
-        let usage = mapper_state.lock().unwrap().latest_usage();
+        let (final_text, usage, latest_commands) = {
+            let mut m = mapper_state.lock().unwrap();
+            if let Some(options) = m.latest_config.take() {
+                entry.models = mapper::models_from_options(&options).or(entry.models);
+                entry.modes = mapper::modes_from_options(&options).or(entry.modes);
+                entry.config_options = options;
+                entry.applied_options = AppliedSessionOptions::default();
+            }
+            (
+                m.take_final_text(),
+                m.latest_usage(),
+                m.latest_available_commands(),
+            )
+        };
+        if let Some(cmds) = latest_commands {
+            entry.available_commands = cmds;
+        }
 
         // Release connection back to pool (or destroy if tainted)
         self.pool.release(entry, gen, tainted).await;

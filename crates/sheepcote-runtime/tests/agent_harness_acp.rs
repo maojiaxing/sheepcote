@@ -461,6 +461,193 @@ fn connect_framed_client(cloud: &Arc<CloudRuntime>, principal: PrincipalRecord) 
 }
 
 #[tokio::test]
+async fn acp_v2_prompt_lifecycle_and_strict_v1_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("dual.cjs");
+    std::fs::write(&script, r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const legacy = process.env.LEGACY === '1';
+const send = data => console.log(JSON.stringify({jsonrpc:'2.0', ...data}));
+const update = (update, sessionId='native') => send({method:'session/update', params:{sessionId,update}});
+const configOptions = [{configId:'provider',category:'model',type:'select',currentValue:'a',options:[{name:'A',value:'a'}]},
+    {configId:'auto',type:'boolean',currentValue:false}];
+let turns = 0, configs = 0;
+const rl = require('node:readline').createInterface({input:process.stdin});
+rl.on('line', line => {
+  const {id,method,params:p} = JSON.parse(line);
+  const reply = result => send({id,result});
+  switch(method) {
+    case 'initialize':
+      fs.appendFileSync('versions', String(p.protocolVersion));
+      if(legacy && p.protocolVersion === 2) return send({id,error:{code:-32022,message:'v1 only'}});
+      if(legacy) {
+        assert.equal(p.protocolVersion,1); assert(p.clientInfo && p.clientCapabilities && !p.info);
+        return reply({protocolVersion:1,agentCapabilities:{loadSession:true}});
+      }
+      assert.equal(p.protocolVersion,2); assert(p.info && p.capabilities);
+      return reply({protocolVersion:2,info:{name:'mock',version:'2.15'},capabilities:{session:{
+        options:{},fork:{},mcp:{stdio:{}},prompt:{image:{}}}}});
+    case 'session/new':
+      assert(legacy); assert.equal(p.mcpServers[0].type,undefined);
+      return reply({sessionId:'native'});
+    case 'session/resume':
+      assert(!legacy); assert.equal(p.sessionId,'native'); assert.equal(p.mcpServers[0].type,'stdio');
+      update({sessionUpdate:'state_update',state:'idle',stopReason:'cancelled'});
+      update({sessionUpdate:'agent_message',messageId:'history',content:[{type:'text',text:'old'}]});
+      return reply({});
+    case 'session/options': assert.equal(p.sessionId,'native'); return reply({configOptions});
+    case 'session/set_config_option':
+      assert(!legacy); configs++;
+      if(p.configId==='auto') {assert.equal(p.type,'boolean');assert.equal(p.value,true)}
+      else {assert.equal(p.type,'id');assert.equal(p.value, p.configId==='provider'?'a':'high')}
+      return reply({configOptions});
+    case 'session/prompt': {
+      if(legacy) {assert(!p.idempotencyKey);return reply({stopReason:'end_turn'})}
+      assert.equal(configs,3); turns++;
+      assert.equal(p.idempotencyKey,'t'+turns);
+      const ack = () => reply({messageId:'u'+turns});
+      update({sessionUpdate:'state_update',state:'running'});
+      update({sessionUpdate:'state_update',state:'idle',stopReason:'error'},'other');
+      const finish = () => {
+        update({sessionUpdate:'agent_message_chunk',messageId:'a',content:{type:'text',text:'ok'}});
+        update({sessionUpdate:'agent_message',messageId:'a',content:[{type:'text',text:'ok!'}]});
+        update({sessionUpdate:'state_update',state:'idle',stopReason:'max_tokens',usage:{inputTokens:7,outputTokens:3}});
+      };
+      if(turns===1) {ack();setTimeout(finish,20)}
+      if(turns===2) {finish();ack()}
+      if(turns===3) {ack(); update({sessionUpdate:'state_update',state:'requires_action'})}
+      if(turns===4) {ack(); process.stdout.write('', () => process.exit(0))}
+      return;
+    }
+    case 'session/cancel':
+      assert.equal(p.sessionId,'native');
+      return update({sessionUpdate:'state_update',state:'idle',stopReason:'cancelled'});
+    default: assert.fail(method);
+  }
+});
+"#).unwrap();
+    let sandbox = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+        vec![dir.path().to_owned()],
+        vec![],
+        vec![],
+    )));
+    for legacy in [false, true] {
+        let mut profile = make_mock_profile(Path::new("node"));
+        profile.args = vec![script.to_string_lossy().into_owned()];
+        let harness = AcpHarness::new("mock".into(), profile, 60, 1, 1024);
+        let mut env = sandbox.read().unwrap().build_child_env(None);
+        env.insert("LEGACY".into(), u8::from(legacy).to_string());
+        let count = if legacy { 2 } else { 4 };
+        for i in 1..=count {
+            let log = TurnEventLog::new(512 * 1024, 512, None);
+            let sink = TurnEventLogSink::new(log.clone(), None);
+            let broker = CompositePermissionBroker::new(
+                sandbox.clone(),
+                AgentAccessLevel::Workspace,
+                ApprovalMode::Policy,
+                5000,
+                sink.clone(),
+                PendingPermissionRegistry::new(),
+                Arc::new(Mutex::new(vec![])),
+                None,
+            );
+            let request = TurnRequest {
+                turn_id: format!("t{i}"),
+                session_id: "s".into(),
+                native_session_id: (!legacy).then(|| "native".into()),
+                prompt: vec![ResolvedPromptBlock::Text { text: "hi".into() }],
+                cwd: dir.path().to_owned(),
+                extra_dirs: vec![],
+                model: (!legacy).then(|| "a".into()),
+                effort: (!legacy).then(|| "high".into()),
+                mode: None,
+                config_overrides: if legacy {
+                    BTreeMap::new()
+                } else {
+                    BTreeMap::from([("auto".into(), "true".into())])
+                },
+                access: AgentAccessLevel::Workspace,
+                env: env.clone(),
+                mcp_servers: vec![McpServerSpec::Stdio {
+                    name: "test".into(),
+                    command: script.to_string_lossy().into_owned(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                }],
+            };
+            let cancel = CancellationToken::new();
+            let turn = harness.run_turn(
+                request,
+                cancel.clone(),
+                sink,
+                broker,
+                HostBridges::default(),
+            );
+            let result = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::pin!(turn);
+                if i == 3 {
+                    let mut cursor = 0;
+                    loop {
+                        tokio::select! {
+                            result = &mut turn => panic!("turn ended before cancel: {result:?}"),
+                            _ = log.wait_for_update(cursor) => {}
+                        }
+                        let events = log.read_after(cursor).1;
+                        if events.iter().any(|e| matches!(&e.event,
+                            AgentTurnStreamEvent::StateUpdated { state, .. } if state == "requires_action"
+                        )) {
+                            cancel.cancel();
+                            break;
+                        }
+                        cursor = events.last().unwrap().seq;
+                    }
+                }
+                turn.await
+            }).await.unwrap_or_else(|_| panic!("turn {i} timed out (legacy={legacy})"));
+            if i == 4 {
+                assert!(matches!(result, Err(HarnessError::Protocol(_))));
+                assert_eq!(harness.pool().process_count().await, 0);
+                continue;
+            }
+            let out = result.unwrap();
+            if i == 3 {
+                assert_eq!(out.stop_reason, "cancelled");
+                continue;
+            }
+            if legacy {
+                assert_eq!(out.stop_reason, "end_turn");
+            } else {
+                assert_eq!(out.stop_reason, "max_tokens");
+                assert_eq!(out.final_text, "ok!");
+                assert_eq!(out.usage.unwrap().input_tokens, Some(7));
+                let bound = log
+                    .read_after(0)
+                    .1
+                    .into_iter()
+                    .find_map(|e| match e.event {
+                        AgentTurnStreamEvent::SessionBound {
+                            models: Some(m),
+                            capabilities,
+                            ..
+                        } => Some((m, capabilities)),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(bound.0.current_model_id, "a");
+                assert!(bound.1.supports_resume && !bound.1.supports_load);
+                assert!(bound.1.supports_fork && bound.1.supports_image_prompt);
+            }
+        }
+        harness.shutdown().await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("versions")).unwrap(),
+        "221"
+    );
+}
+
+#[tokio::test]
 async fn mock_acp_phase1_core_harness_and_pool_invariants() {
     let dir = tempfile::tempdir().unwrap();
     let script = write_mock_acp_script(dir.path());
@@ -2064,7 +2251,10 @@ async fn real_pi_acp_process_integration() {
         p1.version.is_some(),
         "real pi-acp version must be backfilled after initialize"
     );
-    assert!(p1.capabilities.supports_load, "pi-acp supports loadSession");
+    assert!(
+        p1.capabilities.supports_load || p1.capabilities.supports_resume,
+        "pi-acp supports session restoration"
+    );
     assert!(
         p1.capabilities.supports_image_prompt,
         "pi-acp supports image prompts"

@@ -4,15 +4,19 @@
 use crate::harness::PermissionPrompt;
 use serde_json::Value;
 use sheepcote_proto::methods::{
-    AgentConfigOption, AgentConfigOptionValue, AgentHarnessCapabilities, AgentModeOption,
-    AgentModeState, AgentModelOption, AgentModelState, AgentPermissionOption, AgentPlanEntry,
-    AgentToolCallLocation, AgentTurnStreamEvent, AgentUsageInfo,
+    AgentAvailableCommand, AgentConfigOption, AgentConfigOptionValue, AgentHarnessCapabilities,
+    AgentModeOption, AgentModeState, AgentModelOption, AgentModelState, AgentPermissionOption,
+    AgentPlanEntry, AgentToolCallLocation, AgentTurnStreamEvent, AgentUsageInfo,
 };
 use std::collections::HashMap;
 
 /// Negotiated ACP agent info & capabilities from `initialize`.
 #[derive(Debug, Clone, Default)]
 pub struct NegotiatedAgentInfo {
+    pub protocol_version: u8,
+    pub supports_stdio_mcp: bool,
+    pub supports_additional_dirs: bool,
+    pub supports_options: bool,
     pub version: Option<String>,
     pub capabilities: AgentHarnessCapabilities,
     pub supports_sse_mcp: bool,
@@ -31,60 +35,49 @@ pub struct NegotiatedSessionMeta {
 
 /// Parses ACP `initialize` response into `NegotiatedAgentInfo`.
 pub fn parse_initialize_result(val: &Value) -> NegotiatedAgentInfo {
-    let version = val
-        .pointer("/agentInfo/version")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(ToString::to_string);
-
-    let agent_caps = val.get("agentCapabilities");
-    let load_session = agent_caps
-        .and_then(|c| c.get("loadSession"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let session_caps = agent_caps.and_then(|c| c.get("sessionCapabilities"));
-    let supports_resume = session_caps
-        .and_then(|sc| sc.get("resume"))
-        .is_some_and(cap_enabled);
-    let supports_fork = session_caps
-        .and_then(|sc| sc.get("fork"))
-        .is_some_and(cap_enabled);
-
-    let mcp_caps = agent_caps.and_then(|c| c.get("mcpCapabilities"));
-    let supports_http_mcp = mcp_caps
-        .and_then(|mc| mc.get("http"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let supports_sse_mcp = mcp_caps
-        .and_then(|mc| mc.get("sse"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let prompt_caps = agent_caps.and_then(|c| c.get("promptCapabilities"));
-    let supports_image_prompt = prompt_caps
-        .and_then(|pc| pc.get("image"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let supports_resource_link = prompt_caps
-        .and_then(|pc| pc.get("embeddedContext"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
+    let v2 = val.get("protocolVersion").and_then(Value::as_u64) == Some(2);
+    let caps = &val["agentCapabilities"];
+    let session = if v2 {
+        &val["capabilities"]["session"]
+    } else {
+        &caps["sessionCapabilities"]
+    };
+    let mcp = if v2 {
+        &session["mcp"]
+    } else {
+        &caps["mcpCapabilities"]
+    };
+    let prompt = if v2 {
+        &session["prompt"]
+    } else {
+        &caps["promptCapabilities"]
+    };
+    let info = if v2 { &val["info"] } else { &val["agentInfo"] };
     NegotiatedAgentInfo {
-        version,
+        protocol_version: if v2 { 2 } else { 1 },
+        version: info["version"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned),
         capabilities: AgentHarnessCapabilities {
-            supports_sessions: true,
-            supports_resume,
-            supports_load: load_session,
-            supports_fork,
-            supports_http_mcp,
+            supports_sessions: !v2 || session.is_object(),
+            supports_resume: if v2 {
+                session.is_object()
+            } else {
+                cap_enabled(&session["resume"])
+            },
+            supports_load: !v2 && caps["loadSession"] == true,
+            supports_fork: cap_enabled(&session["fork"]),
+            supports_http_mcp: cap_enabled(&mcp["http"]),
             supports_interactive_permission: true,
             supports_streaming_delta: true,
-            supports_resource_link,
-            supports_image_prompt,
+            supports_resource_link: v2 || cap_enabled(&prompt["embeddedContext"]),
+            supports_image_prompt: cap_enabled(&prompt["image"]),
         },
-        supports_sse_mcp,
+        supports_stdio_mcp: !v2 || cap_enabled(&mcp["stdio"]),
+        supports_sse_mcp: !v2 && cap_enabled(&mcp["sse"]),
+        supports_additional_dirs: v2 && cap_enabled(&session["additionalDirectories"]),
+        supports_options: v2 && cap_enabled(&session["options"]),
     }
 }
 
@@ -105,13 +98,20 @@ pub fn parse_session_meta(val: &Value, fallback_session_id: Option<&str>) -> Neg
         .unwrap_or_default()
         .to_string();
 
-    let models = val.get("models").and_then(parse_models_state);
-    let modes = val.get("modes").and_then(parse_modes_state);
-    let config_options = val
+    let config_options: Vec<_> = val
         .get("configOptions")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(parse_config_option).collect())
         .unwrap_or_default();
+
+    let models = val
+        .get("models")
+        .and_then(parse_models_state)
+        .or_else(|| models_from_options(&config_options));
+    let modes = val
+        .get("modes")
+        .and_then(parse_modes_state)
+        .or_else(|| modes_from_options(&config_options));
 
     // Extract `pi-acp` `_meta.piAcp.startupInfo` banner if present
     let startup_banner = val
@@ -134,6 +134,42 @@ pub fn parse_session_meta(val: &Value, fallback_session_id: Option<&str>) -> Neg
         config_options,
         startup_banner,
     }
+}
+
+pub(super) fn models_from_options(options: &[AgentConfigOption]) -> Option<AgentModelState> {
+    let model = options
+        .iter()
+        .find(|o| o.category.as_deref() == Some("model") || o.id == "model")?;
+    Some(AgentModelState {
+        current_model_id: model.current_value.clone(),
+        available_models: model
+            .options
+            .iter()
+            .map(|o| AgentModelOption {
+                model_id: o.value.clone(),
+                name: o.name.clone(),
+                description: o.description.clone(),
+            })
+            .collect(),
+    })
+}
+
+pub(super) fn modes_from_options(options: &[AgentConfigOption]) -> Option<AgentModeState> {
+    let mode = options
+        .iter()
+        .find(|o| o.category.as_deref() == Some("mode") || o.id == "mode")?;
+    Some(AgentModeState {
+        current_mode_id: mode.current_value.clone(),
+        available_modes: mode
+            .options
+            .iter()
+            .map(|o| AgentModeOption {
+                id: o.value.clone(),
+                name: o.name.clone(),
+                description: o.description.clone(),
+            })
+            .collect(),
+    })
 }
 
 pub fn parse_models_state(v: &Value) -> Option<AgentModelState> {
@@ -222,7 +258,11 @@ pub fn parse_modes_state(v: &Value) -> Option<AgentModeState> {
 
 pub fn parse_config_option(v: &Value) -> Option<AgentConfigOption> {
     let obj = v.as_object()?;
-    let id = obj.get("id").and_then(Value::as_str)?.to_string();
+    let id = obj
+        .get("configId")
+        .or_else(|| obj.get("id"))?
+        .as_str()?
+        .to_string();
     let name = obj
         .get("name")
         .and_then(Value::as_str)
@@ -232,11 +272,11 @@ pub fn parse_config_option(v: &Value) -> Option<AgentConfigOption> {
         .get("category")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let current_value = obj
-        .get("currentValue")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let current_value = match obj.get("currentValue") {
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::String(id)) => id.clone(),
+        _ => String::new(),
+    };
     let mut options = Vec::new();
     if let Some(arr) = obj.get("options").and_then(Value::as_array) {
         for item in arr {
@@ -254,6 +294,7 @@ pub fn parse_config_option(v: &Value) -> Option<AgentConfigOption> {
     }
     Some(AgentConfigOption {
         id,
+        value_type: obj.get("type").and_then(Value::as_str).map(str::to_owned),
         name,
         category,
         current_value,
@@ -282,7 +323,12 @@ fn parse_config_option_value(v: &Value) -> Option<AgentConfigOptionValue> {
 
 /// Parses ACP `session/request_permission` params into `PermissionPrompt`.
 pub fn parse_permission_request(request_id: String, params: &Value) -> PermissionPrompt {
-    let tool_call = params.get("toolCall");
+    let subject = &params["subject"];
+    let tool_call = if subject.is_null() {
+        params.get("toolCall")
+    } else {
+        subject.get("toolCall")
+    };
     let tool_call_id = tool_call
         .and_then(|tc| tc.get("toolCallId"))
         .and_then(Value::as_str)
@@ -329,6 +375,26 @@ pub fn parse_permission_request(request_id: String, params: &Value) -> Permissio
         })
         .unwrap_or_default();
 
+    if subject["type"] == "command" {
+        return PermissionPrompt {
+            request_id,
+            tool_call_id: subject["toolCallId"].as_str().map(str::to_owned),
+            title: subject["command"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or(title),
+            kind: Some("execute".into()),
+            locations: subject["cwd"]
+                .as_str()
+                .map(|path| AgentToolCallLocation {
+                    path: path.into(),
+                    line: None,
+                })
+                .into_iter()
+                .collect(),
+            options,
+        };
+    }
     PermissionPrompt {
         request_id,
         tool_call_id,
@@ -364,6 +430,64 @@ struct TrackedToolCall {
     diff: Option<String>,
 }
 
+/// v2 sends both incremental chunks and authoritative replacements for the same message.
+#[derive(Debug, Default)]
+struct Messages {
+    indices: HashMap<String, usize>,
+    parts: Vec<String>,
+}
+
+impl Messages {
+    fn update(
+        &mut self,
+        id: &str,
+        text: String,
+        replace: bool,
+        thought: bool,
+    ) -> Vec<AgentTurnStreamEvent> {
+        let index = *self.indices.entry(id.to_owned()).or_insert_with(|| {
+            self.parts.push(String::new());
+            self.parts.len() - 1
+        });
+        let part = &mut self.parts[index];
+        let delta = if replace {
+            if *part == text {
+                return vec![];
+            }
+            let suffix = text.strip_prefix(part.as_str()).map(str::to_owned);
+            *part = text;
+            suffix
+        } else {
+            part.push_str(&text);
+            Some(text)
+        };
+        if let Some(text) = delta.filter(|_| index + 1 == self.parts.len()) {
+            if thought {
+                vec![AgentTurnStreamEvent::ThoughtDelta { text }]
+            } else {
+                vec![AgentTurnStreamEvent::TextDelta { text }]
+            }
+        } else if thought {
+            vec![AgentTurnStreamEvent::ThoughtReplaced {
+                text: self.parts.concat(),
+            }]
+        } else {
+            vec![AgentTurnStreamEvent::TextReplaced {
+                text: self.parts.concat(),
+            }]
+        }
+    }
+}
+
+fn block_text(blocks: &Value) -> String {
+    blocks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b["text"].as_str())
+        .collect()
+}
+
 /// Stateful per-turn mapper converting ACP `session/update` notifications into normalized
 /// `AgentTurnStreamEvent`s while aggregating full `final_text` and `usage`.
 #[derive(Debug, Default)]
@@ -373,20 +497,20 @@ pub struct AcpEventMapper {
     capturing_turn: bool,
     startup_banner: Option<String>,
     banner_suppressed: bool,
-    final_text: String,
+    messages: Messages,
+    thoughts: Messages,
+    pub(super) session_id: Option<String>,
+    pub(super) latest_config: Option<Vec<AgentConfigOption>>,
     latest_usage: Option<AgentUsageInfo>,
+    latest_available_commands: Option<Vec<AgentAvailableCommand>>,
     tool_calls: HashMap<String, TrackedToolCall>,
 }
 
 impl AcpEventMapper {
     pub fn new(startup_banner: Option<String>) -> Self {
         Self {
-            capturing_turn: false,
             startup_banner,
-            banner_suppressed: false,
-            final_text: String::new(),
-            latest_usage: None,
-            tool_calls: HashMap::new(),
+            ..Default::default()
         }
     }
 
@@ -399,11 +523,15 @@ impl AcpEventMapper {
     }
 
     pub fn take_final_text(&self) -> String {
-        self.final_text.clone()
+        self.messages.parts.concat()
     }
 
     pub fn latest_usage(&self) -> Option<AgentUsageInfo> {
         self.latest_usage.clone()
+    }
+
+    pub fn latest_available_commands(&self) -> Option<Vec<AgentAvailableCommand>> {
+        self.latest_available_commands.clone()
     }
 
     /// Maps an ACP `session/update` notification `params` into zero or more `AgentTurnStreamEvent`s.
@@ -416,17 +544,113 @@ impl AcpEventMapper {
             .and_then(Value::as_str)
             .unwrap_or_default();
 
+        if let Some(id) = &self.session_id {
+            if params["sessionId"].as_str().is_some_and(|sid| sid != id) {
+                return vec![];
+            }
+        }
+        let u = &params["update"];
+        let string = |key: &str| u[key].as_str().map(str::to_owned);
         match kind {
-            "agent_message_chunk" => {
-                if !self.capturing_turn {
-                    return Vec::new();
+            "state_update" if self.capturing_turn => {
+                let Some(state) = u["state"].as_str() else {
+                    return vec![];
+                };
+                let mut events = Vec::new();
+                if state == "idle" {
+                    let usage = parse_usage_update(update);
+                    if has_any_usage(&usage) {
+                        self.merge_usage(&usage);
+                        events.push(AgentTurnStreamEvent::UsageReported { usage });
+                    }
+                    if let Some(message) = u.pointer("/error/message").and_then(Value::as_str) {
+                        events.push(AgentTurnStreamEvent::Warning {
+                            message: message.into(),
+                        });
+                    }
                 }
-                let text = extract_chunk_text(update);
-                if text.is_empty() {
-                    return Vec::new();
+                events.push(AgentTurnStreamEvent::StateUpdated {
+                    state: state.into(),
+                    stop_reason: string("stopReason"),
+                });
+                events
+            }
+            "terminal_update" | "terminal_output_chunk" if self.capturing_turn => {
+                let Some(terminal_id) = string("terminalId") else {
+                    return vec![];
+                };
+                let mut events = Vec::new();
+                let replace = kind == "terminal_update";
+                if replace {
+                    events.push(AgentTurnStreamEvent::TerminalUpdate {
+                        terminal_id: terminal_id.clone(),
+                        cwd: string("cwd"),
+                        exit_code: u["exitStatus"]["exitCode"].as_i64(),
+                        signal: u["exitStatus"]["signal"].as_str().map(str::to_owned),
+                    });
+                }
+                let data = if replace {
+                    &u["output"]["data"]
+                } else {
+                    &u["data"]
+                };
+                if let Some(data) = data.as_str() {
+                    events.push(AgentTurnStreamEvent::TerminalOutputChunk {
+                        terminal_id,
+                        data: data.into(),
+                        replace,
+                    });
+                }
+                events
+            }
+            "notice" => vec![AgentTurnStreamEvent::Notice {
+                severity: string("severity").unwrap_or_else(|| "info".into()),
+                title: string("title").unwrap_or_default(),
+                description: string("description"),
+            }],
+            "session_info_update" => vec![AgentTurnStreamEvent::SessionInfoUpdated {
+                title: string("title"),
+                updated_at: string("updatedAt"),
+            }],
+            "compaction_update" | "compaction_summary_chunk" if self.capturing_turn => {
+                let Some(compaction_id) = string("compactionId") else {
+                    return vec![];
+                };
+                if kind == "compaction_summary_chunk" {
+                    vec![AgentTurnStreamEvent::CompactionSummaryChunk {
+                        compaction_id,
+                        text: extract_chunk_text(update),
+                    }]
+                } else {
+                    vec![AgentTurnStreamEvent::CompactionUpdate {
+                        compaction_id,
+                        status: string("status"),
+                        summary: update.get("summary").map(block_text),
+                        error: string("error"),
+                    }]
+                }
+            }
+            "agent_message_chunk" | "agent_message" | "agent_thought_chunk" | "agent_thought" => {
+                if !self.capturing_turn
+                    || !update.contains_key("content") && !kind.ends_with("_chunk")
+                {
+                    return vec![];
+                }
+                let replace = !kind.ends_with("_chunk");
+                let text = if replace {
+                    block_text(&u["content"])
+                } else {
+                    extract_chunk_text(update)
+                };
+                if !replace && text.is_empty() {
+                    return vec![];
+                }
+                let id = u["messageId"].as_str().unwrap_or_default();
+                if kind.starts_with("agent_thought") {
+                    return self.thoughts.update(id, text, replace, true);
                 }
                 // Suppress residual async startup banner from `pi-acp` (`_meta.piAcp.startupInfo`)
-                if !self.banner_suppressed && self.final_text.is_empty() {
+                if !self.banner_suppressed && self.messages.parts.is_empty() {
                     if let Some(ref banner) = self.startup_banner {
                         if text.trim() == banner.trim()
                             || (banner.len() >= 16 && text.contains(banner.trim()))
@@ -445,18 +669,23 @@ impl AcpEventMapper {
                         return Vec::new();
                     }
                 }
-                self.final_text.push_str(&text);
-                vec![AgentTurnStreamEvent::TextDelta { text }]
+                self.messages.update(id, text, replace, false)
             }
-            "agent_thought_chunk" => {
-                if !self.capturing_turn {
-                    return Vec::new();
-                }
-                let text = extract_chunk_text(update);
-                if text.is_empty() {
-                    return Vec::new();
-                }
-                vec![AgentTurnStreamEvent::ThoughtDelta { text }]
+            "tool_call_content_chunk" if self.capturing_turn => {
+                let Some(tool_call_id) = string("toolCallId") else {
+                    return vec![];
+                };
+                let (output, patch) = extract_tool_content(std::slice::from_ref(&u["content"]));
+                let diff = patch.is_some();
+                patch
+                    .or(output)
+                    .map(|text| AgentTurnStreamEvent::ToolCallContentChunk {
+                        tool_call_id,
+                        text,
+                        diff,
+                    })
+                    .into_iter()
+                    .collect()
             }
             "tool_call" | "tool_call_update" => {
                 if !self.capturing_turn {
@@ -524,11 +753,21 @@ impl AcpEventMapper {
                     original_bytes: None,
                 }]
             }
-            "plan" => {
+            "plan" | "plan_update" | "plan_removed" => {
                 if !self.capturing_turn {
                     return Vec::new();
                 }
-                let entries = update
+                let plan = u.get("plan").unwrap_or(u);
+                if let Some(content) = plan["content"].as_str() {
+                    return vec![AgentTurnStreamEvent::PlanUpdated {
+                        entries: vec![AgentPlanEntry {
+                            content: content.into(),
+                            priority: None,
+                            status: "in_progress".into(),
+                        }],
+                    }];
+                }
+                let entries = plan
                     .get("entries")
                     .and_then(Value::as_array)
                     .map(|arr| {
@@ -573,10 +812,11 @@ impl AcpEventMapper {
                     .and_then(Value::as_array)
                     .map(|arr| arr.iter().filter_map(parse_config_option).collect())
                     .unwrap_or_default();
-                if self.capturing_turn && !config_options.is_empty() {
+                if self.capturing_turn && u["configOptions"].is_array() {
+                    self.latest_config = Some(config_options.clone());
                     vec![AgentTurnStreamEvent::ConfigUpdated {
-                        models: None,
-                        modes: None,
+                        models: models_from_options(&config_options),
+                        modes: modes_from_options(&config_options),
                         config_options,
                     }]
                 } else {
@@ -597,6 +837,13 @@ impl AcpEventMapper {
                     }
                 }
                 Vec::new()
+            }
+            "available_commands_update" => {
+                // Emitted right after `session/new|load` (before `capturing_turn` is enabled),
+                // so always forward it to clients rather than gating on `capturing_turn`.
+                let commands = parse_available_commands(update);
+                self.latest_available_commands = Some(commands.clone());
+                vec![AgentTurnStreamEvent::AvailableCommandsUpdated { commands }]
             }
             _ => Vec::new(),
         }
@@ -660,6 +907,14 @@ fn extract_tool_content(content: &[Value]) -> (Option<String>, Option<String>) {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
         match kind {
             "diff" => {
+                if let Some(patch) = item.pointer("/patch/text").and_then(Value::as_str) {
+                    diffs.push(patch.to_owned());
+                    continue;
+                }
+                if let Some(changes) = item.get("changes") {
+                    diffs.push(summarize_json_value(changes));
+                    continue;
+                }
                 let path = item.get("path").and_then(Value::as_str).unwrap_or("");
                 let old_t = item.get("oldText").and_then(Value::as_str).unwrap_or("");
                 let new_t = item.get("newText").and_then(Value::as_str).unwrap_or("");
@@ -717,10 +972,12 @@ pub fn parse_usage_update(update: &serde_json::Map<String, Value>) -> AgentUsage
             .and_then(Value::as_u64),
         cache_read_tokens: usage_obj
             .get("cacheReadTokens")
+            .or_else(|| usage_obj.get("cachedReadTokens"))
             .or_else(|| usage_obj.get("cache_read_tokens"))
             .and_then(Value::as_u64),
         cache_write_tokens: usage_obj
             .get("cacheWriteTokens")
+            .or_else(|| usage_obj.get("cachedWriteTokens"))
             .or_else(|| usage_obj.get("cache_write_tokens"))
             .and_then(Value::as_u64),
         cost_usd,
@@ -745,4 +1002,137 @@ fn has_any_usage(u: &AgentUsageInfo) -> bool {
         || u.cost_usd.is_some()
         || u.context_used.is_some()
         || u.context_size.is_some()
+}
+
+fn parse_available_commands(update: &serde_json::Map<String, Value>) -> Vec<AgentAvailableCommand> {
+    update
+        .get("availableCommands")
+        .or_else(|| update.get("available_commands"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    let obj = c.as_object()?;
+                    let name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_string();
+                    let description = obj
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let input_hint = obj
+                        .get("input")
+                        .and_then(|i| i.get("hint"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    Some(AgentAvailableCommand {
+                        name,
+                        description,
+                        input_hint,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn v2_streams_tool_updates_without_polluting_the_reply() {
+        use AgentTurnStreamEvent::*;
+        let mut mapper = AcpEventMapper::new(None);
+        mapper.start_turn_capture();
+        let mut event = |update: Value| {
+            mapper
+                .map_session_update(&json!({"update":update}))
+                .pop()
+                .unwrap()
+        };
+        let patch = "diff --git /repo/a /repo/a";
+        assert!(
+            matches!(event(json!({"sessionUpdate":"tool_call_update","toolCallId":"a","content":[{"type":"diff","patch":{"format":"git_patch","text":patch}}]})),ToolCall{diff:Some(d),..} if d==patch)
+        );
+        assert!(
+            matches!(event(json!({"sessionUpdate":"tool_call_content_chunk","toolCallId":"a","content":{"type":"content","content":{"type":"text","text":"abc"}}})), ToolCallContentChunk{text,..} if text=="abc")
+        );
+        assert!(
+            matches!(event(json!({"sessionUpdate":"terminal_output_chunk","terminalId":"term","data":"YQ=="})),TerminalOutputChunk{data,replace:false,..} if data=="YQ==")
+        );
+        assert!(matches!(
+            event(
+                json!({"sessionUpdate":"terminal_update","terminalId":"term","exitStatus":{"exitCode":42}})
+            ),
+            TerminalUpdate {
+                exit_code: Some(42),
+                ..
+            }
+        ));
+        assert!(
+            matches!(event(json!({"sessionUpdate":"plan_update","plan":{"type":"items","entries":[{"content":"test"}]}})), PlanUpdated{entries} if entries.len()==1)
+        );
+        assert!(
+            matches!(event(json!({"sessionUpdate":"plan_removed","planId":"plan"})), PlanUpdated{entries} if entries.is_empty())
+        );
+        assert!(
+            matches!(event(json!({"sessionUpdate":"compaction_summary_chunk","compactionId":"c","content":{"type":"text","text":"summary"}})), CompactionSummaryChunk{text,..} if text=="summary")
+        );
+        assert_eq!(mapper.take_final_text(), "");
+    }
+
+    #[test]
+    fn v2_permission_subjects_keep_sandbox_inputs() {
+        let call = json!({"toolCallId":"tc", "kind":"edit", "locations":[{"path":"/repo/file"}]});
+        let prompt = parse_permission_request(
+            "p".into(),
+            &json!({"subject":{"type":"tool_call", "toolCall":call},"title":"Edit?"}),
+        );
+        assert_eq!(prompt.title, "Edit?");
+        assert_eq!(prompt.kind.as_deref(), Some("edit"));
+        assert_eq!(prompt.locations[0].path, "/repo/file");
+        let command = parse_permission_request(
+            "p".into(),
+            &json!({"subject":{"type":"command","cwd":"/repo","command":"ls"}}),
+        );
+        assert_eq!(command.kind.as_deref(), Some("execute"));
+        assert_eq!(command.locations[0].path, "/repo");
+    }
+
+    #[test]
+    fn available_commands_update_is_forwarded_even_before_turn_capture() {
+        let mut mapper = AcpEventMapper::new(None);
+        let params = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "compact", "description": "Compact context", "input": { "hint": "optional" } },
+                    { "name": "ponytail", "description": "Set mode" }
+                ]
+            }
+        });
+        let events = mapper.map_session_update(&params);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AgentTurnStreamEvent::AvailableCommandsUpdated { commands } => {
+                assert_eq!(commands.len(), 2);
+                assert_eq!(commands[0].name, "compact");
+                assert_eq!(commands[0].input_hint.as_deref(), Some("optional"));
+                assert_eq!(commands[1].name, "ponytail");
+                assert_eq!(commands[1].input_hint, None);
+            }
+            other => panic!("expected AvailableCommandsUpdated, got {other:?}"),
+        }
+        assert_eq!(mapper.latest_available_commands().unwrap().len(), 2);
+    }
 }

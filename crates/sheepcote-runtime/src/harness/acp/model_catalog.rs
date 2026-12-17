@@ -9,7 +9,7 @@
 //! timeout. Results are cached process-wide (keyed by preset + binary) so `agent.profile_list`
 //! pays the cost once per binary, not once per profile.
 
-use sheepcote_proto::methods::AgentModelOption;
+use sheepcote_proto::methods::{AgentAvailableCommand, AgentModelOption};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -252,6 +252,134 @@ pub async fn cached_model_catalog(
     cached_catalog_for_binary(kind, &bin, env).await
 }
 
+type CommandCacheEntry = (Instant, Option<Vec<AgentAvailableCommand>>);
+
+fn command_cache() -> &'static Mutex<HashMap<String, CommandCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CommandCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Probes slash commands without creating a session (`None` when the backend has no session-free
+/// command probe, e.g. non-`pi` presets). Cached process-wide with `CATALOG_CACHE_TTL`.
+pub async fn cached_command_catalog(
+    preset: Option<&str>,
+    env_path: Option<&str>,
+    extra_dirs: &[PathBuf],
+    env: &BTreeMap<String, String>,
+) -> Option<Vec<AgentAvailableCommand>> {
+    let preset = preset?;
+    if preset != "pi" {
+        return None;
+    }
+    let bin = crate::harness::acp::presets::resolve_binary_in_path_with_extras(
+        preset, env_path, extra_dirs,
+    )?;
+    let key = format!("pi|{}", bin.to_string_lossy());
+
+    if let Some((at, value)) = command_cache().lock().unwrap().get(&key) {
+        if at.elapsed() < CATALOG_CACHE_TTL {
+            return value.clone();
+        }
+    }
+
+    let probed = tokio::time::timeout(PI_PROBE_TIMEOUT, probe_pi_commands(&bin, env))
+        .await
+        .ok()
+        .flatten();
+    command_cache()
+        .lock()
+        .unwrap()
+        .insert(key, (Instant::now(), probed.clone()));
+    probed
+}
+
+async fn probe_pi_commands(
+    bin: &Path,
+    env: &BTreeMap<String, String>,
+) -> Option<Vec<AgentAvailableCommand>> {
+    let mut cmd = quiet_command(bin);
+    // Keep extensions/skills/prompts enabled so `get_commands` returns user-installed slash commands,
+    // while `--no-session` guarantees no session file is created.
+    cmd.args(["--mode", "rpc", "--no-session", "--no-themes"])
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+
+    stdin
+        .write_all(b"{\"id\":\"probe\",\"type\":\"get_commands\"}\n")
+        .await
+        .ok()?;
+    stdin.flush().await.ok()?;
+    drop(stdin);
+
+    let mut lines = BufReader::new(stdout).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if value.get("type").and_then(|v| v.as_str()) != Some("response") {
+            continue;
+        }
+        if value.get("command").and_then(|v| v.as_str()) != Some("get_commands") {
+            continue;
+        }
+        if value.get("success").and_then(|v| v.as_bool()) != Some(true) {
+            return None;
+        }
+        return Some(parse_pi_commands_response(&value));
+    }
+    None
+}
+
+/// Maps a `pi get_commands` RPC response to `AgentAvailableCommand` items.
+pub fn parse_pi_commands_response(value: &serde_json::Value) -> Vec<AgentAvailableCommand> {
+    let Some(commands) = value
+        .pointer("/data/commands")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for c in commands {
+        let Some(name) = c
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if out
+            .iter()
+            .any(|existing: &AgentAvailableCommand| existing.name == name)
+        {
+            continue;
+        }
+        let description = c
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let input_hint = c
+            .pointer("/input/hint")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        out.push(AgentAvailableCommand {
+            name: name.to_string(),
+            description,
+            input_hint,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,5 +449,27 @@ mod tests {
         // Generic ACP agents have no session-free way to list models.
         assert_eq!(model_catalog_probe(Some("gemini")), None);
         assert_eq!(model_catalog_probe(None), None);
+    }
+
+    #[test]
+    fn pi_commands_response_parses_and_deduplicates() {
+        let value = json!({
+            "type": "response",
+            "command": "get_commands",
+            "success": true,
+            "data": { "commands": [
+                { "name": "ponytail", "description": "Set mode\n", "source": "extension" },
+                { "name": "ponytail", "description": "duplicate" },
+                { "name": "compact", "description": "Compact", "input": { "hint": "optional" } },
+                { "name": "", "description": "ignored" },
+            ]}
+        });
+        let got = parse_pi_commands_response(&value);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].name, "ponytail");
+        assert_eq!(got[0].description, "Set mode");
+        assert_eq!(got[0].input_hint, None);
+        assert_eq!(got[1].name, "compact");
+        assert_eq!(got[1].input_hint.as_deref(), Some("optional"));
     }
 }

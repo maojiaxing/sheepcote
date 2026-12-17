@@ -68,6 +68,80 @@ pub fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool, usize) {
 /// - `TurnCompleted.final_text` > 32 KiB is truncated with `final_text_truncated = true`
 pub fn prepare_events_for_stream(event: AgentTurnStreamEvent) -> Vec<AgentTurnStreamEvent> {
     match event {
+        // 32 KiB is a multiple of four, so each base64 slice decodes independently.
+        AgentTurnStreamEvent::TerminalOutputChunk {
+            terminal_id,
+            data,
+            replace,
+        } if data.len() > MAX_DELTA_CHUNK_BYTES => split_utf8_chunks(&data, MAX_DELTA_CHUNK_BYTES)
+            .into_iter()
+            .enumerate()
+            .map(|(i, data)| AgentTurnStreamEvent::TerminalOutputChunk {
+                terminal_id: terminal_id.clone(),
+                data,
+                replace: replace && i == 0,
+            })
+            .collect(),
+        AgentTurnStreamEvent::ToolCallContentChunk {
+            tool_call_id,
+            text,
+            diff,
+        } if text.len() > MAX_DELTA_CHUNK_BYTES => split_utf8_chunks(&text, MAX_DELTA_CHUNK_BYTES)
+            .into_iter()
+            .map(|text| AgentTurnStreamEvent::ToolCallContentChunk {
+                tool_call_id: tool_call_id.clone(),
+                text,
+                diff,
+            })
+            .collect(),
+        AgentTurnStreamEvent::CompactionSummaryChunk {
+            compaction_id,
+            text,
+        } if text.len() > MAX_DELTA_CHUNK_BYTES => split_utf8_chunks(&text, MAX_DELTA_CHUNK_BYTES)
+            .into_iter()
+            .map(|text| AgentTurnStreamEvent::CompactionSummaryChunk {
+                compaction_id: compaction_id.clone(),
+                text,
+            })
+            .collect(),
+        AgentTurnStreamEvent::CompactionUpdate {
+            compaction_id,
+            status,
+            summary: Some(summary),
+            error,
+        } if summary.len() > MAX_DELTA_CHUNK_BYTES => {
+            let mut events = vec![AgentTurnStreamEvent::CompactionUpdate {
+                compaction_id: compaction_id.clone(),
+                status,
+                summary: Some(String::new()),
+                error,
+            }];
+            events.extend(prepare_events_for_stream(
+                AgentTurnStreamEvent::CompactionSummaryChunk {
+                    compaction_id,
+                    text: summary,
+                },
+            ));
+            events
+        }
+        AgentTurnStreamEvent::TextReplaced { text } if text.len() > MAX_DELTA_CHUNK_BYTES => {
+            let mut events = vec![AgentTurnStreamEvent::TextReplaced {
+                text: String::new(),
+            }];
+            events.extend(prepare_events_for_stream(AgentTurnStreamEvent::TextDelta {
+                text,
+            }));
+            events
+        }
+        AgentTurnStreamEvent::ThoughtReplaced { text } if text.len() > MAX_DELTA_CHUNK_BYTES => {
+            let mut events = vec![AgentTurnStreamEvent::ThoughtReplaced {
+                text: String::new(),
+            }];
+            events.extend(prepare_events_for_stream(
+                AgentTurnStreamEvent::ThoughtDelta { text },
+            ));
+            events
+        }
         AgentTurnStreamEvent::TextDelta { text } if text.len() > MAX_DELTA_CHUNK_BYTES => {
             split_utf8_chunks(&text, MAX_DELTA_CHUNK_BYTES)
                 .into_iter()
@@ -445,6 +519,27 @@ mod tests {
     }
 
     #[test]
+    fn terminal_snapshots_split_into_independently_decodable_chunks() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let bytes = vec![0xff; 83000];
+        let chunks = prepare_events_for_stream(AgentTurnStreamEvent::TerminalOutputChunk {
+            terminal_id: "term".into(),
+            data: STANDARD.encode(&bytes),
+            replace: true,
+        });
+        let mut output = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            assert!(estimate_event_bytes(chunk) < MAX_EVENT_FRAME_BUDGET);
+            let AgentTurnStreamEvent::TerminalOutputChunk { data, replace, .. } = chunk else {
+                panic!()
+            };
+            assert_eq!(*replace, i == 0);
+            output.extend(STANDARD.decode(data).unwrap());
+        }
+        assert_eq!(output, bytes);
+    }
+
+    #[test]
     fn event_log_coalesces_deltas_and_preserves_critical_events_on_overflow() {
         let log = TurnEventLog::new(64 * 1024, 64, None);
         log.push(AgentTurnStreamEvent::SessionBound {
@@ -453,6 +548,7 @@ mod tests {
             models: None,
             modes: None,
             config_options: vec![],
+            available_commands: vec![],
         });
 
         // Push many large warnings to trigger eviction past max_bytes/max_entries

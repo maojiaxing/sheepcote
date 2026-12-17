@@ -1,4 +1,4 @@
-//! ACP v1 NDJSON JSON-RPC 2.0 bidirectional stdio transport (`AcpConn`),
+//! ACP v1/v2 NDJSON JSON-RPC 2.0 bidirectional stdio transport (`AcpConn`),
 //! non-blocking request/notification demuxing, bounded redacted stderr ring buffer,
 //! and cross-platform process-group / Job Object tree termination.
 
@@ -320,6 +320,8 @@ impl AcpConn {
             }
 
             closed_r.store(true, Ordering::Release);
+            // A v2 prompt can be acknowledged while the turn still awaits its idle notification.
+            *callbacks_r.lock().unwrap() = ActiveTurnCallbacks::default();
             let tail = stderr_r.lock().unwrap().snapshot_redacted();
             let err_msg = if tail.trim().is_empty() {
                 "ACP process closed stdout unexpectedly".to_string()

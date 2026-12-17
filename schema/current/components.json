@@ -104,6 +104,28 @@
       ],
       "type": "string"
     },
+    "AgentAvailableCommand": {
+      "description": "ACP slash command advertised by an agent (via profile probe or `available_commands_update`).",
+      "properties": {
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "input_hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "AgentConfigOption": {
       "description": "ACP-negotiated config option (e.g. `model`, `thought_level`, `mode`).",
       "properties": {
@@ -128,6 +150,12 @@
             "$ref": "#/schemas/AgentConfigOptionValue"
           },
           "type": "array"
+        },
+        "value_type": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -433,6 +461,16 @@
         },
         "available": {
           "type": "boolean"
+        },
+        "available_commands": {
+          "description": "Slash commands the backend reports without creating a session (`None` = not probed or the backend has no side-effect-free way to list commands).",
+          "items": {
+            "$ref": "#/schemas/AgentAvailableCommand"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "available_models": {
           "description": "Models the backend reports without creating a session (`None` = not probed or the backend has no side-effect-free way to list models).",
@@ -1633,6 +1671,12 @@
         },
         {
           "properties": {
+            "available_commands": {
+              "items": {
+                "$ref": "#/schemas/AgentAvailableCommand"
+              },
+              "type": "array"
+            },
             "capabilities": {
               "$ref": "#/schemas/AgentHarnessCapabilities"
             },
@@ -1781,6 +1825,269 @@
             "status",
             "title",
             "tool_call_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Replaces the accumulated turn text when an ACP message corrects streamed deltas.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "text_replaced"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "thought_replaced"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "diff": {
+              "type": "boolean"
+            },
+            "text": {
+              "type": "string"
+            },
+            "tool_call_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "tool_call_content_chunk"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "diff",
+            "text",
+            "tool_call_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "state": {
+              "type": "string"
+            },
+            "stop_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "state_updated"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "exit_code": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "signal": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "terminal_update"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "terminal_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "description": "Independently base64-encoded terminal bytes.",
+              "type": "string"
+            },
+            "replace": {
+              "default": false,
+              "type": "boolean"
+            },
+            "terminal_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "terminal_output_chunk"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "terminal_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "severity": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "notice"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "severity",
+            "title",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "compaction_id": {
+              "type": "string"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "compaction_update"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "compaction_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "compaction_id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "compaction_summary_chunk"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "compaction_id",
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "session_info_updated"
+              ],
+              "type": "string"
+            },
+            "updated_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
             "type"
           ],
           "type": "object"
@@ -1992,6 +2299,27 @@
             }
           },
           "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "commands": {
+              "items": {
+                "$ref": "#/schemas/AgentAvailableCommand"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "available_commands_updated"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "commands",
             "type"
           ],
           "type": "object"

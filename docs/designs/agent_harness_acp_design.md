@@ -758,7 +758,10 @@ ACP session/request_permission
 ### 5.1 `AcpHarness`（通用 ACP Client + 内置 Presets）
 
 #### 5.1.1 通信协议与进程组管理（`acp/codec.rs`）
-- **传输协议**：ACP v1（`protocolVersion: 1`），JSON-RPC 2.0 over 换行分隔 JSON（NDJSON）跑在子进程 `stdin`/`stdout` 上。
+- **传输与协商**：子进程 `stdin`/`stdout` 上的 NDJSON JSON-RPC 2.0。Worker 首发 ACP v2 `initialize`（`info` / `capabilities`），接受 Agent 直接协商为 v1；若旧适配器拒绝版本或参数、初始化超时或断开，销毁该进程，最多再用纯 v1 `initialize`（`clientInfo` / `clientCapabilities`）启动一次。不会因业务请求报错而换版本重放。
+- **v2 会话**：`capabilities.session` 包含基础 `resume`；不调用 `session/load`，默认不请求历史回放。配置从 `configOptions[].configId` 读取，缺失且已声明支持时用 `session/options` 补齐。`session/set_config_option` 在顶层带 `type: "id" | "boolean"`。v2 不声明 `elicitation`，工具审批仍由原有权限代理处理。
+- **v2 回合**：`session/prompt` 携带 `turn_id` 作为 `idempotencyKey`。`messageId` 只确认消息插入；须同时收到该回合的 `state_update(state=idle)` 才结束，二者顺序不限。v1 仍以 `session/prompt` 响应为准。
+- **下行事件**：`state_updated` 是状态快照，`turn_completed` 仍是回合终点。`text_replaced` / `thought_replaced` 替换本回合已累计的正文 / 思考；`tool_call_content_chunk` 按 `tool_call_id` 追加文本或补丁。`terminal_output_chunk.data` 须逐帧解码 base64，`replace=true` 表示先清空该 `terminal_id` 的输出。`notice`、`compaction_update`、`compaction_summary_chunk` 和 `session_info_updated` 均不计入正文。
 - **双向多路复用与无阻塞分发**：单条 `AcpConn` 同时处理三类报文：
   - `method != "" && id.is_some()`：Agent 反向发起的请求（`session/request_permission`、`fs/*`、`terminal/*`），**spawn 独立异步任务**处理并回写响应（绝不在读循环内 `await` 人工审批导致读循环卡死）；
   - `method != "" && id.is_none()`：Agent 通知（核心为 `session/update`），经 `mapper.rs` 归一化、切分/截断后直接写入内存 `TurnEventLog`；

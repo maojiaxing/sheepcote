@@ -215,6 +215,10 @@ pub struct AgentProfileInfo {
     /// has no side-effect-free way to list models).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_models: Option<Vec<AgentModelOption>>,
+    /// Slash commands the backend reports without creating a session (`None` = not probed or the
+    /// backend has no side-effect-free way to list commands).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_commands: Option<Vec<AgentAvailableCommand>>,
     pub capabilities: AgentHarnessCapabilities,
 }
 
@@ -330,6 +334,16 @@ pub struct AgentModeState {
     pub available_modes: Vec<AgentModeOption>,
 }
 
+/// ACP slash command advertised by an agent (via profile probe or `available_commands_update`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentAvailableCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hint: Option<String>,
+}
+
 /// ACP-negotiated config option value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentConfigOptionValue {
@@ -343,6 +357,8 @@ pub struct AgentConfigOptionValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentConfigOption {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<String>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
@@ -675,6 +691,8 @@ pub enum AgentTurnStreamEvent {
         modes: Option<AgentModeState>,
         #[serde(default)]
         config_options: Vec<AgentConfigOption>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        available_commands: Vec<AgentAvailableCommand>,
     },
     TextDelta {
         text: String,
@@ -700,6 +718,64 @@ pub enum AgentTurnStreamEvent {
         truncated: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         original_bytes: Option<u64>,
+    },
+    /// Replaces the accumulated turn text when an ACP message corrects streamed deltas.
+    TextReplaced {
+        text: String,
+    },
+    ThoughtReplaced {
+        text: String,
+    },
+    ToolCallContentChunk {
+        tool_call_id: String,
+        text: String,
+        diff: bool,
+    },
+    StateUpdated {
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
+    },
+    TerminalUpdate {
+        terminal_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<String>,
+    },
+    TerminalOutputChunk {
+        terminal_id: String,
+        /// Independently base64-encoded terminal bytes.
+        data: String,
+        #[serde(default)]
+        replace: bool,
+    },
+    Notice {
+        severity: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    CompactionUpdate {
+        compaction_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    CompactionSummaryChunk {
+        compaction_id: String,
+        text: String,
+    },
+    SessionInfoUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updated_at: Option<String>,
     },
     PlanUpdated {
         entries: Vec<AgentPlanEntry>,
@@ -734,6 +810,9 @@ pub enum AgentTurnStreamEvent {
         modes: Option<AgentModeState>,
         #[serde(default)]
         config_options: Vec<AgentConfigOption>,
+    },
+    AvailableCommandsUpdated {
+        commands: Vec<AgentAvailableCommand>,
     },
     Warning {
         message: String,

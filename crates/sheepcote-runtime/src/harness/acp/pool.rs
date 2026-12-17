@@ -4,7 +4,9 @@
 use crate::harness::acp::codec::AcpConn;
 use crate::harness::acp::mapper::NegotiatedAgentInfo;
 use sha2::{Digest, Sha256};
-use sheepcote_proto::methods::{AgentConfigOption, AgentModeState, AgentModelState, McpServerSpec};
+use sheepcote_proto::methods::{
+    AgentAvailableCommand, AgentConfigOption, AgentModeState, AgentModelState, McpServerSpec,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -95,6 +97,7 @@ pub struct PooledAcpEntry {
     pub models: Option<AgentModelState>,
     pub modes: Option<AgentModeState>,
     pub config_options: Vec<AgentConfigOption>,
+    pub available_commands: Vec<AgentAvailableCommand>,
     pub applied_options: AppliedSessionOptions,
     pub retiring: bool,
     pub last_used: Instant,
@@ -254,6 +257,14 @@ impl AcpPool {
         };
         if let Some(mut dead) = idle {
             dead.cancel_idle_reaper();
+            if dead.agent_info.protocol_version == 2 {
+                if let Some(sid) = dead.loaded_native_session_id {
+                    let close = dead
+                        .conn
+                        .request("session/close", serde_json::json!({"sessionId":sid}));
+                    let _ = tokio::time::timeout(Duration::from_secs(2), close).await;
+                }
+            }
             dead.conn.terminate_and_wait().await;
         }
     }
