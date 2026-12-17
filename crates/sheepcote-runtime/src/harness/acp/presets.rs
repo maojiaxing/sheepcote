@@ -449,13 +449,14 @@ fn is_pe_image(path: &Path) -> bool {
         .is_ok_and(|()| &magic == b"MZ")
 }
 
-/// Probes `--version` with a short timeout (1.5s), returning the first non-empty line.
-///
-/// Return values: `Ok(Some(version))` when the binary answered, `Ok(None)` when it ran but printed
-/// nothing, `Err(reason)` when it could not be executed at all (missing, not a valid image, timeout).
-async fn probe_binary_version(bin_path: &Path) -> Result<Option<String>, String> {
+/// Runs a short read-only CLI probe (`--version`, `--help`) with timeout and no console window.
+async fn run_probe_command(
+    bin_path: &Path,
+    arg: &str,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
     let mut cmd = tokio::process::Command::new(bin_path);
-    cmd.arg("--version")
+    cmd.arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -465,10 +466,18 @@ async fn probe_binary_version(bin_path: &Path) -> Result<Option<String>, String>
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = tokio::time::timeout(Duration::from_millis(1500), cmd.output())
+    tokio::time::timeout(timeout, cmd.output())
         .await
-        .map_err(|_| "`--version` probe timed out".to_string())?
-        .map_err(|e| format!("`--version` probe failed: {e}"))?;
+        .map_err(|_| format!("`{arg}` probe timed out"))?
+        .map_err(|e| format!("`{arg}` probe failed: {e}"))
+}
+
+/// Probes `--version` with a short timeout (1.5s), returning the first non-empty line.
+///
+/// Return values: `Ok(Some(version))` when the binary answered, `Ok(None)` when it ran but printed
+/// nothing, `Err(reason)` when it could not be executed at all (missing, not a valid image, timeout).
+async fn probe_binary_version(bin_path: &Path) -> Result<Option<String>, String> {
+    let output = run_probe_command(bin_path, "--version", Duration::from_millis(1500)).await?;
     let text = if !output.stdout.is_empty() {
         String::from_utf8_lossy(&output.stdout).into_owned()
     } else {
@@ -479,6 +488,65 @@ async fn probe_binary_version(bin_path: &Path) -> Result<Option<String>, String>
         .map(str::trim)
         .find(|l| !l.is_empty())
         .map(|l| l.chars().take(96).collect()))
+}
+
+/// Checks whether `bin_path --help` advertises `flag` (e.g. `pi` with `--acp` extension).
+async fn probe_binary_supports_flag(bin_path: &Path, flag: &str) -> bool {
+    let Ok(output) = run_probe_command(bin_path, "--help", Duration::from_secs(5)).await else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let has_flag = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .split_whitespace()
+            .any(|tok| tok.trim_end_matches(',') == flag)
+    };
+    has_flag(&output.stdout) || has_flag(&output.stderr)
+}
+
+/// Resolves an executable binary + launch args + version for a known preset.
+///
+/// For `pi`, falls back to `pi --mode rpc --acp` when `pi-acp` is absent or unexecutable and
+/// `pi --help` advertises `--acp` (e.g. bundled via `pi-tachikoma`).
+async fn probe_preset_binary(
+    preset: &KnownAcpPreset,
+    env_path: Option<&str>,
+    extra_dirs: &[PathBuf],
+) -> Option<(PathBuf, Vec<String>, Option<String>)> {
+    if let Some(bin_path) = resolve_binary_in_path_with_extras(preset.binary, env_path, extra_dirs)
+    {
+        match probe_binary_version(&bin_path).await {
+            Ok(version) => return Some((bin_path, Vec::new(), version)),
+            Err(reason) => {
+                // An unspawnable binary must not be registered as healthy: that turns a resolution
+                // bug into a late `os error 193` at turn start.
+                tracing::warn!(
+                    preset = preset.preset,
+                    binary = %bin_path.display(),
+                    reason,
+                    "skipping auto-discovered agent: binary is not executable"
+                );
+            }
+        }
+    }
+
+    if preset.preset == "pi" {
+        if let Some(pi_path) = resolve_binary_in_path_with_extras("pi", env_path, extra_dirs) {
+            if let Ok(version) = probe_binary_version(&pi_path).await {
+                if probe_binary_supports_flag(&pi_path, "--acp").await {
+                    return Some((
+                        pi_path,
+                        vec!["--mode".to_string(), "rpc".to_string(), "--acp".to_string()],
+                        version,
+                    ));
+                }
+            }
+        }
+    }
+
+    None
 }
 
 /// Scans `PATH` + `extra_dirs` for installed ACP-compatible agents not already in `configured_ids`.
@@ -493,24 +561,10 @@ pub async fn discover_acp_profiles(
         if configured_ids.contains(preset.preset) {
             continue;
         }
-        let Some(bin_path) =
-            resolve_binary_in_path_with_extras(preset.binary, env_path, extra_dirs)
+        let Some((bin_path, args, version)) =
+            probe_preset_binary(preset, env_path, extra_dirs).await
         else {
             continue;
-        };
-        // An unspawnable binary must not be registered as healthy: that turns a resolution bug into
-        // a late `os error 193` at turn start. Log it and report the profile as unavailable.
-        let (version, available) = match probe_binary_version(&bin_path).await {
-            Ok(version) => (version, true),
-            Err(reason) => {
-                tracing::warn!(
-                    preset = preset.preset,
-                    binary = %bin_path.display(),
-                    reason,
-                    "skipping auto-discovered agent: binary is not executable"
-                );
-                continue;
-            }
         };
         let auth_status = probe_preset_auth_status(Some(preset.preset));
         let bin_str = bin_path.to_string_lossy().into_owned();
@@ -525,6 +579,7 @@ pub async fn discover_acp_profiles(
             kind: "acp".to_string(),
             preset: Some(preset.preset.to_string()),
             binary: Some(bin_str.clone()),
+            args,
             max_access: AgentAccessLevel::Workspace,
             ..Default::default()
         };
@@ -539,7 +594,7 @@ pub async fn discover_acp_profiles(
             max_access: AgentAccessLevel::Workspace,
             default_model: None,
             mcp_refs: Vec::new(),
-            available,
+            available: true,
             version,
             available_models,
             capabilities: AgentHarnessCapabilities {
@@ -666,5 +721,92 @@ mod tests {
             Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
             None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_falls_back_to_pi_with_acp_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_pi = bin_dir.join("pi");
+        std::fs::write(
+            &fake_pi,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '1.10.0'; elif [ \"$1\" = \"--help\" ]; then echo '  --acp  Serve ACP on stdio (requires --mode rpc)'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let found =
+            discover_acp_profiles(&HashSet::new(), Some(""), std::slice::from_ref(&bin_dir)).await;
+        let (_, cfg, info) = found
+            .iter()
+            .find(|(id, _, _)| id == "pi")
+            .expect("pi with --acp should be discovered");
+        assert_eq!(info.version.as_deref(), Some("1.10.0"));
+        assert_eq!(cfg.args, vec!["--mode", "rpc", "--acp"]);
+
+        let resolved = resolve_acp_command(cfg, None, &[], AgentAccessLevel::Workspace);
+        assert_eq!(resolved.args, vec!["--mode", "rpc", "--acp"]);
+        assert_eq!(resolved.model_strategy, AgentModelStrategy::AcpConfigOption);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_skips_pi_without_acp_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_pi = bin_dir.join("pi");
+        std::fs::write(
+            &fake_pi,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '1.10.0'; elif [ \"$1\" = \"--help\" ]; then echo 'Usage: pi [options]'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let found =
+            discover_acp_profiles(&HashSet::new(), Some(""), std::slice::from_ref(&bin_dir)).await;
+        assert!(
+            !found.iter().any(|(id, _, _)| id == "pi"),
+            "pi without --acp flag must not be discovered as ACP agent"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_prefers_pi_acp_over_pi_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_pi_acp = bin_dir.join("pi-acp");
+        std::fs::write(&fake_pi_acp, "#!/bin/sh\necho 'pi-acp 0.0.37'\n").unwrap();
+        std::fs::set_permissions(&fake_pi_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_pi = bin_dir.join("pi");
+        std::fs::write(
+            &fake_pi,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '1.10.0'; elif [ \"$1\" = \"--help\" ]; then echo '  --acp  Serve ACP on stdio'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let found =
+            discover_acp_profiles(&HashSet::new(), Some(""), std::slice::from_ref(&bin_dir)).await;
+        let (_, cfg, info) = found
+            .iter()
+            .find(|(id, _, _)| id == "pi")
+            .expect("pi should be discovered");
+        assert_eq!(info.version.as_deref(), Some("pi-acp 0.0.37"));
+        assert!(cfg.args.is_empty());
     }
 }
