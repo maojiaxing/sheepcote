@@ -4,15 +4,16 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
 use sheepcote_core::config::{BootstrapPrincipal, CloudConfig, CloudRole, WorkerConfig};
-use sheepcote_core::holder_ipc::{
-    HolderActiveTerminal, HolderErrorPayload, HolderFrame, HolderIpcCodec, HOLDER_PROTOCOL_VERSION,
-};
-use sheepcote_core::local_ipc::{LocalEndpointKind, LocalIpcListener};
+use sheepcote_core::local_transport::{LocalEndpointKind, LocalListener};
 use sheepcote_core::ports::{
     Authenticator, CallContext, ConfigReloader, EventStreamSource, HealthMetricsSource,
     InMemoryTransport, PrincipalRecord, RpcDispatcher, SessionAcceptor, SessionTransport,
     TransportDialer, TransportKind,
 };
+use sheepcote_holder::protocol::{
+    HolderActiveTerminal, HolderCodec, HolderErrorPayload, HolderFrame, HOLDER_PROTOCOL_VERSION,
+};
+use sheepcote_holder::HolderClient;
 use sheepcote_proto::frame::{ClosePayload, FocusState, Frame, FrameKind};
 use sheepcote_proto::methods::{
     AgentPresence, EventPayload, EventScope, FeatureFlag, InboxState, NamespaceAccess,
@@ -21,9 +22,8 @@ use sheepcote_proto::methods::{
 use sheepcote_proto::rpc::{ErrorKind, RpcId, RpcRequest, RpcResponse};
 use sheepcote_runtime::{
     await_stream_barrier, classify_method, spawn_framed_session, AuditLogger, CloudPolicyEngine,
-    CloudRuntime, ConcurrencyTier, HolderClient, OutboundScheduler, SessionConfig, SessionHandle,
-    SessionHandler, SessionRegistry, SnapshotMode, VtActorHandle, WorkerLocalSandbox,
-    WorkerRuntime,
+    CloudRuntime, ConcurrencyTier, OutboundScheduler, SessionConfig, SessionHandle, SessionHandler,
+    SessionRegistry, SnapshotMode, VtActorHandle, WorkerLocalSandbox, WorkerRuntime,
 };
 use sheepcote_storage::sha256_hex;
 use std::collections::{BTreeMap, HashMap};
@@ -117,7 +117,7 @@ impl MockHolderServer {
             resizes: Arc::new(Mutex::new(Vec::new())),
             echo_writes: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
-        let listener = LocalIpcListener::bind(state_dir, LocalEndpointKind::Holder).unwrap();
+        let listener = LocalListener::bind(state_dir, LocalEndpointKind::Holder).unwrap();
         let srv_c = srv.clone();
         tokio::spawn(async move {
             let mut next_pid = 9000u32;
@@ -125,8 +125,8 @@ impl MockHolderServer {
                 let srv_conn = srv_c.clone();
                 tokio::spawn(async move {
                     let (r, w) = tokio::io::split(stream);
-                    let mut reader = FramedRead::new(r, HolderIpcCodec);
-                    let mut writer = FramedWrite::new(w, HolderIpcCodec);
+                    let mut reader = FramedRead::new(r, HolderCodec);
+                    let mut writer = FramedWrite::new(w, HolderCodec);
                     let Some(Ok(HolderFrame::Hello { protocol_version })) = reader.next().await
                     else {
                         return;
@@ -842,7 +842,7 @@ async fn comprehensive_cloud_worker_relay_terminal_fs_inbox_store_security_audit
     // WorkerRuntime direct status/reload & `--via` event subscription
     let w_status = via_worker
         .dispatch(
-            &CallContext::new(PrincipalRecord::local_admin(), TransportKind::LocalIpc, 1),
+            &CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 1),
             RpcRequest::new(RpcId::Number(1), "system.status", json!({})),
         )
         .await;
@@ -1546,7 +1546,7 @@ async fn deep_branch_coverage_pass2() {
     let u1_rec = cloud.storage.get_principal("u1").unwrap();
     let u2_rec = cloud.storage.get_principal("u2").unwrap();
 
-    let (ha, ca) = InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 128);
+    let (ha, ca) = InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 128);
     cloud.accept_session(adm_rec.clone(), ha).await;
     let adm = spawn_framed_session(
         adm_rec.clone(),
@@ -1562,7 +1562,7 @@ async fn deep_branch_coverage_pass2() {
         },
     );
 
-    let (hu1, cu1) = InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 128);
+    let (hu1, cu1) = InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 128);
     cloud.accept_session(u1_rec.clone(), hu1).await;
     let u1 = spawn_framed_session(
         u1_rec.clone(),
@@ -1576,7 +1576,7 @@ async fn deep_branch_coverage_pass2() {
         },
     );
 
-    let (hu2, cu2) = InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 128);
+    let (hu2, cu2) = InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 128);
     cloud.accept_session(u2_rec.clone(), hu2).await;
     let u2 = spawn_framed_session(
         u2_rec.clone(),
@@ -2413,7 +2413,7 @@ async fn deep_branch_coverage_pass3() {
     // Also attach "local" worker pointing to same work_root + test Cloud sessions
     cloud.attach_local_worker(rev_worker.clone());
 
-    let (ha, ca) = InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 128);
+    let (ha, ca) = InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 128);
     cloud.accept_session(adm_rec.clone(), ha).await;
     let adm = spawn_framed_session(
         adm_rec.clone(),
@@ -2427,7 +2427,7 @@ async fn deep_branch_coverage_pass3() {
         },
     );
 
-    let (hu1, cu1) = InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 128);
+    let (hu1, cu1) = InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 128);
     cloud.accept_session(u1_rec.clone(), hu1).await;
     let u1 = spawn_framed_session(
         u1_rec.clone(),
@@ -2441,7 +2441,7 @@ async fn deep_branch_coverage_pass3() {
         },
     );
 
-    let (hu2, cu2) = InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 128);
+    let (hu2, cu2) = InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 128);
     cloud.accept_session(u2_rec.clone(), hu2).await;
     let u2 = spawn_framed_session(
         u2_rec.clone(),

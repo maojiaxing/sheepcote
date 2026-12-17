@@ -1,10 +1,10 @@
 //! `sheepcote principal add/rotate/revoke/list` and `sheepcote token create`.
 //!
-//! Defaults to online calls over `LocalIpc` (`system.principal_*` / `system.token_create`).
+//! Defaults to online calls over `LocalTransport` (`system.principal_*` / `system.token_create`).
 //! Direct offline `redb` writes require explicit `--offline --db-path <file>`.
 
 use crate::cli::config::load_config;
-use crate::cli::connect::call_local_ipc_once;
+use crate::cli::connect::call_local_once;
 use anyhow::{anyhow, Result};
 use clap::{Args, Subcommand};
 use serde_json::json;
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Args)]
 pub struct PrincipalArgs {
-    /// Override Cloud state directory for online LocalIpc calls
+    /// Override Cloud state directory for online LocalTransport calls
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
     /// Explicitly operate offline on a stopped Cloud database (requires `--db-path`)
@@ -67,7 +67,7 @@ pub enum PrincipalAction {
 
 #[derive(Debug, Args)]
 pub struct TokenArgs {
-    /// Override Cloud state directory for online LocalIpc calls
+    /// Override Cloud state directory for online LocalTransport calls
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
 
@@ -129,7 +129,7 @@ pub async fn run_principal(config_path: Option<&Path>, args: PrincipalArgs) -> R
                 allowed_machines: machines,
                 allowed_agent_profiles: None,
             };
-            call_local_ipc_once(
+            call_local_once(
                 &state_dir,
                 "system.principal_upsert",
                 json!({ "record": record, "token_mode": parse_token_mode(&token_mode)? }),
@@ -139,7 +139,7 @@ pub async fn run_principal(config_path: Option<&Path>, args: PrincipalArgs) -> R
         PrincipalAction::Rotate { id, token_mode } => {
             // Fetch existing principal via list, then upsert with requested token_mode
             let list_resp =
-                call_local_ipc_once(&state_dir, "system.principal_list", json!({ "limit": 200 }))
+                call_local_once(&state_dir, "system.principal_list", json!({ "limit": 200 }))
                     .await?;
             let items: Vec<PrincipalRecord> = list_resp
                 .result
@@ -151,7 +151,7 @@ pub async fn run_principal(config_path: Option<&Path>, args: PrincipalArgs) -> R
                 .find(|p| p.id == id)
                 .ok_or_else(|| anyhow!("principal `{id}` not found"))?;
             rec.token_hashes.clear();
-            call_local_ipc_once(
+            call_local_once(
                 &state_dir,
                 "system.principal_upsert",
                 json!({ "record": rec, "token_mode": parse_token_mode(&token_mode)? }),
@@ -159,7 +159,7 @@ pub async fn run_principal(config_path: Option<&Path>, args: PrincipalArgs) -> R
             .await?
         }
         PrincipalAction::Revoke { id } => {
-            call_local_ipc_once(
+            call_local_once(
                 &state_dir,
                 "system.principal_revoke",
                 json!({ "principal_id": id }),
@@ -167,7 +167,7 @@ pub async fn run_principal(config_path: Option<&Path>, args: PrincipalArgs) -> R
             .await?
         }
         PrincipalAction::List => {
-            call_local_ipc_once(&state_dir, "system.principal_list", json!({})).await?
+            call_local_once(&state_dir, "system.principal_list", json!({})).await?
         }
     };
 
@@ -282,7 +282,7 @@ pub async fn run_token(config_path: Option<&Path>, args: TokenArgs) -> Result<()
             ttl,
         } => {
             let ttl_seconds = parse_duration_seconds(&ttl)?;
-            let resp = call_local_ipc_once(
+            let resp = call_local_once(
                 &state_dir,
                 "system.token_create",
                 json!({

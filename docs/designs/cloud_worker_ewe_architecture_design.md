@@ -114,7 +114,7 @@
 ## 4. Worker（Edge 执行面）详细设计
 
 ### 4.1 嵌入 `ewe` 的方式（含 Holder 保活与稳定设备 ID）
-- **进程内通信**：`ewe` 构造 `Arc<WorkerRuntime>`，通过 `InMemoryTransport::pair(TransportKind::LocalIpc, ...)` 与 `ewe-bridges` 建连，走**完全标准的 OpenRPC + 帧化二进制流协议**。
+- **进程内通信**：`ewe` 构造 `Arc<WorkerRuntime>`，通过 `InMemoryTransport::pair(TransportKind::Local, ...)` 与 `ewe-bridges` 建连，走**完全标准的 OpenRPC + 帧化二进制流协议**。
 - **`sheepcote-holder` 拉起方案（关键）**：现有 `HolderClient::spawn_detached_holder()` 默认执行 `std::env::current_exe() holder --state-dir ...`。当 Worker 内嵌在 `ewe` 中时，`current_exe()` 是 `ewe` 而非 `sheepcote`：
   - **推荐方案（零额外二进制分发）**：在 `ewe` 入口最前面（初始化 NSH/GUI/Web 之前）增加隐藏快速路径子命令 `ewe --internal-holder --state-dir <dir>`，直接调用 `sheepcote_holder::run_holder(...)`；向 `WorkerRuntime::new()` 传入现有的 `custom_holder_spawner` 回调以 detached 方式拉起自身该子命令。
   - 这样既保证 `ewe` 关闭/重启/崩溃时 PTY 不中断，又无需在桌面安装包中额外维护第二个可执行文件。
@@ -227,7 +227,7 @@ pub struct MachineRegisterTunnelParams {
 - **异步排队类（`inbox.send`）**：直接扩展现有 `AgentTarget::Selector`（增加 `os`、`agent_profile`、`machine_labels` 过滤条件），复用既有 `Inbox` 持久化队列与 Worker `InboxBridge` 上线自动拉取机制，不另建第二套任务队列。
 
 ### 5.5 安全收紧与存储演进
-- **Cloud 安全默认**：默认关闭 `--via`、关闭 `LocalIpc` 隐式 `local_admin`、启用外网 WSS 心跳保活（15s）与按用户连接/带宽限流。
+- **Cloud 安全默认**：默认关闭 `--via`、关闭 `LocalTransport` 隐式 `local_admin`、启用外网 WSS 心跳保活（15s）与按用户连接/带宽限流。
 - **存储演进（两步走）**：
   - **阶段 A（个人云 / 小团队单实例）**：继续使用单节点 `redb` + 本地 `blobs/` + 反向代理 HTTPS/WSS，无需引入外部数据库。
   - **阶段 B（公有云多副本 HA）**：将 `StorageHandle` 与 `BlobManager` 抽为 trait（Postgres + S3/R2），并在 `CloudRelay` 前增加跨实例隧道路由层。

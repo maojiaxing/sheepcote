@@ -1,24 +1,24 @@
 //! `herdr-core` compatible local Unix Socket / Windows Named Pipe server listener.
 //!
-//! Reuses `sheepcote_core::local_ipc::LocalIpcListener` (`0o700` dir, `0o600` socket,
+//! Reuses `sheepcote_core::local_transport::LocalListener` (`0o700` dir, `0o600` socket,
 //! stale socket probe on Unix; current-user SID DACL + `reject_remote_clients` on Windows).
 
 use crate::herdr::handshake::handle_herdr_connection;
 use crate::herdr::HerdrConfig;
 use anyhow::{Context, Result};
-use sheepcote_core::local_ipc::LocalIpcListener;
+use sheepcote_core::local_transport::LocalListener;
 use sheepcote_core::ports::{RpcDispatcher, SessionAcceptor};
 use std::path::Path;
 use std::sync::Arc;
 
-fn bind_herdr_listener(path: &Path) -> std::io::Result<LocalIpcListener> {
+fn bind_herdr_listener(path: &Path) -> std::io::Result<LocalListener> {
     #[cfg(unix)]
     {
-        LocalIpcListener::bind_path(path.to_path_buf())
+        LocalListener::bind_path(path.to_path_buf())
     }
     #[cfg(windows)]
     {
-        LocalIpcListener::bind_name(path.to_string_lossy().to_string())
+        LocalListener::bind_name(path.to_string_lossy().to_string())
     }
 }
 

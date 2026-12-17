@@ -2,18 +2,18 @@
 //! and Plain NDJSON `rpc.discover` helper (`sheepcote herdr-schema`).
 
 use anyhow::{anyhow, Context, Result};
-use sheepcote_core::local_ipc::LocalIpcStream;
+use sheepcote_core::local_transport::LocalStream;
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-async fn connect_herdr_endpoint(socket_path: &Path) -> std::io::Result<LocalIpcStream> {
+async fn connect_herdr_endpoint(socket_path: &Path) -> std::io::Result<LocalStream> {
     #[cfg(unix)]
     {
-        LocalIpcStream::connect_path(socket_path).await
+        LocalStream::connect_path(socket_path).await
     }
     #[cfg(windows)]
     {
-        LocalIpcStream::connect_name(&socket_path.to_string_lossy()).await
+        LocalStream::connect_name(&socket_path.to_string_lossy()).await
     }
 }
 

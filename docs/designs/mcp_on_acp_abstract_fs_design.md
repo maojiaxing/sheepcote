@@ -6,8 +6,8 @@
 **核心受影响模块**：
 - `crates/sheepcote-proto/src/{methods/{filesystem.rs,agent.rs,system.rs,machine.rs,terminal.rs},openrpc.rs,frame.rs}`
 - 新增 `crates/sheepcote-fs/`（独立 crate：`AbstractFileSystem`、`LocalPathJailFs`、`AbstractExecutor`、`LocalProcessExecutor`、`FsMountTable`、`ClientWorkspaceHandler`、`diff`，避免污染 `sheepcote-holder` 与循环依赖）
-- `crates/sheepcote-core/src/{config.rs,local_ipc/}`
-- `crates/sheepcote-transport/src/lib.rs`（`LocalIpc` Plain→Framed 升级保留 `FeatureFlag`）
+- `crates/sheepcote-core/src/{config.rs,local_transport/}`
+- `crates/sheepcote-transport/src/lib.rs`（`LocalTransport` Plain→Framed 升级保留 `FeatureFlag`）
 - `crates/sheepcote-runtime/src/{security.rs,scheduler.rs,session.rs,services/{system.rs,filesystem.rs,terminal.rs,agent.rs,router.rs},harness/{mod.rs,manager.rs,permission.rs,acp/{codec.rs,mod.rs,pool.rs,mapper.rs},mcp/}}`
 - `src/{main.rs,cli/mcp_bridge.rs}`
 
@@ -22,7 +22,7 @@
 当前 `sheepcote` 已经完成基于 ACP 的托管 Agent 执行层与基础 MCP 静态配置下发（Hub `store` 的 `system:mcp/*` + Worker `profile.mcp_refs` → ACP `session/new|load|resume|fork` 的 `mcpServers`）。但在核心业务场景——**“允许远程 Worker 上的 ACP Agent 安全读写本地客户端（或其他机器）上的文件”**——上存在四个结构性缺口：
 
 1. **ACP 原生 `fs/*` 能力不足且路径语义冲突**：ACP 原生仅定义 `fs/read_text_file` 与 `fs/write_text_file`，缺少 `list`/`glob`、`search`/`grep`、`patch`/`edit`、`stat`；单机路径空间易与远程 Agent 的 `cwd` 冲突；且主流 ACP Agent 默认优先使用自身内置本地工具。
-2. **原生 `mcpCapabilities.acp` 生态尚未普及**：包括实机标杆 `@razorbackdb/pi-acp@0.0.36` 在内的大多数 ACP Agent 仍不支持 `type: "acp"`，仅支持标准 `stdio`（及部分 `http`）`mcpServers`。需要统一的 MCP-on-ACP 代理层与零端口 `Stdio ↔ LocalIpc` 降级桥接。
+2. **原生 `mcpCapabilities.acp` 生态尚未普及**：包括实机标杆 `@razorbackdb/pi-acp@0.0.36` 在内的大多数 ACP Agent 仍不支持 `type: "acp"`，仅支持标准 `stdio`（及部分 `http`）`mcpServers`。需要统一的 MCP-on-ACP 代理层与零端口 `Stdio ↔ LocalTransport` 降级桥接。
 3. **现有 `filesystem.*` 缺少探索与并发保护原语**：[`crates/sheepcote-proto/src/methods/filesystem.rs`](../../crates/sheepcote-proto/src/methods/filesystem.rs) 仅有 `read`/`write`/`edit`/`upload`/`download`，缺少目录列举（`list`）、目标端本地搜索（`search`）、元信息（`stat`）以及防静默覆盖的 `expected_sha256` 乐观锁（CAS）。
 4. **本地客户端存在两种部署形态**：用户本机可能运行了常驻 `sheepcote core` Worker（有 `machine_id`），也可能只是临时运行的纯轻量客户端（CLI / IDE 插件 / Desktop App，仅有连向 Hub 的 Framed 会话）。两者必须共享同一套文件系统语义、沙箱实现与上层 Agent 体验。
 
@@ -31,7 +31,7 @@
 - **G1 — `AbstractFileSystem` 统一抽象（借鉴 Hermes Agent `FileOperations`）**：在独立 crate `sheepcote-fs` 中提炼 `AbstractFileSystem` Trait、结构化结果（行/字节分页、二进制探测、`sha256` CAS、统一 Diff）与 `LocalPathJailFs` 本地沙箱实现，供 Worker `FilesystemService` 与轻量客户端共用，同时保持 `sheepcote-core` / `sheepcote-holder` 极简无膨胀。
 - **G2 — MCP-on-ACP 双下沉通道**：在 Worker 内引入 `McpFsServer`（将 `AbstractFileSystem` 暴露为标准 MCP Tools），按 `agentCapabilities.mcpCapabilities.acp` 自动路由至：
   - **路径 A（原生）**：复用 `AcpConn` 反向 RPC `mcp/message`（零子进程、零端口）；
-  - **路径 B（兼容降级，Phase 2 标杆）**：当 Agent 不支持 `mcpCapabilities.acp`（如 `@razorbackdb/pi-acp@0.0.36`）时，自动注入极轻量的 `sheepcote mcp-bridge`（`Stdio ↔ LocalIpc` 转发器），零本地监听端口，开箱即用。
+  - **路径 B（兼容降级，Phase 2 标杆）**：当 Agent 不支持 `mcpCapabilities.acp`（如 `@razorbackdb/pi-acp@0.0.36`）时，自动注入极轻量的 `sheepcote mcp-bridge`（`Stdio ↔ LocalTransport` 转发器），零本地监听端口，开箱即用。
 - **G3 — 统一支持「本地跑 Worker（`Machine` 挂载）」与「不跑 Worker（`Client` 挂载）」**：对远程 Agent、Worker `McpFsServer` 与审批流完全透明；形态 A 走专用内部 `filesystem._worker_fs_op`（直通目标机 `LocalPathJailFs`，零 DTO 翻译损耗且不扩大普通 `member` 删除权限面），形态 B 走客户端 Ch 0 反向 RPC `client.fs_op`。
 - **G4 — 纵深防御与一致性保障**：默认零挂载、会话级显式只读/读写声明、Hub 侧防困惑代理人（Confused Deputy）多维鉴权、目标端以 `jail_root` 为锚点的零信任 `LocalPathJailFs` + 统一大小写不敏感 `deny_globs`、`expected_sha256` CAS 原子防覆盖、`PermissionPrompt` 强类型来源隔离 + 零 RTT 预览 Diff 审批。
 - **G5 — OpenRPC 零破坏性演进与 8 大命名空间整洁**：继续保持现有 8 个公开命名空间（`filesystem.*` + `agent.*` 增量扩展），`schema_is_backward_compatible` 与 `herdr` 兼容层 100% 零破坏、无需 `redb` Schema 迁移。
@@ -60,7 +60,7 @@ flowchart TB
         Agent["ACP Agent 进程\n(@razorbackdb/pi-acp@0.0.36 / gemini / ...)"]
         subgraph TransportAdapter["MCP-on-ACP 双下沉适配层"]
             NativeAcp["路径 A: 原生 ACP\nAcpConn 常驻 mcp/message"]
-            StdioBridge["路径 B: 兼容降级 (标杆)\nsheepcote mcp-bridge\n(Stdio <-> LocalIpc + Token)"]
+            StdioBridge["路径 B: 兼容降级 (标杆)\nsheepcote mcp-bridge\n(Stdio <-> LocalTransport + Token)"]
         end
         McpFs["McpFsServer (SessionFsState)\n(Tools: fs_mounts/stat/list/search\n read/write/patch/delete)"]
         Perm["CompositePermissionBroker\n(强类型 PermissionSource 隔离\n + 零 RTT 预览 Diff)"]
@@ -123,7 +123,7 @@ flowchart TB
 ```text
 sheepcote-proto (纯线缆 DTO + OpenRPC Schema，含 FsOpRequest / FsOpResult / AgentFsMountSpec)
        ▲
-       ├── sheepcote-core (配置 + 轻量 LocalIpc + 端口 trait，继续供 sheepcote-holder 轻量依赖)
+       ├── sheepcote-core (配置 + 轻量 LocalTransport + 端口 trait，继续供 sheepcote-holder 轻量依赖)
        ├── sheepcote-fs   (新增 crate: AbstractFileSystem + LocalPathJailFs + FsMountTable + diff + ClientFsMountHandler; 依赖 regex/globset/sha2/base64/dunce/tokio)
        └── sheepcote-runtime (依赖 sheepcote-proto + sheepcote-core + sheepcote-fs + subtle)
 ```
@@ -136,8 +136,8 @@ sheepcote-proto (纯线缆 DTO + OpenRPC Schema，含 FsOpRequest / FsOpResult /
 | `crates/sheepcote-proto/src/methods/system.rs` | `FeatureFlag` 新增 `ClientFsMount`（同步更新 `json_schema` 描述与 `schema_guard.rs`） |
 | `crates/sheepcote-proto/src/openrpc.rs` | 注册 `filesystem.{stat,list,search}` 与 `agent.mount_bind`；更新 `schema/current/` |
 | `crates/sheepcote-fs/`（新增 crate） | `lib.rs`（`AbstractFileSystem` Trait）、`mount.rs`（`FsMountTable` / `normalize_rel_path`）、`local_jail.rs`（`LocalPathJailFs` + Windows/Unix 完整沙箱 + 默认 `deny_globs`）、`diff.rs`（有界 Unified Diff）、`client_handler.rs`（`ClientFsMountHandler`） |
-| `crates/sheepcote-core/src/{config.rs,local_ipc/}` | `HubConfig` 新增 `agent_fs_op_timeout_s`；`WorkerConfig` 新增 `agent_fs_op_timeout_s`、`agent_fs_max_concurrent_ops`、`agent_fs_max_total_in_flight`、`agent_fs_max_inline_bytes`；`AgentProfileConfig` 新增 `allow_fs_mounts`、`allow_client_fs_mounts: Option<bool>`、`allow_policy_client_writes`；`local_ipc` 新增跨平台 `bind_endpoint`/`connect_endpoint` |
-| `crates/sheepcote-transport/src/lib.rs` | `handle_local_ipc_connection` Plain→Framed 升级将 `HelloResult.features` 传入 `FramedStreamTransport::with_initial_features` |
+| `crates/sheepcote-core/src/{config.rs,local_transport/}` | `HubConfig` 新增 `agent_fs_op_timeout_s`；`WorkerConfig` 新增 `agent_fs_op_timeout_s`、`agent_fs_max_concurrent_ops`、`agent_fs_max_total_in_flight`、`agent_fs_max_inline_bytes`；`AgentProfileConfig` 新增 `allow_fs_mounts`、`allow_client_fs_mounts: Option<bool>`、`allow_policy_client_writes`；`local_transport` 新增跨平台 `bind_endpoint`/`connect_endpoint` |
+| `crates/sheepcote-transport/src/lib.rs` | `handle_local_connection` Plain→Framed 升级将 `HelloResult.features` 传入 `FramedStreamTransport::with_initial_features` |
 | `crates/sheepcote-runtime/src/{scheduler.rs,session.rs}` | `OutboundScheduler` 拆分小控制帧（Tier 0）与大块 Ch 0 帧（Tier 1）；`classify_method` 将 `filesystem.{list,search}`、`agent._hub_fs_op`、`filesystem._worker_fs_op`、`client.fs_op` 归入 `LongWait`；`SessionHandle::call_rpc` 增加超限拦截与 RAII `pending_rpcs` 清理；新增 `SessionRegistry::get(conn_id)` |
 | `crates/sheepcote-runtime/src/{security.rs,services/{system.rs,filesystem.rs,agent.rs,router.rs}}` | `services/system.rs` 支持 `FeatureFlag::ClientFsMount`；`security.rs` 在 `is_admin()` 前硬拒 `agent._hub_*`、`filesystem._worker_*`、`client.*`；`services/filesystem.rs` 委托 `LocalPathJailFs` 并新增 `stat`/`list`/`search` 及内部 `worker_fs_op`；`router.rs` 实现 `FsMountRouter`、`ClientMountRegistry`、前置隧道拦截、预注册 `turn_id`、`local-admin` 特判与动态 `HubSessionProvider` |
 | `crates/sheepcote-runtime/src/harness/` | `PermissionPrompt` 新增 `source` 与 `diff`、`decide_interactive` 修复并发翻抖；`AcpConn` 拆分 `persistent_{request,notification}` 与 `turn_{request,notification}` 并支持 `add_redacted_secret`；`PooledAcpEntry` 持有 `McpBridgeHost`；`HarnessManager` 持有 `SessionFsState`；`Harness::fork_session` 透传 `HostBridges` 与 `fs_mounts`；新增 `harness/mcp/` |
@@ -458,7 +458,7 @@ pub trait AbstractFileSystem: Send + Sync {
    - `AgentProfileInfo` 追加 `#[serde(default)] pub allow_fs_mounts: bool` 与 `#[serde(default)] pub allow_client_fs_mounts: bool`（供客户端提前发现与 Hub 前置拦截）；
    - `AgentHarnessCapabilities` 追加 `#[serde(default)] pub supports_acp_mcp: bool` 与 `#[serde(default)] pub supports_sse_mcp: bool`（同时去掉 `NegotiatedAgentInfo` 中重复的 `supports_sse_mcp`）；
    - `AgentTurnStreamEvent::PermissionRequested` 追加 `#[serde(default, skip_serializing_if = "Option::is_none")] pub diff: Option<String>`（限 `<= 12 KiB`）；
-   - `FeatureFlag`（`methods/system.rs`）新增 `ClientFsMount`，并在 `services/system.rs:35` `handle_hello` 加入支持列表，同时修复 `transport/src/lib.rs` `LocalIpc` Plain→Framed 升级丢失协商 `features` 的缺陷。
+   - `FeatureFlag`（`methods/system.rs`）新增 `ClientFsMount`，并在 `services/system.rs:35` `handle_hello` 加入支持列表，同时修复 `transport/src/lib.rs` `LocalTransport` Plain→Framed 升级丢失协商 `features` 的缺陷。
 3. **新增 1 个公开方法 `agent.mount_bind`**（**仅 Framed**，`Immediate`，加入 `router.rs:569` 非 Framed 拦截表）：
    ```rust
    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -549,7 +549,7 @@ pub trait AbstractFileSystem: Send + Sync {
      - `active_turn: RwLock<Option<ActiveTurnContext>>`（`{ turn_id, effective_access, permissions, cancel }`，Turn 启动安装、结束清空）
      - `op_sem: Arc<Semaphore>`（每会话并发上限，默认 `8`）
    - **`McpBridgeHost`（归属 `PooledAcpEntry`，1:1 绑定该 ACP 进程生命周期）**：
-     - 持有 `LocalIpcListener` accept 任务 `AbortHandle`、短路径 socket 文件路径与一次性 256-bit `bridge_token`；
+     - 持有 `LocalListener` accept 任务 `AbortHandle`、短路径 socket 文件路径与一次性 256-bit `bridge_token`；
      - **满足 `@razorbackdb/pi-acp@0.0.36` 的 `session/resume` 严格相等校验**：同一 `PooledAcpEntry` 存活期内，endpoint 与 `bridge_token` 固定不变；
      - RAII `Drop` 时自动 `abort` accept 任务并删除 `.sock` 文件（涵盖 `reap_if_idle`、taint、`retire`、`close_session`、`force_kill_all_sync`）。
 2. **`Harness::fork_session` 透传 `HostBridges` 与 `fs_mounts`**：
@@ -559,15 +559,15 @@ pub trait AbstractFileSystem: Send + Sync {
    - `WorkerRuntime` 维护 `active_hub_session: Arc<RwLock<Option<SessionHandle>>>`（反向隧道建连/重连与每次 `--via` 入站 `agent._worker_*` 均刷新为最新健康 `SessionHandle`）；
    - `RemoteHubFsBackend` 持有该动态 Provider，绝不在 Turn 1 拍死静态 `SessionHandle` 克隆。
 
-### 5.3 双下沉适配层（ADR-5 定稿：原生 `mcp/message` + `LocalIpc` Stdio Bridge）
+### 5.3 双下沉适配层（ADR-5 定稿：原生 `mcp/message` + `LocalTransport` Stdio Bridge）
 
 - **保留虚拟 Server 名称 `"sheepcote_fs"`**：`validate_and_resolve_context` 拒绝用户在 `mcp_refs`/`mcp_servers` 中声明同名 `"sheepcote_fs"`。
 - **路径 A（原生 `mcp-over-acp`，当 `cap_enabled(agentCapabilities.mcpCapabilities.acp)` 为真）**：
   - `initialize` 宣告 `clientCapabilities.mcp.acp = true`；
   - `mcpServers` 注入 `{ "type": "acp", "name": "sheepcote_fs", "serverId": "sheepcote_fs" }`；
   - `AcpConn` 常驻 Handler 拦截 `mcp/message`（若返回 `Ok(None)` 对应通知则回复 `{}`），并向下兼容 `mcp/connect`/`mcp/disconnect`。
-- **路径 B（兼容降级：`sheepcote mcp-bridge` over `LocalIpc`，适配 `@razorbackdb/pi-acp@0.0.36` 等主流 Agent）**：
-  - **短路径防 `SUN_LEN` 溢出**：监听端点置于 `sheepcote_core::local_ipc::resolve_runtime_dir(&state_dir)` 下短文件名（Unix：`m_<12hex>.sock`，`0600` 权限；Windows：`\\.\pipe\sheepcote-m-<12hex>`，仅当前用户 DACL），通过统一 `LocalIpcListener::bind_endpoint` / `LocalIpcStream::connect_endpoint` 创建；路径不含 `$` 与空格（规避 `pi-acp` `pairsToMap` 的 `$` 转义）。
+- **路径 B（兼容降级：`sheepcote mcp-bridge` over `LocalTransport`，适配 `@razorbackdb/pi-acp@0.0.36` 等主流 Agent）**：
+  - **短路径防 `SUN_LEN` 溢出**：监听端点置于 `sheepcote_core::local_transport::resolve_runtime_dir(&state_dir)` 下短文件名（Unix：`m_<12hex>.sock`，`0600` 权限；Windows：`\\.\pipe\sheepcote-m-<12hex>`，仅当前用户 DACL），通过统一 `LocalListener::bind_endpoint` / `LocalStream::connect_endpoint` 创建；路径不含 `$` 与空格（规避 `pi-acp` `pairsToMap` 的 `$` 转义）。
   - **环境变量与脱敏**：使用 **`MCP_BRIDGE_TOKEN`**（避免撞上默认 `strip_env_prefixes = ["SHEEPCOTE_"]`），在 `AcpHarness` 内部合成虚拟 `Stdio` 项（不经过 `validate_and_resolve_context` 的 `validate_exec`/env 过滤），并立即调用 `conn.add_redacted_secret(token)`。
   - **进程与连接安全加固**：
     - `src/main.rs` 改为同步 `fn main()`：`Command::McpBridge` 使用 `Builder::new_current_thread()`，加入 `quiet_stdout` 严禁 stdout 杂音（致命错误仅写 stderr）；
@@ -670,7 +670,7 @@ sequenceDiagram
     participant Worker as 远程 Worker<br/>(McpFsServer + CompositePermissionBroker)
     participant Agent as 远程 ACP Agent<br/>(@razorbackdb/pi-acp@0.0.36)
 
-    Note over Client,Hub: 1. 建立 Framed 连接并协商 ClientFsMount (含 LocalIpc 升级保留)
+    Note over Client,Hub: 1. 建立 Framed 连接并协商 ClientFsMount (含 LocalTransport 升级保留)
     Client->>Hub: system.hello { features: [..., "client_fs_mount"] }
     Hub-->>Client: HelloResult { features: [..., "client_fs_mount"] }
 
@@ -1060,7 +1060,7 @@ allow_policy_client_mcp_writes = false
 - **范围**：
   - `AcpConn` 拆分四槽位回调与 `add_redacted_secret`；`PermissionPrompt` 增加 `source` 与 `diff`，修复 `decide_interactive` 并发翻抖；
   - `HostBridges` 新增 `mcp`；`PooledAcpEntry` 持有 `McpBridgeHost`；`HarnessManager` 持有 `SessionFsState`（LRU CAS 缓存）；`Harness::fork_session` 透传 `HostBridges`/`fs_mounts`；
-  - 实现 `harness/mcp/{mod.rs,fs_server.rs,bridge_host.rs}`、`local_ipc::{bind_endpoint,connect_endpoint}`、同步 `src/main.rs` 拆分与 `src/cli/mcp_bridge.rs`。
+  - 实现 `harness/mcp/{mod.rs,fs_server.rs,bridge_host.rs}`、`local_transport::{bind_endpoint,connect_endpoint}`、同步 `src/main.rs` 拆分与 `src/cli/mcp_bridge.rs`。
 - **验收标准**：
   - Mock ACP 测试全覆盖：路径 A（原生 `mcp/message`）与路径 B（`sheepcote mcp-bridge`）、3×2 审批矩阵、`AcpAgent` 伪造 `mount://` 硬拒、`McpBridgeHost` 无效 Token 拒绝与单连接抢占、`Semaphore` 不在审批期间占槽、连续 `fs_patch` CAS 缓存刷新、`session/fork` 热连接复用；
   - `@razorbackdb/pi-acp@0.0.36` 实机集成测试：通过 `session/new.mcpServers` 注入 `sheepcote_fs`，验证 `fs_mounts` → `fs_list` → `fs_search` → `fs_read` → `fs_patch`（含 `PermissionRequested.diff` 审批）、`session/resume` 热复用 `mcpServers` 一致性、`session_close` 与取消超时零 `.sock`/进程残留。
@@ -1076,11 +1076,11 @@ allow_policy_client_mcp_writes = false
 
 ### Phase 4：形态 B（纯轻量客户端 `Client` 挂载）端到端打通
 - **范围**：
-  - `FeatureFlag::ClientFsMount`（含 `services/system.rs` 与 `LocalIpc` Plain→Framed 升级修复）、`agent.mount_bind`、`client.fs_op`；
+  - `FeatureFlag::ClientFsMount`（含 `services/system.rs` 与 `LocalTransport` Plain→Framed 升级修复）、`agent.mount_bind`、`client.fs_op`；
   - Hub 实现 `ClientMountRegistry`（`session_open` 及幂等重放自动绑定、`mount_bind` 抢占重绑并取消旧在途 RPC、`on_session_closed` 与 `session_close` 自动清理）；
   - 实现 `sheepcote_fs::ClientFsMountHandler`。
 - **验收标准**：
-  - 纯 Framed 客户端（覆盖 SSH / WS / `LocalIpc` 三种传输，无本地 Worker）挂载本地目录，远程 ACP Agent 跑通 `fs_list` → `fs_read` → `fs_patch`（含 Diff 审批与 CAS 冲突重试）；
+  - 纯 Framed 客户端（覆盖 SSH / WS / `LocalTransport` 三种传输，无本地 Worker）挂载本地目录，远程 ACP Agent 跑通 `fs_list` → `fs_read` → `fs_patch`（含 Diff 审批与 CAS 冲突重试）；
   - 客户端断连后远程 `fs_read` 立即返回 `client mount offline` 而不悬挂；重连调 `agent.mount_bind` 后恢复读写，且远程 ACP 进程 `pid` 零重启；`Policy` 模式下 `Client` 写操作默认被拒。
 
 ### Phase 5：高兼容跨机 Bash/Exec（`exec_*`）与交互式 PTY 旁观（`term_*`）
@@ -1117,10 +1117,10 @@ allow_policy_client_mcp_writes = false
 | **ADR-2** | `McpFsServer` 3×2 审批矩阵 | `Hybrid`（默认）：只读自动放行、写删交互审批；`Interactive`：全部审批；`Policy`（无头）：`Machine` 挂载按 `AccessLevel` 自动放行，`Client` 挂载默认硬拒写删（除非 Profile 显式开启 `allow_policy_client_writes`） |
 | **ADR-3** | `fs_patch` 跨平台换行符策略 | 先做精确字面匹配（`count == 1`）；若 0 匹配且目标文件为 CRLF，自动将 `old_text`/`new_text` 转为 CRLF 重试一次并保留原文件 CRLF |
 | **ADR-4** | 默认敏感文件 `deny_globs` 范围 | `Machine` 与 `Client` 挂载双端默认一致启用大小写不敏感黑名单（`.git/hooks/**`、`.git/config`、`.ssh/**`、`.gnupg/**`、`.env` / `.env.*`、`*.pem`/`*.key`、`.aws/credentials`、`.kube/config`、`.npmrc`、`node_token.json`/`node_identity.key`），允许本地显式覆盖 |
-| **ADR-5** | `@razorbackdb/pi-acp@0.0.36` 下沉传输策略 | Phase 2 统一采用 `sheepcote mcp-bridge`（`Stdio ↔ LocalIpc`，零端口暴露）+ 原生 ACP `mcp/message`，不额外暴露本机 HTTP 端口 |
+| **ADR-5** | `@razorbackdb/pi-acp@0.0.36` 下沉传输策略 | Phase 2 统一采用 `sheepcote mcp-bridge`（`Stdio ↔ LocalTransport`，零端口暴露）+ 原生 ACP `mcp/message`，不额外暴露本机 HTTP 端口 |
 | **ADR-6** | Crate 分层与无环依赖 | 线缆 DTO 归属 `sheepcote-proto`；`AbstractFileSystem`/`LocalPathJailFs`/`AbstractExecutor`/`LocalProcessExecutor`/`ClientWorkspaceHandler` 独立为新 crate `sheepcote-fs`，保持 `sheepcote-core` 与 `sheepcote-holder` 极简无膨胀 |
 | **ADR-7** | 传输背压、帧预算与安全隔离 | Ch 0 出站 `<= 2 MiB` 防炸连拦截 + `1.5 MiB` 动态序列化截断 + `OutboundScheduler` Tier 0/1 拆分防 HoL 与 Keepalive 误杀 + `pending_rpcs` RAII 清理；`PermissionPrompt.source` 强类型隔离防 `mount://` 伪造；`PermissionRequested.diff` 零 RTT 预览 |
-| **ADR-8** | Hub 鉴权、竞态与 `LocalIpc` 兼容 | `dispatch_inner` 前置隧道拦截 `agent._hub_*` 并按 `owner` 限流；`handle_agent_turn_start` 前置预注册 `turn_id`；特判保留 ID `"local-admin"`；`LocalIpc` Plain→Framed 升级透传 `HelloResult.features` |
+| **ADR-8** | Hub 鉴权、竞态与 `LocalTransport` 兼容 | `dispatch_inner` 前置隧道拦截 `agent._hub_*` 并按 `owner` 限流；`handle_agent_turn_start` 前置预注册 `turn_id`；特判保留 ID `"local-admin"`；`LocalTransport` Plain→Framed 升级透传 `HelloResult.features` |
 | **ADR-9** | 高兼容 Bash/Shell 跨机执行（`exec_*`） | 双形态通用 `AbstractExecutor` + `LocalProcessExecutor`，同时支持 `command`（高兼容 Bash/Shell，自动探测 Unix bash/sh 与 Windows Git Bash/pwsh/cmd、非交互卫生、工具链 PATH 保留）与 `argv`（XOR）；采用同步等待（`wait_ms <= 45s`）+ 自动转异步 `job_id` 规避 MCP 60s 超时；头尾截断（`16+112 KiB`）+ 独立进程组随 Turn/会话回收；`FeatureFlag::ClientExec` 独立授权 |
 | **ADR-10** | 交互式 PTY 旁观与接管（`term_*`） | 仅对形态 A（`Machine` 挂载且显式 `allow_terminal = true`）开放 `term_{run,read,wait,send,interrupt,kill}`，直接复用目标 Worker `TerminalService`；Hub 写入 `owner_principal_id` 与 `sheepcote.agent_session_id` 标签，支持人类直接 `terminal.attach` 实时旁观与 `ConflictMode::RespectHuman` 无缝接管，同时严格隔离非本会话创建的终端 |
 | **ADR-11** | 通用第三方 MCP 跨机透传（Path 2A） | 复用全双工 Ch 0 `agent._hub_mcp_message` 与单 `McpBridgeHost` 按 `server_id` 分发，统一支持 `Client`（独立 `FeatureFlag::ClientMcpRelay`）、`Machine`（目标机静态白名单）与 `Hub`（`system:mcp/*` 凭据不出 Hub）；Hub 在 `tools/list` 与 `tools/call` 双处强执行 `allowed_tools`/`deny_tools` 与审计，Worker 按 `readOnlyHint` 接入 `PermissionBroker`，目标端内置断连 Auto-Reinitialize 补握手并硬拒 `sampling/createMessage` |

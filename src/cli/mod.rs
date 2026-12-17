@@ -29,17 +29,17 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Start the authoritative sheepcote Cloud server (embedded russh + axum HTTPS/WebSocket + LocalIpc)
+    /// Start the authoritative sheepcote Cloud server (embedded russh + axum HTTPS/WebSocket + LocalTransport)
     #[command(alias = "hub")]
     Cloud(cloud::CloudArgs),
-    /// Start the Worker `core` daemon (zero inbound network ports; outbound reverse tunnel + LocalIpc)
+    /// Start the Worker `core` daemon (zero inbound network ports; outbound reverse tunnel + LocalTransport)
     Core(core::CoreArgs),
     /// Hidden: per-node network-free PTY holder daemon (auto-spawned by `core`)
     #[command(hide = true)]
     Holder(holder::HolderArgs),
     /// Enroll a worker with a one-time short token (`connect <cloud_url> --token ...`) or run `--stdio` bridge
     Connect(connect::ConnectArgs),
-    /// Invoke a single OpenRPC method directly against LocalIpc
+    /// Invoke a single OpenRPC method directly against LocalTransport
     Rpc(connect::RpcArgs),
     /// Manage authoritative principals (`add`, `rotate`, `revoke`, `list`)
     Principal(principal::PrincipalArgs),

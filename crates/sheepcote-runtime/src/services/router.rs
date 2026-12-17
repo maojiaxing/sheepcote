@@ -19,8 +19,6 @@ use crate::harness::{
     WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnStartParams, WorkerTurnSteerParams,
 };
 #[cfg(feature = "worker")]
-use crate::holder_client::{HolderClient, HolderSpawner};
-#[cfg(feature = "worker")]
 use crate::local_sessions::LocalSessionStore;
 #[cfg(feature = "cloud")]
 use crate::security::CloudPolicyEngine;
@@ -81,6 +79,8 @@ use sheepcote_core::ports::{
 };
 #[cfg(all(feature = "cloud", feature = "worker"))]
 use sheepcote_core::ports::{InMemoryTransport, TransportKind};
+#[cfg(feature = "worker")]
+use sheepcote_holder::{HolderClient, HolderSpawner};
 use sheepcote_proto::frame::Frame;
 use sheepcote_proto::methods::*;
 #[cfg(feature = "cloud")]
@@ -442,7 +442,7 @@ impl CloudRuntime {
             .unwrap()
             .push(Arc::clone(&worker));
         let (cloud_side, worker_side) =
-            InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 256);
+            InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
 
         let worker_sess = spawn_framed_session(
             PrincipalRecord::local_admin(),

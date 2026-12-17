@@ -19,7 +19,7 @@
 
 1. **逻辑多 Agent 协作面（Hub 权威）**：通过 `agent.*`（`register` / `unregister` / `heartbeat` / `get` / `list`）维护逻辑参与方注册表、零落盘在线感知与 `allow_from` / `allowed_pollers` ACL，通过 `inbox.*` 提供 6 态租约队列、附件 `StoreRef` 隐式读授权与防失控熔断。
 2. **无头终端执行面（Worker + Holder）**：通过 `terminal.*`（`libghostty-vt` + `OSC 7501` 状态扫描 + 人机输入冲突避让）与 `machine.exec*` 在受 `WorkerLocalSandbox` 约束的远端节点上运行交互式 PTY 和非交互式命令。
-3. **跨机多路复用传输栈**：通过 `HubRelay` 的 9 字节 Framed 协议（SSH / WebSocket / LocalIpc 功能对等，单通道 `256 KiB` 静态预留与逐跳 `Credit` 背压）实现跨机双向流式传输。
+3. **跨机多路复用传输栈**：通过 `HubRelay` 的 9 字节 Framed 协议（SSH / WebSocket / LocalTransport 功能对等，单通道 `256 KiB` 静态预留与逐跳 `Credit` 背压）实现跨机双向流式传输。
 
 但在实际接入 Pi、Claude Code、Codex、Gemini CLI、OpenCode、Cursor Agent、Kiro 等外部 Coding Agent 时，当前系统在 **“逻辑信箱（`inbox.*`）”** 与 **“底层字节流终端（`terminal.*`）”** 之间缺少中间的 **结构化 Agent 执行层**：
 
@@ -159,7 +159,7 @@ flowchart TB
 | `agent.turn_attach` | `Immediate`（建流） | **仅 Framed** | Hub 校验 → `HubRelay` → `agent._worker_turn_attach` | 非幂等流式（支持 `after_seq` 续传与抢占接管） | 分配 `Ch >= 1` 双向流，实时接收带单调 `seq` 的结构化 `AgentTurnStreamEnvelope` 并回传审批决策/取消指令 |
 | `agent.turn_cancel` | `Immediate` | Framed / HTTP | Hub 校验 → `agent._worker_turn_cancel` | 幂等 | 必带 `session_id` + `turn_id`，通过 Ch 0 触发目标 Turn 的优雅 `session/cancel` |
 
-> **HTTP 边界（OQ-1 定稿）**：`agent.turn_attach` 严格仅限 Framed（SSH / WebSocket / LocalIpc），在 `POST /v1/rpc` 上由 `router.rs:559` 统一返回 `ErrorKind::UnsupportedMode`（需在非 Framed 拦截处显式覆盖公开方法名 `"agent.turn_attach"`）。不提供同步阻塞式 `agent.turn_run`；纯 HTTP 客户端通过 `inbox.send` + `inbox.get` / `events.poll`（SSE）走异步协作，或升级 WebSocket Framed 后调用 `agent.turn_attach`。
+> **HTTP 边界（OQ-1 定稿）**：`agent.turn_attach` 严格仅限 Framed（SSH / WebSocket / LocalTransport），在 `POST /v1/rpc` 上由 `router.rs:559` 统一返回 `ErrorKind::UnsupportedMode`（需在非 Framed 拦截处显式覆盖公开方法名 `"agent.turn_attach"`）。不提供同步阻塞式 `agent.turn_run`；纯 HTTP 客户端通过 `inbox.send` + `inbox.get` / `events.poll`（SSE）走异步协作，或升级 WebSocket Framed 后调用 `agent.turn_attach`。
 
 ### 3.3 Hub → Worker 内部载荷边界与跨机两阶段幂等（P0-1 & R1 定稿）
 

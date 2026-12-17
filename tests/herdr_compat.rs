@@ -8,7 +8,7 @@ use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use sheepcote_core::config::{CloudConfig, CloudRole, WorkerConfig};
-use sheepcote_core::local_ipc::LocalIpcStream;
+use sheepcote_core::local_transport::LocalStream;
 use sheepcote_core::ports::{CallContext, PrincipalRecord, RpcDispatcher, TransportKind};
 use sheepcote_proto::frame::{Frame, FrameKind};
 use sheepcote_proto::rpc::{RpcId, RpcRequest};
@@ -103,8 +103,8 @@ async fn start_standalone_cloud_with_herdr() -> (
 }
 
 async fn plain_rpc(
-    writer: &mut tokio::io::WriteHalf<LocalIpcStream>,
-    reader: &mut BufReader<tokio::io::ReadHalf<LocalIpcStream>>,
+    writer: &mut tokio::io::WriteHalf<LocalStream>,
+    reader: &mut BufReader<tokio::io::ReadHalf<LocalStream>>,
     id: i64,
     method: &str,
     params: Value,
@@ -167,7 +167,7 @@ async fn app_reopen_lists_and_attaches_existing_terminal_with_legacy_layout() {
     let (_dir, sock_path, _work_root, cloud, shutdown_tx, server_task) =
         start_standalone_cloud_with_herdr().await;
 
-    let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
+    let stream = LocalStream::connect_path(&sock_path).await.unwrap();
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let hello = plain_rpc(
@@ -225,7 +225,7 @@ async fn app_reopen_lists_and_attaches_existing_terminal_with_legacy_layout() {
     drop(frame_writer);
     drop(frame_reader);
 
-    let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
+    let stream = LocalStream::connect_path(&sock_path).await.unwrap();
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let hello = plain_rpc(
@@ -307,7 +307,7 @@ async fn plain_mode_status_docs_cas_exec_file_and_schema() {
     let (_dir, sock_path, work_root, cloud, shutdown_tx, server_task) =
         start_standalone_cloud_with_herdr().await;
 
-    let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
+    let stream = LocalStream::connect_path(&sock_path).await.unwrap();
     let (r, mut w) = tokio::io::split(stream);
     let mut br = BufReader::new(r);
 
@@ -442,7 +442,7 @@ async fn plain_mode_status_docs_cas_exec_file_and_schema() {
     assert_eq!(stale_after_null["error"]["data"]["current_version"], 2);
 
     // Unrelated store namespace must not appear in doc.list
-    let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::LocalIpc, 0);
+    let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 0);
     let _ = cloud
         .dispatch(
             &ctx,
@@ -523,7 +523,7 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
     let (_dir, sock_path, _work_root, cloud, shutdown_tx, server_task) =
         start_standalone_cloud_with_herdr().await;
 
-    let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
+    let stream = LocalStream::connect_path(&sock_path).await.unwrap();
     let (r, mut w) = tokio::io::split(stream);
 
     // Sticky-packet upgrade: write hello{framed:true}\n + first Ch 0 events.subscribe frame together
@@ -604,7 +604,7 @@ async fn framed_upgrade_events_doc_notifications_pty_attach_and_put_upload() {
     }
 
     // Also write an unrelated store namespace directly on Cloud (must be filtered out)
-    let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::LocalIpc, 0);
+    let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 0);
     let _ = cloud
         .dispatch(
             &ctx,
@@ -1052,7 +1052,7 @@ async fn terminal_run_without_cwd_uses_allowed_default_and_second_space_inherits
         .to_string_lossy()
         .into_owned();
 
-    let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
+    let stream = LocalStream::connect_path(&sock_path).await.unwrap();
     let (r, mut w) = tokio::io::split(stream);
     let mut br = BufReader::new(r);
 
@@ -1151,7 +1151,7 @@ async fn terminal_run_without_cwd_uses_allowed_default_and_second_space_inherits
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        let stream2 = LocalIpcStream::connect_path(&dir2.path().join("herdr-home.sock"))
+        let stream2 = LocalStream::connect_path(&dir2.path().join("herdr-home.sock"))
             .await
             .unwrap();
         let (r2, mut w2) = tokio::io::split(stream2);
@@ -1208,7 +1208,7 @@ async fn foreground_cwd_change_emits_herdr_foreground_event_and_updates_terminal
         .to_string_lossy()
         .into_owned();
 
-    let stream = LocalIpcStream::connect_path(&sock_path).await.unwrap();
+    let stream = LocalStream::connect_path(&sock_path).await.unwrap();
     let (r, mut w) = tokio::io::split(stream);
     let mut br = BufReader::new(r);
 

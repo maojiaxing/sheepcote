@@ -4,7 +4,7 @@ use crate::cli::config::load_config;
 use crate::cli::core::{self as core_cli, CoreArgs};
 use anyhow::{anyhow, Context, Result};
 use clap::Args;
-use sheepcote_core::local_ipc::{LocalEndpointKind, LocalIpcStream};
+use sheepcote_core::local_transport::{LocalEndpointKind, LocalStream};
 use sheepcote_proto::rpc::{RpcId, RpcMessage, RpcRequest, RpcResponse};
 use sheepcote_transport::http::client::{is_http_url, is_plain_http_url, post_enroll};
 use sheepcote_transport::ssh::client::{enroll_over_ssh, load_or_generate_identity_key};
@@ -31,7 +31,7 @@ pub struct ConnectArgs {
     /// Immediately start the `sheepcote core` loop after enrollment
     #[arg(long)]
     pub run: bool,
-    /// Hidden: transparent bidirectional byte bridge `stdin/stdout <-> LocalIpc` (used by `--via`)
+    /// Hidden: transparent bidirectional byte bridge `stdin/stdout <-> LocalTransport` (used by `--via`)
     #[arg(long, hide = true)]
     pub stdio: bool,
     /// Override worker/target state directory
@@ -45,7 +45,7 @@ pub struct RpcArgs {
     pub method: String,
     /// Optional JSON params object (defaults to `{}`)
     pub params: Option<String>,
-    /// Target state directory hosting `LocalIpc` (`sheepcote.sock` / Named Pipe)
+    /// Target state directory hosting `LocalTransport` (`sheepcote.sock` / Named Pipe)
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
 }
@@ -168,22 +168,22 @@ pub async fn run(config_path: Option<&Path>, args: ConnectArgs) -> Result<()> {
     Ok(())
 }
 
-/// Transparent bidirectional byte bridge between `stdin`/`stdout` and `LocalIpc` (`--via` endpoint).
+/// Transparent bidirectional byte bridge between `stdin`/`stdout` and `LocalTransport` (`--via` endpoint).
 async fn run_stdio_bridge(state_dir: &Path) -> Result<()> {
-    let mut ipc = LocalIpcStream::connect(state_dir, LocalEndpointKind::Rpc)
+    let mut local = LocalStream::connect(state_dir, LocalEndpointKind::Rpc)
         .await
         .with_context(|| {
             format!(
-                "failed connecting to LocalIpc endpoint for state_dir {}",
+                "failed connecting to LocalTransport endpoint for state_dir {}",
                 state_dir.display()
             )
         })?;
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
-    let (mut ipc_r, mut ipc_w) = tokio::io::split(&mut ipc);
+    let (mut local_r, mut local_w) = tokio::io::split(&mut local);
 
-    let c2s = tokio::io::copy(&mut stdin, &mut ipc_w);
-    let s2c = tokio::io::copy(&mut ipc_r, &mut stdout);
+    let c2s = tokio::io::copy(&mut stdin, &mut local_w);
+    let s2c = tokio::io::copy(&mut local_r, &mut stdout);
     tokio::select! {
         r = c2s => { r?; }
         r = s2c => { r?; }
@@ -191,15 +191,20 @@ async fn run_stdio_bridge(state_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Sends a single Plain newline-delimited JSON-RPC 2.0 request to `LocalIpc`.
-pub async fn call_local_ipc_once(
+/// Sends a single Plain newline-delimited JSON-RPC 2.0 request to `LocalTransport`.
+pub async fn call_local_once(
     state_dir: &Path,
     method: &str,
     params: serde_json::Value,
 ) -> Result<RpcResponse> {
-    let stream = LocalIpcStream::connect(state_dir, LocalEndpointKind::Rpc)
+    let stream = LocalStream::connect(state_dir, LocalEndpointKind::Rpc)
         .await
-        .with_context(|| format!("failed connecting to LocalIpc in {}", state_dir.display()))?;
+        .with_context(|| {
+            format!(
+                "failed connecting to LocalTransport in {}",
+                state_dir.display()
+            )
+        })?;
     let (r, mut w) = tokio::io::split(stream);
     let req = RpcRequest::new(RpcId::Number(1), method, params);
     let mut line = serde_json::to_vec(&req)?;
@@ -214,7 +219,7 @@ pub async fn call_local_ipc_once(
         .map_err(|e| anyhow!("invalid JSON-RPC response: {e}"))?;
     match msg {
         RpcMessage::Response(resp) => Ok(resp),
-        _ => Err(anyhow!("unexpected non-response from LocalIpc")),
+        _ => Err(anyhow!("unexpected non-response from LocalTransport")),
     }
 }
 
@@ -227,7 +232,7 @@ pub async fn run_rpc(config_path: Option<&Path>, args: RpcArgs) -> Result<()> {
         Some(raw) => serde_json::from_str(&raw).context("invalid JSON params")?,
         None => serde_json::json!({}),
     };
-    let resp = call_local_ipc_once(&state_dir, &args.method, params).await?;
+    let resp = call_local_once(&state_dir, &args.method, params).await?;
     println!("{}", serde_json::to_string_pretty(&resp)?);
     if resp.error.is_some() {
         std::process::exit(1);

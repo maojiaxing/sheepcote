@@ -57,10 +57,10 @@
 
 ### CUJ 2：Windows Hub 部署、多形态穿透接入与慢速流背压隔离
 
-*   **Given**：一台 Windows 主机以非特权用户计划任务（或可选 Windows Service）运行 `sheepcote hub`（监听内嵌 `russh` `:2222`、`axum` HTTPS/WSS `:8443` 与受当前 OS 用户边界保护的 Named Pipe `LocalIpc` 端点，未安装系统 OpenSSH Server）；一台位于 NAT 后的 Linux 开发机与一台 Windows 笔记本无公网 IP；另有一台受限容器节点通过 `machine.add --via` 管道接入。
+*   **Given**：一台 Windows 主机以非特权用户计划任务（或可选 Windows Service）运行 `sheepcote hub`（监听内嵌 `russh` `:2222`、`axum` HTTPS/WSS `:8443` 与受当前 OS 用户边界保护的 Named Pipe `LocalTransport` 端点，未安装系统 OpenSSH Server）；一台位于 NAT 后的 Linux 开发机与一台 Windows 笔记本无公网 IP；另有一台受限容器节点通过 `machine.add --via` 管道接入。
 *   **When**：Linux 开发机与 Windows 笔记本分别使用 Hub 签发的短期入网 Token 执行 `sheepcote connect <hub> --token <short_token>` 完成接入并建立 SSH / WebSocket 反向隧道（Worker 零入站监听），受限容器经 `machine.add --via` 接入并执行一次 `machine.exec`；随后客户端 A 经 Hub 向 Linux 开发机发起 200 MiB `filesystem.download_begin` 并限速至 10 Mbps / 50 ms RTT 仿真慢读，同时客户端 B 经同一条 Hub↔Linux 隧道执行 `system.status`、`agent.list` 与交互式 `terminal.send`。
 *   **Then**：
-    *   反向隧道与受限 `--via` 节点均经统一 `Principal` 体系完成鉴权，本机 `LocalIpc` 依托 OS 用户边界接入；受限容器 `machine.exec` 返回正常结果；Framed 双栈下全部 8 命名空间返回一致结果与错误码，两端并发打开的 `Channel >= 1` 按响应方奇偶规则无碰撞。
+    *   反向隧道与受限 `--via` 节点均经统一 `Principal` 体系完成鉴权，本机 `LocalTransport` 依托 OS 用户边界接入；受限容器 `machine.exec` 返回正常结果；Framed 双栈下全部 8 命名空间返回一致结果与错误码，两端并发打开的 `Channel >= 1` 按响应方奇偶规则无碰撞。
     *   Hub 对客户端 A 的慢流维持单通道 `<= 256 KiB` 缓冲（且受全局 `128 MiB` 中继缓冲上限约束）并向上游停发 `CREDIT`，客户端 B 的 Channel 0 RPC、Channel 0 `system.ping` 心跳与 PTY 按键在 Hub 内部转发 P95 `< 50 ms`，隧道不死锁、不误踢下线。
     *   客户端 A 异常断开 TCP 连接时，Hub 经 RAII 清理立即向 Linux 节点注入 `FrameKind::Close` 并回收重映射表项，无通道或在线状态泄漏。
 
@@ -99,14 +99,14 @@
 ```text
                        +---------------------------------------------+
                        |     Upper Multi-Agent Scheduler / CLI       |
-                       | (LocalIpc | SSH russh | WS | HTTP RPC/SSE   |
+                       | (Local    | SSH russh | WS | HTTP RPC/SSE   |
                        |  | --via Pipe)                              |
                        +----------------------+----------------------+
                                               |
           +-----------------------------------v-----------------------------------+
           |            sheepcote hub (Linux/macOS/Windows, Non-Privileged)        |
           |  +---------------------+ +--------------------+ +------------------+  |
-          |  | Embedded russh:2222 | | Axum HTTPS/WSS:8443| | LocalIpc OpenRPC |  |
+          |  | Embedded russh:2222 | | Axum HTTPS/WSS:8443| | Local    OpenRPC |  |
           |  | (sheepcote-connect  | | /v1/websocket      | | sheepcote.sock / |  |
           |  |  sheepcote-tunnel)  | | /v1/tunnel/{id}    | | Named Pipe       |  |
           |  |                     | | /v1/rpc, /v1/events| | (OS User ACL)    |  |
@@ -127,8 +127,8 @@
           +---------------v--------------+        +---------------v--------------+
           | sheepcote core (Linux/macOS) |        | sheepcote core (Windows)     |
           | * Zero Inbound Network Ports |        | * User-Session Task (NOT S0) |
-          | * LocalIpc + Local Audit Log |        | * Zero Inbound Network Ports |
-          | * WorkerLocalSandbox         |        | * LocalIpc + Local Audit Log |
+          | * Local    + Local Audit Log |        | * Zero Inbound Network Ports |
+          | * WorkerLocalSandbox         |        | * Local    + Local Audit Log |
           | * libghostty-vt (VT Actor)   |        | * WorkerLocalSandbox + VT    |
           +---------------+--------------+        +---------------+--------------+
                           | Holder IPC (OS User ACL)              | Holder IPC (OS User ACL)
@@ -145,7 +145,7 @@
     *   **Hub 权威托管**：`principals`（运行时唯一真相源）、`enrollment_tokens`（一次性短期入网 Token）、`machines`（`--via` 外部管道节点注册表）、`terminals_active`（活跃终端归属权与标签索引）、`agent.*`、`inbox.*`、`store.*`（含 `inline_blobs` 与磁盘 `blobs/`）、全局 `events.*`、`idempotency`（仅覆盖 Hub 权威写操作：终态落盘、活跃 `in_progress` 驻内存）、跨机路由表、唯一按 `Principal` 鉴权的 `HubPolicyEngine` 与 Hub 本地审计日志。
     *   **Worker `core` 本地执行（零入站网络监听）**：`terminal.*`（对接本机 `holder`）、`filesystem.*`、`machine.exec` / `machine.exec_stream`，本地落盘 Worker 侧审计日志 `audit/YYYY-MM-DD.jsonl`，并强制执行**本机能力上限沙箱**（`machine_allowed_roots` + `allowed_exec_prefixes`）。Worker 端不运行任何入站 `russh`/`axum` 网络监听，始终通过以下两种方式接入 Hub：
         *   **默认反向隧道入网**：Hub 签发一次性短期入网 Token（如 TTL 15 分钟），Worker 通过 **`sheepcote connect <hub> --token <short_token>`**（WSS 走 `POST /v1/enroll`，SSH 走 `sheepcote-enroll` 专有子系统，首次入网支持 `--hub-fingerprint` 或显式 `--trust-on-first-use` 钉扎 Hub 指纹）生成并绑定本地 Ed25519 密钥/长期节点 Token 后，建立 SSH 或 WSS 出站反向隧道（100% 双栈对等）。
-        *   **外部管道穿透（`machine.add --via`）**：针对无出网或受限容器主机，调用方或 Hub 经 `machine.add --via` 注册外部管道命令（如 `kubectl exec -i`、`wsl.exe`、标准 SSH 管道），启动远端 `sheepcote connect --stdio` 桥接至远端本机 `LocalIpc` 端点。
+        *   **外部管道穿透（`machine.add --via`）**：针对无出网或受限容器主机，调用方或 Hub 经 `machine.add --via` 注册外部管道命令（如 `kubectl exec -i`、`wsl.exe`、标准 SSH 管道），启动远端 `sheepcote connect --stdio` 桥接至远端本机 `LocalTransport` 端点。
     *   **单机合并模式（Standalone）**：通过 `sheepcote hub --with-local-worker`（或 `role = "standalone"`）在同一进程内直连挂载本机 Worker（默认 `machine_id = "local"`，`machine: None` 路由至 `"local"`）；同机拆跑独立 Hub 与 Worker 须使用不同 `<state_dir>`。
 *   **每节点单一 `sheepcote-holder` 守护进程与自动拉起**：
     *   每台 Worker 主机运行 1 个独立、无网络、无 VT 解析器的 `sheepcote-holder` 守护进程，内部维护每终端单条 `2 MiB` 按 `stream_offset` 索引的环形缓冲（永不阻塞子进程 `stdout`，溢出时向 `core` 发送显式 `StreamGap`）。
@@ -154,48 +154,27 @@
 
 ### 2. Crate 依赖边界（有向无环图 DAG）
 
-共享跨层边界库命名为 **`sheepcote-core`**（crate 名与 Worker 进程子命令 `sheepcote core` 属于不同命名空间，Rust crate 名不影响 CLI 子命令；代码引用时统一使用 `sheepcote_core::` 路径以示区分），且严格限定为轻量 trait/DTO、`HolderIpcProto` 与零网络依赖的底层 `local_ipc` 套接字/管道辅助模块（不含加密、HTTP/SSH 或路径规范化重依赖），具体 `HubPolicyEngine` 与 `WorkerLocalSandbox` 置于 `sheepcote-runtime`：
+共享跨层边界库命名为 **`sheepcote-core`**（crate 名与 Worker 进程子命令 `sheepcote core` 属于不同命名空间，Rust crate 名不影响 CLI 子命令；代码引用时统一使用 `sheepcote_core::` 路径以示区分），且严格限定为轻量 trait/DTO、共享配置与零网络依赖的底层 `local_transport` 套接字/管道辅助模块（不含加密、HTTP/SSH 或路径规范化重依赖），具体 `HubPolicyEngine` 与 `WorkerLocalSandbox` 置于 `sheepcote-runtime`：
 
 ```text
-                    +---------------------------------------------------+
-                    |  sheepcote-proto (Zero I/O: OpenRPC, 9B Frame)    |
-                    +-------------------------+-------------------------+
-                                              |
-                                              v
-                    +---------------------------------------------------+
-                    |  sheepcote-core (Traits/DTOs, InboundPort,       |
-                    |  TransportDialer, HolderIpcProto, local_ipc base) |
-                    +-------+-----------------+-----------------+-------+
-                            |                 |                 |
-                            v                 v                 v
-               +------------------+  +------------------+  +------------------+
-               |sheepcote-storage |  |sheepcote-transport| |sheepcote-holder  |
-               |(redb + off-actor |  |(russh, axum 0.8, |  |(Network-free PTY |
-               | blobs/, no audit)|  | WS, SSE, --via)  |  | + Win Job Object)|
-               +--------+---------+  +--------+---------+  +--------+---------+
-                        |                     |                     |
-                        v                     |                     |
-               +------------------+           |                     |
-               |sheepcote-runtime |           |                     |
-               |(concrete storage,|           |                     |
-               | audit, policy,   |           |                     |
-               | sandbox, relay,  |           |                     |
-               | 8 services, VT;  |           |                     |
-               | no holder crate) |           |                     |
-               +--------+---------+           |                     |
-                        |                     |                     |
-                        +----------+----------+----------+----------+
-                                   |                     |
-                                   v                     |
-                    +------------------------------------+--------------+
-                    |        sheepcote (Root CLI Binary Assembly)       |
-                    +---------------------------------------------------+
+sheepcote (CLI)
+├── sheepcote-runtime
+│   ├── sheepcote-storage                 [cloud]
+│   ├── sheepcote-holder (client)         [worker]
+│   └── sheepcote-core
+├── sheepcote-holder (server)             [sheepcote holder]
+│   └── sheepcote-core (local_transport)
+├── sheepcote-transport
+│   └── sheepcote-core (ports, local_transport)
+├── sheepcote-core (config, ports, local_transport)
+└── sheepcote-proto (OpenRPC, 9B Frame)
 ```
 
 *   **Crate 依赖边界**：
-    *   `sheepcote-holder` 仅依赖 `sheepcote-proto` 与 `sheepcote-core`（复用其中的 `HolderIpcProto` 与零网络 `local_ipc`），不拉入任何 HTTP/SSH/加密依赖。
-    *   `sheepcote-runtime` 直接依赖具体存储句柄 `sheepcote-storage`，不依赖 `sheepcote-holder` crate（仅经 `local_ipc` 与运行期 `holder` 守护进程通信），内置异步 `audit` 模块、具体 `HubPolicyEngine` 与 `WorkerLocalSandbox`，实现 `sheepcote-core` 的入站与服务端口（`RpcDispatcher`、`SessionAcceptor`、`EventStreamSource`、`Authenticator`、`HealthMetricsSource`）并接收根二进制注入的 `TransportDialer` 与 `ConfigReloader`。
+    *   `sheepcote-holder` 集中维护协议、客户端和 Supervisor，复用 `sheepcote-core` 的本地传输，不引入 HTTP、SSH、TLS 或 VT 解析器。协议始终可用，`client` 与 `server` 可单独编译。根 CLI 启用 `server`，仍通过独立的 `sheepcote holder` 进程托管 PTY。
+    *   `sheepcote-runtime` 在 `cloud` 下依赖 `sheepcote-storage`，在 `worker` 下只请求 `sheepcote-holder` 的 `client` 特性，经 `HolderClient` 访问独立守护进程，内置异步 `audit` 模块、具体 `HubPolicyEngine` 与 `WorkerLocalSandbox`，实现 `sheepcote-core` 的入站与服务端口（`RpcDispatcher`、`SessionAcceptor`、`EventStreamSource`、`Authenticator`、`HealthMetricsSource`）并接收根二进制注入的 `TransportDialer` 与 `ConfigReloader`。
     *   `sheepcote-transport` 依赖 `sheepcote-proto` 与 `sheepcote-core`，经入站端口路由请求并实现 `SessionTransport` 与 `TransportDialer`。
+    *   为兼容尚未迁移的 Ewe，保留原本地传输入口的别名和 Runtime 的客户端类型重导出。新代码使用 `sheepcote_core::local_transport`、`TransportKind::Local`、`sheepcote_transport::serve_local` 与 `sheepcote_holder::HolderClient`。
     *   阶段 4+ 外围生态（宿主机 `sheepcote mcp serve`、代理型 `provider`、独立 `sheepcote-runner`、Skill 同步与 Cron/Webhook）位于核心阶段 1–3 之外，仅消费公开 OpenRPC 契约。
 
 ### 3. 严格 JSON-RPC 2.0 / OpenRPC 契约与 8 个内核命名空间
@@ -264,9 +243,9 @@
 
 #### 4.2 传输入口、本地 IPC 与切换语义
 
-*   **本机 OpenRPC 端点（`LocalIpc`）**：`sheepcote hub` 与 `sheepcote core` 监听独立于 `holder` 的本机 OpenRPC IPC 端点（POSIX 位于 `0700` 运行目录下的 `0600` `sheepcote.sock`；Windows `\\.\pipe\sheepcote-rpc-<session>` 强制拒绝远端 SMB 客户端并限定当前非特权用户 SID DACL，`<session>` 为 `state_dir` 规范路径 SHA-256 前 12 位小写 hex）。`LocalIpc` 统一以 **Plain 逐行 JSON-RPC 2.0 起手，经 `system.hello { framed: true }` 无损升级至 9 字节 Framed**，使 `sheepcote connect --stdio` 成为透明双向字节桥接器。**以 OS 用户边界作为唯一本地 IPC 信任边界**（与 `herdr-core`/`tmux`/`ssh-agent` 一致），同 OS 用户本机 CLI 免密直连 `LocalIpc` 获本机 `admin` 体验；同 OS 用户下不隔离恶意子进程，多用户或不可信负载须使用独立 OS 账号或容器隔离。
+*   **本机 OpenRPC 端点（`LocalTransport`）**：`sheepcote hub` 与 `sheepcote core` 监听独立于 `holder` 的本机 OpenRPC IPC 端点（POSIX 位于 `0700` 运行目录下的 `0600` `sheepcote.sock`；Windows `\\.\pipe\sheepcote-rpc-<session>` 强制拒绝远端 SMB 客户端并限定当前非特权用户 SID DACL，`<session>` 为 `state_dir` 规范路径 SHA-256 前 12 位小写 hex）。`LocalTransport` 统一以 **Plain 逐行 JSON-RPC 2.0 起手，经 `system.hello { framed: true }` 无损升级至 9 字节 Framed**，使 `sheepcote connect --stdio` 成为透明双向字节桥接器。**以 OS 用户边界作为唯一本地 IPC 信任边界**（与 `herdr-core`/`tmux`/`ssh-agent` 一致），同 OS 用户本机 CLI 免密直连 `LocalTransport` 获本机 `admin` 体验；同 OS 用户下不隔离恶意子进程，多用户或不可信负载须使用独立 OS 账号或容器隔离。
 *   **内嵌 `russh` 专有 subsystem（`sheepcote-connect`、`sheepcote-tunnel`）与 WebSocket（`/v1/websocket`、`/v1/tunnel/{machine}`）**：从第 0 字节起进入 Framed Binary 模式，首帧在 Channel 0 执行 `system.hello`（隧道连接紧接着执行 `machine.register_tunnel`）；WebSocket 遇到文本帧直接报协议错误，关闭时检查截断尾帧。
-*   **`--via` 外部管道与 Plain 互通**：经 `--via`（如 `wsl.exe`、`kubectl exec -i`、`fly ssh console`）拉起远端 `sheepcote connect --stdio`（桥接远端本机 `LocalIpc` 端点）时，以逐行 JSON-RPC 2.0（Plain 模式）起手，返回 `\n` 结尾 `system.hello` 响应后无损交接已读缓冲字节进入 9 字节 Framed 模式。
+*   **`--via` 外部管道与 Plain 互通**：经 `--via`（如 `wsl.exe`、`kubectl exec -i`、`fly ssh console`）拉起远端 `sheepcote connect --stdio`（桥接远端本机 `LocalTransport` 端点）时，以逐行 JSON-RPC 2.0（Plain 模式）起手，返回 `\n` 结尾 `system.hello` 响应后无损交接已读缓冲字节进入 9 字节 Framed 模式。
 *   **HTTP 非 Framed 降级入口**：提供单条 `POST /v1/rpc`（所有阻塞型 RPC 阻塞硬上限 `25s`；调用流式方法返 `UnsupportedMode`）与 `GET /v1/events`（SSE 订阅，将 `Last-Event-ID` 映射为 `(epoch_id, seq)` 并每 15 秒发送保活注释）。
 
 #### 4.3 终端转义协议（`OSC 7501`）与屏幕重绘契约
@@ -436,7 +415,7 @@
 
 ### Security & Privacy
 
-*   **零 OS 管理员依赖与清晰信任边界**：Hub、Worker 与 `holder` 全程以非特权 OS 用户运行且 Worker 零入站网络监听；跨机通信运行在 SSH（内嵌 `russh` Ed25519 公钥鉴权）或 HTTPS/WSS（TLS 1.3 + Bearer 短期作用域 Token 或 mTLS 双向证书）之上；本地 `LocalIpc` 与 `core <-> holder` IPC 统一以 OS 用户边界作为唯一本地信任边界（POSIX `0700` 目录 + `0600` Socket；Windows 当前用户 SID DACL + 拒绝远端 SMB 客户端），多用户或不可信本地负载通过独立 OS 账号或容器隔离。
+*   **零 OS 管理员依赖与清晰信任边界**：Hub、Worker 与 `holder` 全程以非特权 OS 用户运行且 Worker 零入站网络监听；跨机通信运行在 SSH（内嵌 `russh` Ed25519 公钥鉴权）或 HTTPS/WSS（TLS 1.3 + Bearer 短期作用域 Token 或 mTLS 双向证书）之上；本地 `LocalTransport` 与 `core <-> holder` IPC 统一以 OS 用户边界作为唯一本地信任边界（POSIX `0700` 目录 + `0600` Socket；Windows 当前用户 SID DACL + 拒绝远端 SMB 客户端），多用户或不可信本地负载通过独立 OS 账号或容器隔离。
 *   **单一 ACL 真相源与抗 Hub 失陷防线**：Hub 执行全量按 `Principal` 的细粒度 ACL（含消息级附件隐式只读授权、`terminals_active` 归属权与 `events.emit` 节点归属校验）；Worker 强制执行本机能力上限沙箱（`machine_allowed_roots` + `allowed_exec_prefixes`）作为零 PKI 爆炸半径边界。
 *   **HTTP/WS 本机部署模式**：Hub 仅在同时配置 `tls_cert` 和 `tls_key` 时启用 HTTPS/WSS；两项都未配置时使用 HTTP/WS，默认只允许监听回环地址。若在可信网络或 TLS 反向代理后需要绑定非回环地址，须显式设置 `allow_insecure_http = true`。Bearer Token 和流量在该监听器上仍是明文；配置了 TLS 但证书或私钥无效时，Hub 会拒绝启动而不是降级。跨机直连应使用 SSH 或 HTTPS/WSS。
 *   **密钥零入库约束**：`state.redb` 与 `blobs/` 严禁存储任何明文或密文上游 LLM API Key、MCP 凭据或节点私钥（该约束由写入方及阶段 4+ 外围扩展在结构化 schema 层强制保障，内核 `store` 保持领域无关）；离线 `sheepcote debug db-dump` 强制脱敏 `token_hashes`，Hub 与 Worker 审计日志严禁记录凭据明文。
@@ -464,7 +443,7 @@
 | **Windows Worker 登录会话限制** | Windows Worker 运行在用户登录会话计划任务（避开 Session 0 对 ConPTY 的隔离），无人值守重启后在人工登录前不会自启，且用户注销会终止 `DETACHED_PROCESS` `holder` 及托管 PTY。 | 明确记录为 Windows 桌面节点平台边界；面向 7×24 无人值守 Worker 节点建议部署在 Linux 主机或启用持久化后台运行的 WSL2/专用受控桌面会话。 |
 | **单进程 `holder` 致命故障半径** | 每节点单一 `sheepcote-holder` 虽对 Rust panic 做会话级隔离，但无法隔离 `abort`、OOM 或底层 Win32/ConPTY FFI 内存损坏，极端故障会中断本机全部交互式 PTY。 | 保持 `sheepcote-holder` 无网络、无 VT 解析器、无重依赖以最小化崩溃面；非交互 Agent 与 MCP 默认走 `machine.exec_stream` 不占 PTY；`core` 探测到 `holder` 异常退出时自动拉起新 `holder` 并经 `events.emit` 上报 `TerminalExited` 通知上层调度器重试。 |
 | **延后 Hub E2EE 与调用方验签的残余暴露面** | v1 Hub 可见全部任务、控制面参数与 `Ch >= 1` 交互流明文。 | 强制全链路 SSH / TLS 1.3 + mTLS 传输加密；默认不把 Hub 暴露公网；Worker 零入站监听并通过 `WorkerLocalSandbox` 硬性限制文件系统与可执行命令范围；敏感凭证严禁写入 `store`；高敏感需求留待 v1.x+ 基于 `params._meta` 与 `content_encoding` 统筹增补端到端加密与调用方验签。 |
-| **同 OS 用户子进程环境权限与 `OSC 7501` 伪造** | 本地 `LocalIpc` 与 `holder` 以 OS 用户边界作为唯一信任边界（同 `tmux`/`ssh-agent`/`herdr-core`），且 `machine_allowed_roots`/`allowed_exec_prefixes` 仅守卫 RPC 入口，无法阻止同一 OS 用户下的子进程直接读写本机 IPC 或环境文件；受控程序输出任意文本也可能伪造 `OSC 7501` 状态。 | 对不可信多用户或高隔离需求负载共享同一台宿主机场景，必须按用户分配独立 OS 账号或容器隔离；上层调度器应结合进程退出码、超时与任务输出校验而非盲信单一 `OSC 7501` `done` 信号。 |
+| **同 OS 用户子进程环境权限与 `OSC 7501` 伪造** | 本地 `LocalTransport` 与 `holder` 以 OS 用户边界作为唯一信任边界（同 `tmux`/`ssh-agent`/`herdr-core`），且 `machine_allowed_roots`/`allowed_exec_prefixes` 仅守卫 RPC 入口，无法阻止同一 OS 用户下的子进程直接读写本机 IPC 或环境文件；受控程序输出任意文本也可能伪造 `OSC 7501` 状态。 | 对不可信多用户或高隔离需求负载共享同一台宿主机场景，必须按用户分配独立 OS 账号或容器隔离；上层调度器应结合进程退出码、超时与任务输出校验而非盲信单一 `OSC 7501` `done` 信号。 |
 
 --------------------------------------------------------------------------------
 
@@ -571,7 +550,7 @@
 *   **`WorkerLocalSandbox` 与跨平台进程隔离**：
     *   `allowed_exec_prefixes: Vec<Vec<String>>`（每条前缀内部 `Vec<String>` 须非空；外层空列表拒绝一切执行），同时约束 `terminal.run` 与 `machine.exec*`；禁止隐式 `sh -c`/`cmd /c`。当白名单首元素为裸命令名（无路径分隔符，如 `["git"]`）时，强制要求请求 `argv[0]` 同样不含路径分隔符再按 `PATH` 解析匹配（阻断 `/tmp/git` 仿冒）。
     *   `FilesystemUploadTarget::TerminalStaging` 写入 `<worker_state_dir>/staging/terminals/<terminal_id>/<sanitized_filename>`（不要求 `<worker_state_dir>` 位于 `machine_allowed_roots` 内）；`sanitized_filename` 拒绝 `/`、`\`、`..`、`:`、控制字符与 Windows 保留设备名且 `<= 128` UTF-8 字节。
-    *   Unix PTY、Windows PTY 与 `machine.exec*` 统一按 `strip_env_prefixes = ["SHEEPCOTE_"]` 剥离敏感环境变量；`pty_windows.rs` 调 `CreateProcessW` 时按 `CommandLineToArgvW` 逆向规则逐参数转义引号与反斜杠。
+    *   Unix PTY、Windows PTY 与 `machine.exec*` 统一按 `strip_env_prefixes = ["SHEEPCOTE_"]` 剥离敏感环境变量；`pty/windows.rs` 调 `CreateProcessW` 时按 `CommandLineToArgvW` 逆向规则逐参数转义引号与反斜杠。
 *   **`redb` 18 张物理 `TableDefinition<K, V>`（分 13 组逻辑实体与索引）**：
     值统一采用紧凑 UTF-8 `serde_json` 字节；落盘截止时间统一为 Unix Epoch 毫秒 `u64`（运行期按 `boot_unix_ms + Instant::elapsed()` 单调推进，重启时基于系统时钟恢复）；`InboxState` 持久化 `#[repr(u8)]` 固定为：`Queued = 0`、`Delivered = 1`、`Acked = 2`、`Held = 3`、`Done = 4`、`Failed = 5`：
 
@@ -601,17 +580,17 @@
 #### D. 跨 Crate 端口、本地 IPC 线格式与 Hub 中继不变量
 
 *   **`sheepcote-core/src/ports.rs` dyn 兼容接口骨架**（全部异步 trait 标注 `#[async_trait::async_trait]`）：
-    *   `TransportKind`: `LocalIpc | SshDirect | SshReverseTunnel | WebSocketDirect | WebSocketReverseTunnel | ViaPipe | HttpRpc`。
+    *   `TransportKind`: `Local | SshDirect | SshReverseTunnel | WebSocketDirect | WebSocketReverseTunnel | ViaPipe | HttpRpc`。
     *   `CallContext`: `{ principal: PrincipalRecord, transport_kind: TransportKind, is_framed: bool, max_blocking_timeout: Option<Duration>, conn_id: u64 }`。
     *   `FrameReader`: `async fn next_frame(&mut self) -> Result<Option<Frame>>;`；`FrameWriter`: `async fn write_frame(&mut self, frame: Frame) -> Result<()>; async fn flush(&mut self) -> Result<()>;`。
     *   `SessionTransport`: `fn kind(&self) -> TransportKind; fn into_split(self: Box<Self>) -> (Box<dyn FrameReader>, Box<dyn FrameWriter>);`。
     *   `RpcDispatcher`: `async fn dispatch(&self, ctx: &CallContext, req: RpcRequest) -> RpcResponse;`；`SessionAcceptor`: `async fn accept_session(&self, principal: PrincipalRecord, transport: Box<dyn SessionTransport>);`；`TransportDialer`: `async fn dial_reverse_tunnel(&self, cfg: &WorkerConfig) -> Result<Box<dyn SessionTransport>>;`、`async fn spawn_via_pipe(&self, cmd: &str, args: &[String]) -> Result<Box<dyn SessionTransport>>;`；`EventStreamSource`: `async fn subscribe_events(&self, principal: &PrincipalRecord, cursor: Option<EventCursor>, scopes: Vec<EventScope>) -> Result<EventReceiver>;`；`Authenticator`: `async fn verify_ssh_pubkey(&self, fp: &str) -> Result<Option<PrincipalRecord>>;`、`async fn verify_bearer_token(&self, raw: &str) -> Result<Option<PrincipalRecord>>;`、`async fn verify_mtls_cert(&self, der_sha256: &str) -> Result<Option<PrincipalRecord>>;`、`async fn enroll_with_token(&self, raw: &str, machine_id: &str, ssh_pubkey: &str) -> Result<EnrollmentResult>;`；`HealthMetricsSource`: `fn health_status(&self) -> HealthSnapshot;`、`fn render_prometheus_metrics(&self) -> String;`；`ConfigReloader`: `async fn reload_from_disk(&self) -> Result<Vec<String>>;`。
-*   **`HolderIpcProto` 二进制线格式**（单连接复用全部 `terminal_id`，`len: u32 LE` 为后续 `1B tag + payload` 总字节数，单帧硬上限 `4 MiB`，`protocol_version = 1`，版本不匹配返 `Error { code: "version_mismatch", server_version: 1 }` 并断连）：
+*   **`HolderProtocol` 二进制线格式**（单连接复用全部 `terminal_id`，`len: u32 LE` 为后续 `1B tag + payload` 总字节数，单帧硬上限 `4 MiB`，`protocol_version = 1`，版本不匹配返 `Error { code: "version_mismatch", server_version: 1 }` 并断连）：
     *   原始字节二进制帧（免 Base64）：`0x10 = Write`（`tid_len: u16 LE | tid_utf8 | raw_bytes`）、`0x20 = Output`（`tid_len: u16 LE | tid_utf8 | stream_offset: u64 LE | raw_bytes`）。
     *   JSON 控制/事件帧（请求帧带 `req_id: u64` 与 `0x1F` 配对）：`0x01 = Hello { protocol_version: 1 }`、`0x02 = HelloAck { protocol_version: 1, holder_pid }`、`0x03 = Spawn`、`0x04 = Resize`、`0x05 = Signal`、`0x06 = Kill`、`0x07 = AttachFromOffset`、`0x08 = ListActive`、`0x09 = TriggerRedraw`、`0x1F = RpcReply { req_id, ok, result?, error? }`、`0x21 = StreamGap { terminal_id, skipped_bytes, new_offset }`、`0x22 = ForegroundProcess { terminal_id, pid, command }`、`0x23 = Exited { terminal_id, exit_code?, signal? }`。
     *   生命周期：新 `core` 重连主动驱逐旧 `core` 连接并按 `AttachFromOffset` 续传；`holder` 持 `<runtime_dir>/holder.lock` 排他锁防双起；`core` 自动拉起 `holder` 后以 `50ms -> 200ms` 退避轮询就绪（总超时 `5s`）。
-*   **`LocalIpc` 交接与 `ViaPipe` 生命周期**：
-    *   `LocalIpc` 接受连接后在轻量 Plain 读循环中用 `BytesMut` 逐行处理 JSON-RPC；收到 `system.hello { framed: true }` 写出 `\n` 响应后，将剩余未消费 `BytesMut` 前缀连同底层流封装为 `FramedLocalTransport` 移交 `SessionAcceptor`；OS 用户放行的 `LocalIpc` 连接统一赋予合成主体 `PrincipalRecord { id: "local-admin", roles: ["admin"], allowed_methods: ["*"], allowed_namespaces: { "*": ReadWrite }, allowed_machines: ["*"] }`；`sheepcote connect --stdio` 为双向透明字节桥接器。POSIX 监听前 `connect()` 探测旧 socket，仅 `ConnectionRefused` 时 `unlink()`；Windows Named Pipe 首个实例设独占，每次 `accept` 后立即异步创建下一实例。
+*   **`LocalTransport` 交接与 `ViaPipe` 生命周期**：
+    *   `LocalTransport` 接受连接后在轻量 Plain 读循环中用 `BytesMut` 逐行处理 JSON-RPC；收到 `system.hello { framed: true }` 写出 `\n` 响应后，将剩余未消费 `BytesMut` 前缀连同底层流封装为 `FramedLocalTransport` 移交 `SessionAcceptor`；OS 用户放行的 `LocalTransport` 连接统一赋予合成主体 `PrincipalRecord { id: "local-admin", roles: ["admin"], allowed_methods: ["*"], allowed_namespaces: { "*": ReadWrite }, allowed_machines: ["*"] }`；`sheepcote connect --stdio` 为双向透明字节桥接器。POSIX 监听前 `connect()` 探测旧 socket，仅 `ConnectionRefused` 时 `unlink()`；Windows Named Pipe 首个实例设独占，每次 `accept` 后立即异步创建下一实例。
     *   `ViaPipe` 由 Hub 在启动加载 `machines` 表与 `machine.add` 时拉起常驻监督任务（`2s -> 5s -> 30s` 带抖动重启，`machine.remove` 终止子进程）；建连后 Hub 主动发 `system.hello { framed: true }`，调 `system.status` + `terminal.list` 对账 `terminals_active`，并向远端发起 `events.subscribe` 转发 `TerminalStatusChanged`/`TerminalExited` 回 Hub `EventBus`。
 *   **Hub 中继与双向复用硬不变量**：
     1. **Ch 0 双向分派与 `id` 重映射**：`session.rs` 按字段存在性分流 Request（`method`+`id`）、Notification（仅 `method`）、Response（`result`/`error`+`id`）；`hub_relay.rs` 为每条出站隧道维护单调 `u64` `forwarded_rpc_id` 映射表，隧道断开时立即向全部挂起请求返回 `ErrorKind::Unavailable`。
@@ -679,7 +658,7 @@
 
 ---
 
-#### Crate 2：`./crates/sheepcote-core/`（跨层端口、共享配置、`HolderIpcProto` 与零网络 `local_ipc`）
+#### Crate 2：`./crates/sheepcote-core/`（跨层端口、共享配置与零网络 `local_transport`）
 
 ##### 11. `./crates/sheepcote-core/Cargo.toml` & `./crates/sheepcote-core/src/lib.rs` (Create)
 *   **Type / Scope**：轻量跨层边界 Crate（无网络、无加密、无路径规范化依赖）
@@ -691,11 +670,10 @@
     *   `ports.rs`：按 §C/§D 实现 `PrincipalRecord`、`NamespaceAccess`、`TransportKind`、`CallContext`、`FrameReader`、`FrameWriter`、`SessionTransport`、`TransportDialer`、`RpcDispatcher`、`SessionAcceptor`、`EventStreamSource`、`Authenticator`、`HealthMetricsSource` 与 `ConfigReloader`。
     *   `config.rs`：定义 §E 的 `HubConfig`（含 `BootstrapPrincipal`）与 `WorkerConfig` 结构及默认值校验，供 `sheepcote-runtime` 热重载与根 CLI 加载共用。
 
-##### 13. `./crates/sheepcote-core/src/holder_ipc.rs` & `./crates/sheepcote-core/src/local_ipc/`（`mod.rs`, `unix.rs`, `windows.rs`） (Create)
-*   **Type / Scope**：`core <-> holder` 二进制 IPC 协议与跨平台 OS 用户边界 `local_ipc` 底座
+##### 13. `./crates/sheepcote-core/src/local_transport/`（`mod.rs`, `unix.rs`, `windows.rs`） (Create)
+*   **Type / Scope**：跨平台、受 OS 用户边界保护的本地传输，供 OpenRPC、Herdr 和 Holder 复用。
 *   **Proposed Changes**：
-    *   `holder_ipc.rs`：按 §D 实现完整 `HolderIpcProto` 帧编解码（`4B u32 LE len` + `1B tag` + 原始字节/JSON 载荷，单帧上限 `4 MiB`，`protocol_version = 1`）。
-    *   `local_ipc/{mod.rs, unix.rs, windows.rs}`：提供 OS 用户边界本地 IPC（POSIX `0700` 运行目录 + `0600` Socket + 启动前 `connect()` 探测清理陈旧 socket；Windows Named Pipe 当前用户 SID DACL + 拒绝远端客户端 + 首个实例独占与 `accept` 循环重建）。
+    *   `local_transport/{mod.rs, unix.rs, windows.rs}`：提供 OS 用户边界本地 IPC（POSIX `0700` 运行目录 + `0600` Socket + 启动前 `connect()` 探测清理陈旧 socket；Windows Named Pipe 当前用户 SID DACL + 拒绝远端客户端 + 首个实例独占与 `accept` 循环重建）。
 
 ---
 
@@ -729,7 +707,7 @@
 
 ##### 19. `./crates/sheepcote-transport/Cargo.toml` & `./crates/sheepcote-transport/src/lib.rs` (Create)
 *   **Type / Scope**：双栈传输适配 Crate（仅依赖 `proto` + `ports`）
-*   **Proposed Changes**：复用 `sheepcote-core::local_ipc` 暴露 OpenRPC `LocalIpc` 监听（按 §D 实现 Plain→Framed 无损交接并赋予合成 `local-admin` 主体），通过 `sheepcote-core::ports` 对接 `runtime`（经 `Authenticator` 鉴权、经 `HealthMetricsSource` 暴露监控端点）。
+*   **Proposed Changes**：复用 `sheepcote_core::local_transport` 暴露 OpenRPC `LocalTransport` 监听（按 §D 实现 Plain→Framed 无损交接并赋予合成 `local-admin` 主体），通过 `sheepcote-core::ports` 对接 `runtime`（经 `Authenticator` 鉴权、经 `HealthMetricsSource` 暴露监控端点）。
 
 ##### 20. `./crates/sheepcote-transport/src/ssh/`（`mod.rs`, `server.rs`, `client.rs`, `via.rs`）与 `./crates/sheepcote-transport/examples/stdio_bridge.rs` (Create)
 *   **Type / Scope**：Hub 内嵌 `russh` 服务端、Worker 出站客户端、`--via` 穿透管道与阶段 2 测试桥接辅助程序
@@ -737,7 +715,7 @@
     *   `server.rs`：仅用于 Hub 的内嵌 `russh` 服务端（默认 `:2222`），显式 `set_nodelay(true)` + `run_stream`；持久化 Ed25519 主机密钥；支持常规 Ed25519 公钥登录 `sheepcote-connect`/`sheepcote-tunnel`（字节 0 起 Framed）以及 `username = "enroll"` + 短期 Token 登录 `sheepcote-enroll` 子系统（单行 `\n` JSON 换证后关闭通道）。
     *   `client.rs`：纯 Rust `russh` 出站客户端（显式 `set_nodelay(true)` + `connect_stream`），承载 CLI 直连、`sheepcote-enroll` 短期 Token 入网（含 `--hub-fingerprint` / `--trust-on-first-use` 校验）与 Worker 出站反向隧道（带抖动指数退避重连）。
     *   `via.rs`：外部管道适配器（`wsl.exe`、`kubectl exec -i`、标准 SSH 管道），驱动 Plain 行协议无损切换至 9 字节 Framed。
-    *   `examples/stdio_bridge.rs`（阶段 2 测试辅助程序）：轻量 `stdin/stdout <-> LocalIpc` 桥接器，供阶段 2 `parity_stage2_stub.rs` 参数化验证 `ViaPipe`（阶段 3 切换至真实 `sheepcote connect --stdio`）。
+    *   `examples/stdio_bridge.rs`（阶段 2 测试辅助程序）：轻量 `stdin/stdout <-> LocalTransport` 桥接器，供阶段 2 `parity_stage2_stub.rs` 参数化验证 `ViaPipe`（阶段 3 切换至真实 `sheepcote connect --stdio`）。
 
 ##### 21. `./crates/sheepcote-transport/src/http/`（`mod.rs`, `server.rs`, `ws_adapter.rs`, `client.rs`, `sse.rs`） (Create)
 *   **Type / Scope**：Hub `axum` 0.8 HTTP/WebSocket 服务端、出站 HTTPS/WSS 客户端与 SSE 适配层
@@ -752,23 +730,25 @@
 #### Crate 5：`./crates/sheepcote-holder/`（每节点独立无网络 PTY 守护进程）
 
 ##### 22. `./crates/sheepcote-holder/Cargo.toml` & `./crates/sheepcote-holder/src/lib.rs` (Create)
-*   **Type / Scope**：独立无网络 PTY 托管 Crate（仅依赖 `proto` + `ports`、POSIX `portable-pty` 与 OS 进程原语）
+*   **Type / Scope**：共享协议、Worker 客户端与独立的 PTY 守护进程；仅服务端启用 POSIX `portable-pty` 或 Windows ConPTY。
 *   **Proposed Changes**：启动获取 `<runtime_dir>/holder.lock` 排他锁防双起；校验 `HolderHello { protocol_version: 1 }` 握手并维持会话级 panic 隔离主循环（单终端异常不影响其他终端或导致守护进程退出）；不引入任何网络或加密依赖。
 
-##### 23. `./crates/sheepcote-holder/src/ring.rs`, `pty_unix.rs`, `pty_windows.rs`, `ipc_server.rs` (Create)
-*   **Type / Scope**：单环形缓冲、跨平台 PTY 进程树管理与可重连 IPC 服务
+##### 23. `./crates/sheepcote-holder/src/protocol.rs`, `client.rs`, `ring.rs`, `pty/unix.rs`, `pty/windows.rs`, `supervisor.rs` (Create)
+*   **Type / Scope**：协议编解码、客户端重连、环形缓冲与跨平台 PTY 进程树管理
 *   **Proposed Changes**：
+    *   `protocol.rs`：按 §D 实现完整 `HolderProtocol` 帧编解码（`4B u32 LE len` + `1B tag` + 原始字节/JSON 载荷，单帧上限 `4 MiB`，`protocol_version = 1`）。
+    *   `client.rs`：复用 `sheepcote_core::local_transport` 探测本机 `holder`，支持像素级 `Resize` 透传，未运行时以脱离会话方式自动拉起 `sheepcote holder` 并按 `50ms -> 200ms`（总超时 `5s`）轮询就绪。
     *   `ring.rs`：每 PTY 单条 `2 MiB` 按单调 `stream_offset` 索引的环形缓冲（永不阻塞 PTY 读线程）；消费端落后超 `2 MiB` 时推进读游标并发出显式 `StreamGap`。
-    *   `pty_unix.rs`：基于 `portable-pty` 托管 POSIX PTY，按 `strip_env_prefixes` 剥离敏感环境变量，周期上报前台进程组，响应重绘请求执行 `cols ± 1` 抖动触发 `SIGWINCH` 屏幕重绘，并保证终止时回收整组子进程无僵尸。
-    *   `pty_windows.rs`：直调 Win32 ConPTY（`CreatePseudoConsole` + 按 `CommandLineToArgvW` 逆向规则严格转义参数 + `CREATE_SUSPENDED` 创建子进程并先绑定 `Windows Job Object` 再恢复执行，消除挂载竞态），按 `strip_env_prefixes` 剥离敏感环境变量；经 ConPTY 输入管道投递 ETX（`0x03`）中断；经 `Windows Job Object` 探测活动进程树并在终止时完整清除整棵子进程树；响应重绘请求对 `ResizePseudoConsole` 执行 `cols ± 1` 抖动触发屏幕重绘。
-    *   `ipc_server.rs`：复用 `sheepcote-core::local_ipc` 监听受 OS 用户边界保护的本机 `holder` 端点，使用 `HolderIpcProto` 二进制帧，新 `core` 重连时主动驱逐旧连接并从 `stream_offset` 续传。
+    *   `pty/unix.rs`：基于 `portable-pty` 托管 POSIX PTY，按 `strip_env_prefixes` 剥离敏感环境变量，周期上报前台进程组，响应重绘请求执行 `cols ± 1` 抖动触发 `SIGWINCH` 屏幕重绘，并保证终止时回收整组子进程无僵尸。
+    *   `pty/windows.rs`：直调 Win32 ConPTY（`CreatePseudoConsole` + 按 `CommandLineToArgvW` 逆向规则严格转义参数 + `CREATE_SUSPENDED` 创建子进程并先绑定 `Windows Job Object` 再恢复执行，消除挂载竞态），按 `strip_env_prefixes` 剥离敏感环境变量；经 ConPTY 输入管道投递 ETX（`0x03`）中断；经 `Windows Job Object` 探测活动进程树并在终止时完整清除整棵子进程树；响应重绘请求对 `ResizePseudoConsole` 执行 `cols ± 1` 抖动触发屏幕重绘。
+    *   `supervisor.rs`：复用 `sheepcote_core::local_transport` 监听受 OS 用户边界保护的本机 `holder` 端点，使用 `HolderProtocol` 二进制帧，新 `core` 重连时主动驱逐旧连接并从 `stream_offset` 续传。
 
 ---
 
 #### Crate 6：`./crates/sheepcote-runtime/`（会话调度、多跳中继、安全引擎、独立审计、VT 扫描与 8 个内核服务）
 
 ##### 24. `./crates/sheepcote-runtime/Cargo.toml` & `./crates/sheepcote-runtime/src/lib.rs` (Create)
-*   **Type / Scope**：核心运行时 Crate（依赖 `proto` + `ports` + `storage` 与纯 Rust VT/路径规范化库；不依赖 `sheepcote-holder` 与 `sheepcote-transport`）
+*   **Type / Scope**：核心运行时 Crate（依赖 `proto` + `ports` + `storage` 与纯 Rust VT/路径规范化库；Worker 使用 `sheepcote-holder` 客户端，不依赖 `sheepcote-transport`）
 *   **Proposed Changes**：实现 `sheepcote-core::ports` 的全部入站与服务端口（`RpcDispatcher`、`SessionAcceptor`、`EventStreamSource`、`Authenticator`、`HealthMetricsSource`），并接收根二进制注入的 `TransportDialer` 与 `ConfigReloader`。
 
 ##### 25. `./crates/sheepcote-runtime/src/security.rs` & `./crates/sheepcote-runtime/src/audit.rs` (Create)
@@ -785,16 +765,16 @@
 *   **Type / Scope**：Hub 多跳路由、`ViaPipe` 监督器与响应方奇偶 Channel 重映射器（阶段 2 落地）
 *   **Proposed Changes**：按 §D 全部中继不变量维护反向隧道、`Standalone` 内存双工 `"local"` 与常驻 `--via` 监督任务（启动加载 `machines`、`machine.add`/`remove` 启停、建连后自动 `hello` + 对账 `terminals_active` + 订阅远端事件）统一路由表及单调 `conn_id` CAS 接管；维护 Ch 0 `forwarded_rpc_id` 重映射表（断连统一返 `Unavailable`）；仅对 4 个跨机中继流式方法改写 `result.channel`；维护 FIFO `ClosePayload` 透传、每通道 `256 KiB` 缓冲与静态预留的全局 `128 MiB` 硬上限（精确 `512` 条上限，超限返 `ErrorKind::Busy`）。
 
-##### 28. `./crates/sheepcote-runtime/src/vt.rs` & `./crates/sheepcote-runtime/src/holder_client.rs` (Create)
-*   **Type / Scope**：纯 Rust VT 屏幕状态、`OSC 7501` 扫描、ANSI 快照序列化与 `holder` 自动拉起/IPC 客户端
-*   **Proposed Changes**：`vt.rs` 通过共享单专用 OS 线程（`sheepcote-vt` Single VT Actor）托管 `!Send` 的 `libghostty_vt::Terminal`（启用 `kitty-graphics`）与 `key::Encoder`，保留字节级 `OSC 7501` 扫描器，提供双档位 `VT Formatter` 快照（`FirstPaint` 预算保护 + `ViewportOnly` 慢观察者重置）、`PLAIN Formatter` 软折行还原读屏、增量尾部窗口 `MatchOutput`、模式感知 `KeyEncoder`、Focus 编码、无头 `on_pty_write` 应答与 `StreamGap` `CAN (0x18)` 复位；`holder_client.rs` 复用 `sheepcote-core::local_ipc` 探测本机 `holder`，支持像素级 `Resize` 透传，未运行时以脱离会话方式自动拉起 `sheepcote holder` 并按 `50ms -> 200ms`（总超时 `5s`）轮询就绪。
+##### 28. `./crates/sheepcote-runtime/src/vt.rs` (Create)
+*   **Type / Scope**：纯 Rust VT 屏幕状态、`OSC 7501` 扫描、ANSI 快照序列化
+*   **Proposed Changes**：`vt.rs` 通过共享单专用 OS 线程（`sheepcote-vt` Single VT Actor）托管 `!Send` 的 `libghostty_vt::Terminal`（启用 `kitty-graphics`）与 `key::Encoder`，保留字节级 `OSC 7501` 扫描器，提供双档位 `VT Formatter` 快照（`FirstPaint` 预算保护 + `ViewportOnly` 慢观察者重置）、`PLAIN Formatter` 软折行还原读屏、增量尾部窗口 `MatchOutput`、模式感知 `KeyEncoder`、Focus 编码、无头 `on_pty_write` 应答与 `StreamGap` `CAN (0x18)` 复位。
 
 ##### 29. `./crates/sheepcote-runtime/src/services/`（`mod.rs`, `router.rs`, `system.rs`, `terminal.rs`, `filesystem.rs`, `store.rs`, `agent.rs`, `inbox.rs`, `events.rs`, `machine.rs`） (Create)
 *   **Type / Scope**：8 个内核命名空间业务逻辑与路由
 *   **Proposed Changes**：
     *   `router.rs`：提取嵌套 `params._meta`（跨机转发前缺失 `trace_id` 时生成 ULID 注入）；按 `CallContext` 校验非 Framed / `HttpRpc` 下的 `UnsupportedMode` 与 `25s` 阻塞上限；Hub 端执行 `HubPolicyEngine` + `BTreeMap` 规范化哈希幂等 + 拦截转发成功的 `terminal.run`/`label`/`kill` 响应原子同步 `redb::terminals_active`；Worker 端执行 `WorkerLocalSandbox`；按 §E 处理 `machine: None` 路由；记录 Hub/Worker 本地 `audit`。
     *   `system.rs`：处理 `system.hello`（含 `protocol_generation` 与 `framed` 别名）、`system.ping`、`rpc.discover`、`system.status`（含 `server.status` 别名）、`system.reload`（经 `ConfigReloader` 重载且不覆盖 `redb::principals`）、`system.inspect` 以及 `admin` 专属的 `system.principal_upsert`（支持 `token_mode: Keep | Append | Replace`）/`principal_revoke`（驱逐活跃会话）/`principal_list` 与 `system.token_create`。
-    *   `terminal.rs`：Worker 侧对接 `holder_client.rs`；实现人机防冲突立即退避（按 §B 计算 `retry_after_ms`，含 `draft_idle_timeout_s = 60s` 自动清除草稿锁，只读 `attach` 观察者丢弃输入帧且不重置静默计时）、`wait` 谓词、`report_status` 侧信道与单观察者 `> 4 MiB` 背压全屏 ANSI 快照重绘。
+    *   `terminal.rs`：Worker 侧对接 `sheepcote_holder::HolderClient`；实现人机防冲突立即退避（按 §B 计算 `retry_after_ms`，含 `draft_idle_timeout_s = 60s` 自动清除草稿锁，只读 `attach` 观察者丢弃输入帧且不重置静默计时）、`wait` 谓词、`report_status` 侧信道与单观察者 `> 4 MiB` 背压全屏 ANSI 快照重绘。
     *   `filesystem.rs`：Worker 经 `WorkerLocalSandbox` 校验 `machine_allowed_roots`（`TerminalStaging` 写入 `<worker_state_dir>/staging/terminals/<terminal_id>/<sanitized_filename>`，受 `terminal_staging_quota = 256MiB`、`node_staging_quota = 1GiB` 配额限制并自动清理），实现 `read`（原文 `<= 1 MiB`）/`write`（含 Windows 文件共享冲突有界重试）/`edit`（有序唯一匹配原子落盘）及带流完成屏障的对称 `upload`/`download`。
     *   `store.rs`：对接 `StorageHandle`，保持领域无关，实现乐观锁版本、`ttl_seconds`、7 天 `tombstone`、`inline_blobs` 与磁盘 `blobs/` 统一内容寻址读取（携带 `msg_id` 且 `store_meta` 已覆盖/过期/删除时，从 `inbox_active`/`inbox_archive` 解析 `StoreRef` 合成 `StoreObjectMeta` 并按 `size_bytes <= 64 KiB` 探测 `inline_blobs` 或 `blobs/`）与变更推送 `EventBus`。
     *   `agent.rs`：管理 `owner_principal_id` / `allowed_pollers` / `allow_from` 校验、内存 `presence`/`last_seen_ms`（45s 心跳超时置离线）与标签检索、`unregister` 待处理任务检查。
@@ -810,9 +790,9 @@
 *   **Type / Scope**：统一单二进制 CLI 装配入口（装配工作空间内全部 6 个内部 crate）
 *   **Proposed Changes**：
     *   `hub.rs`：`sheepcote hub [--with-local-worker]` 启动 Hub（可选进程内双工挂载本机 `"local"` Worker）。
-    *   `core.rs`：`sheepcote core` 读取 `<worker_state_dir>/` 已落盘凭据运行 Worker 守护进程并维持 SSH/WSS 反向隧道与本机 `LocalIpc`。
-    *   `connect.rs`：`sheepcote connect <hub_url> --token <short_token> [--machine-id <id>] [--hub-fingerprint <sha256> | --trust-on-first-use] [--run]` 完成一次性双栈换证落盘（加 `--run` 直接进入 `core` 运行循环）；隐藏模式 `connect --stdio` 为双向透明字节桥接远端 `LocalIpc`；另提供 `sheepcote rpc <method> [json]` 执行直接 RPC 调用。
-    *   `principal.rs`：承载 `principal add/rotate/revoke/list`（`rotate` 默认 `token_mode = Append`）与 `token create --role node --ttl 15m`；默认连本机 `LocalIpc` 在线调用 `system.principal_*`/`token_create`，仅显式传 `--offline --db-path <file>` 时直接读写 `redb`。
+    *   `core.rs`：`sheepcote core` 读取 `<worker_state_dir>/` 已落盘凭据运行 Worker 守护进程并维持 SSH/WSS 反向隧道与本机 `LocalTransport`。
+    *   `connect.rs`：`sheepcote connect <hub_url> --token <short_token> [--machine-id <id>] [--hub-fingerprint <sha256> | --trust-on-first-use] [--run]` 完成一次性双栈换证落盘（加 `--run` 直接进入 `core` 运行循环）；隐藏模式 `connect --stdio` 为双向透明字节桥接远端 `LocalTransport`；另提供 `sheepcote rpc <method> [json]` 执行直接 RPC 调用。
+    *   `principal.rs`：承载 `principal add/rotate/revoke/list`（`rotate` 默认 `token_mode = Append`）与 `token create --role node --ttl 15m`；默认连本机 `LocalTransport` 在线调用 `system.principal_*`/`token_create`，仅显式传 `--offline --db-path <file>` 时直接读写 `redb`。
     *   `debug.rs` & `schema.rs`：离线 `debug db-dump --db-path <file>`（仅用于停服/崩溃现场或 `.bak` 快照，自动脱敏 `token_hashes`）、`debug compact`（低峰循环 `redb` 压缩）、`schema`（复用 `sheepcote-proto` 导出）。
     *   `holder.rs` & `config.rs`：隐藏 `holder` 子命令；`config.rs` 加载 §E 配置并向 `runtime` 注入 `ConfigReloader`（支持 `system.reload` RPC 与 Unix `SIGHUP`）。
 
@@ -821,7 +801,7 @@
 *   **Proposed Changes**：
     *   `tests/common/{mod.rs, stub_services.rs, shaper.rs}`（阶段 2）：提供阶段 2 内置 stub/echo RPC 与流式服务，以及零管理员权限的进程内用户态异步 TCP 代理 `shaper.rs`（令牌桶限速 10 Mbps + 双向各 25 ms 延迟队列模拟 50 ms RTT）。
     *   `parity_stage2_stub.rs`（阶段 2）：基于 `stub_services.rs` 与 `examples/stdio_bridge.rs` 验证 `herdr-core` 兼容别名、双栈 framed 传输、Hub 多跳中继、Ch 0 双向重映射、FIFO `ClosePayload` 与流完成屏障，参数化覆盖 6 种连接模式 + `POST /v1/rpc` / SSE `GET /v1/events`。
-    *   `parity_suite.rs`（阶段 3）：切换至全量 8 个真实内核服务与真实 `sheepcote connect --stdio`，覆盖 `HubPolicyEngine` ACL + 多用户 `EventBus` 隔离 + 附件隐式读授权（含 `inline_blobs` 覆盖不丢失）、`WorkerLocalSandbox`、双栈 `connect --token` 入网、在线 `principal`/`token` 管理与吊销驱逐、OS 用户边界 `LocalIpc` 与离线 `debug db-dump`；支持读取 `SHEEPCOTE_TEST_HUB_SSH_ADDR`、`SHEEPCOTE_TEST_HUB_WS_ADDR`、`SHEEPCOTE_TEST_HUB_SSH_FINGERPRINT`、`SHEEPCOTE_TEST_HUB_TLS_FINGERPRINT`、`SHEEPCOTE_TEST_TOKEN`、`SHEEPCOTE_TEST_ADMIN_TOKEN` 执行 `(Windows Hub <-> Linux Worker)` 跨 OS 矩阵。
+    *   `parity_suite.rs`（阶段 3）：切换至全量 8 个真实内核服务与真实 `sheepcote connect --stdio`，覆盖 `HubPolicyEngine` ACL + 多用户 `EventBus` 隔离 + 附件隐式读授权（含 `inline_blobs` 覆盖不丢失）、`WorkerLocalSandbox`、双栈 `connect --token` 入网、在线 `principal`/`token` 管理与吊销驱逐、OS 用户边界 `LocalTransport` 与离线 `debug db-dump`；支持读取 `SHEEPCOTE_TEST_HUB_SSH_ADDR`、`SHEEPCOTE_TEST_HUB_WS_ADDR`、`SHEEPCOTE_TEST_HUB_SSH_FINGERPRINT`、`SHEEPCOTE_TEST_HUB_TLS_FINGERPRINT`、`SHEEPCOTE_TEST_TOKEN`、`SHEEPCOTE_TEST_ADMIN_TOKEN` 执行 `(Windows Hub <-> Linux Worker)` 跨 OS 矩阵。
     *   `backpressure_relay.rs`（阶段 2 基于 stub 激活，阶段 3 切换真实服务）：经 `shaper.rs` 在 10 Mbps / 50 ms RTT 下执行慢读下载（PR CI 默认 `24 MiB`，可通过 `SHEEPCOTE_BACKPRESSURE_BYTES=209715200` 切换 `200 MiB` 压测），断言单通道中继缓冲 `<= 256 KiB`、全局中继缓冲 `<= 128 MiB`（超限返 `Busy`）、Hub 内部转发 P95 `< 50 ms`、无中继通道/缓冲/在线状态泄漏及无死锁。
     *   `holder_recovery.rs`（阶段 3）：验证 `core` 脱离会话自动拉起 `holder`（含 `holder.lock` 与 `5s` 就绪轮询）、强制终止 `core` 与重启 Hub 后子进程 PID 不变且 `terminals_active` 归属权保留、突发 `> 2 MiB` 输出触发 `StreamGap` 与 `cols ± 1` 屏幕重绘且不阻塞子进程 `stdout`、跨平台 `terminal.kill` 完整清除整棵子进程树，以及 Windows ConPTY `terminal.report_status` 侧信道兜底。
 

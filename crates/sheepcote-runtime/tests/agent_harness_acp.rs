@@ -434,7 +434,7 @@ fn make_mock_profile(script: &Path) -> AgentProfileConfig {
 
 fn connect_framed_client(cloud: &Arc<CloudRuntime>, principal: PrincipalRecord) -> SessionHandle {
     let (client_t, server_t) =
-        InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 256);
+        InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
     let cloud_clone = Arc::clone(cloud);
     tokio::spawn(async move {
         use sheepcote_core::ports::SessionAcceptor;
@@ -1755,7 +1755,7 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
             _via_args: &[String],
         ) -> anyhow::Result<Box<dyn SessionTransport>> {
             let (cloud_side, worker_side) =
-                InMemoryTransport::pair(TransportKind::LocalIpc, TransportKind::LocalIpc, 256);
+                InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
             let w = Arc::clone(&self.via_worker);
             tokio::spawn(async move {
                 use sheepcote_core::ports::SessionAcceptor;
@@ -1900,7 +1900,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
     .await
     .unwrap();
 
-    let admin_ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::LocalIpc, 1);
+    let admin_ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 1);
 
     // Put an attachment in Cloud store BEFORE worker starts
     let put_r = cloud

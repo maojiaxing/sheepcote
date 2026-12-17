@@ -1,21 +1,23 @@
-//! Cross-layer port traits, shared config, `HolderIpcProto`, and zero-network `local_ipc`.
+//! Cross-layer port traits, shared config, and local transport.
 //!
 //! Deliberately avoids HTTP, SSH, TLS, or heavy path crates so `sheepcote-holder`
 //! stays minimal and network-free.
 
 pub mod config;
-pub mod holder_ipc;
-pub mod local_ipc;
+pub mod local_transport;
 pub mod ports;
 
+// Compatibility for Ewe versions that import the original local transport API.
+#[doc(hidden)]
+pub mod local_ipc {
+    pub use crate::local_transport::{
+        LocalListener as LocalIpcListener, LocalStream as LocalIpcStream, *,
+    };
+}
+
 pub use config::{parse_byte_size, CloudConfig, CloudRole, SheepcoteConfig, WorkerConfig};
-pub use holder_ipc::{
-    HolderActiveTerminal, HolderErrorPayload, HolderFrame, HolderIpcCodec, HolderIpcError,
-    HOLDER_MAX_FRAME_LEN, HOLDER_PROTOCOL_VERSION,
-};
-pub use local_ipc::{
-    resolve_runtime_dir, session_id_for_state_dir, LocalEndpointKind, LocalIpcListener,
-    LocalIpcStream,
+pub use local_transport::{
+    resolve_runtime_dir, session_id_for_state_dir, LocalEndpointKind, LocalListener, LocalStream,
 };
 pub use ports::{
     Authenticator, CallContext, ConfigReloader, EnrollmentResult, EventReceiver, EventStreamSource,

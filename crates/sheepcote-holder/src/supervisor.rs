@@ -1,29 +1,113 @@
-//! Reconnectable multiplexed `HolderIpcProto` server inside `sheepcote-holder`.
+//! Reconnectable multiplexed `HolderProtocol` server inside `sheepcote-holder`.
 //!
 //! - Enforces `HolderFrame::Hello { protocol_version: 1 }` handshake
 //! - Evicts previous `core` connection automatically when a new `core` reconnects
 //! - Replays ring buffer from `AttachFromOffset` and emits explicit `StreamGap` on overflow
 //! - Isolates command handling with `catch_unwind` so single-session errors never kill holder
 
+use crate::protocol::{
+    HolderActiveTerminal, HolderCodec, HolderErrorPayload, HolderFrame, HOLDER_PROTOCOL_VERSION,
+};
+use crate::pty::{PlatformPtySession, PtyEvent};
 use crate::ring::{RingRead, DEFAULT_RING_CAPACITY};
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
-use sheepcote_core::holder_ipc::{
-    HolderActiveTerminal, HolderErrorPayload, HolderFrame, HolderIpcCodec, HOLDER_PROTOCOL_VERSION,
+use sheepcote_core::local_transport::{
+    resolve_runtime_dir, LocalEndpointKind, LocalListener, LocalStream,
 };
-use sheepcote_core::local_ipc::{LocalEndpointKind, LocalIpcListener, LocalIpcStream};
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::codec::{FramedRead, FramedWrite};
 
+/// Exclusive OS file lock guard for `<runtime_dir>/holder.lock` preventing duplicate daemons.
+pub struct HolderLockGuard {
+    _file: File,
+    path: PathBuf,
+}
+
+impl HolderLockGuard {
+    pub fn acquire(state_dir: &Path) -> Result<Self> {
+        let runtime_dir = resolve_runtime_dir(state_dir);
+        std::fs::create_dir_all(&runtime_dir)
+            .with_context(|| format!("failed creating runtime dir {}", runtime_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let lock_path = runtime_dir.join("holder.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("failed opening holder lock {}", lock_path.display()))?;
+
+        lock_file_exclusive_nonblocking(&file)?;
+
+        Ok(Self {
+            _file: file,
+            path: lock_path,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 #[cfg(unix)]
-use crate::pty_unix::{PtyEvent, UnixPtySession as PlatformPtySession};
+fn lock_file_exclusive_nonblocking(file: &File) -> Result<()> {
+    use nix::fcntl::{Flock, FlockArg};
+    // Acquire non-blocking exclusive flock via raw libc::flock without moving File ownership
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    let _ = Flock::<File>::lock; // keep nix::fcntl referenced cleanly
+    let ret = unsafe { nix::libc::flock(fd, nix::libc::LOCK_EX | nix::libc::LOCK_NB) };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(anyhow!(
+            "holder.lock is already held by another sheepcote-holder instance: {err}"
+        ));
+    }
+    let _ = FlockArg::LockExclusiveNonblock;
+    Ok(())
+}
+
 #[cfg(windows)]
-use crate::pty_windows::{PtyEvent, WindowsPtySession as PlatformPtySession};
+fn lock_file_exclusive_nonblocking(file: &File) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as HANDLE,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut ov,
+        )
+    };
+    if ok == 0 {
+        return Err(anyhow!(
+            "holder.lock is already held by another sheepcote-holder instance: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
 
 const STREAM_CHUNK_SIZE: usize = 32 * 1024;
 
@@ -97,13 +181,14 @@ impl HolderState {
     }
 }
 
-/// Runs the reconnectable `sheepcote-holder` IPC server until `shutdown` signals `true`.
-pub async fn run_holder_ipc_server(
+/// Locks the holder endpoint and supervises PTYs until shutdown.
+pub async fn run_holder_daemon(
     state_dir: &Path,
     ring_capacity: usize,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let listener = LocalIpcListener::bind(state_dir, LocalEndpointKind::Holder)
+    let _lock = HolderLockGuard::acquire(state_dir)?;
+    let listener = LocalListener::bind(state_dir, LocalEndpointKind::Holder)
         .with_context(|| format!("failed binding holder IPC in {}", state_dir.display()))?;
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<PtyEvent>();
@@ -185,13 +270,10 @@ pub async fn run_holder_ipc_server(
     Ok(())
 }
 
-async fn handle_core_connection(
-    stream: LocalIpcStream,
-    state: Arc<Mutex<HolderState>>,
-) -> Result<()> {
+async fn handle_core_connection(stream: LocalStream, state: Arc<Mutex<HolderState>>) -> Result<()> {
     let (read_half, write_half) = tokio::io::split(stream);
-    let mut reader = FramedRead::new(read_half, HolderIpcCodec);
-    let mut writer = FramedWrite::new(write_half, HolderIpcCodec);
+    let mut reader = FramedRead::new(read_half, HolderCodec);
+    let mut writer = FramedWrite::new(write_half, HolderCodec);
 
     // 1. Mandatory `Hello { protocol_version: 1 }` handshake
     let first = reader

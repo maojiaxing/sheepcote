@@ -43,7 +43,7 @@ async fn worker_offline_local_agent_facade_and_event_ring_poll() {
         ..WorkerConfig::default()
     };
     let worker = WorkerRuntime::new("m_offline_1".into(), cfg.clone(), None, None).unwrap();
-    let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::LocalIpc, 1);
+    let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 1);
 
     // 1. Offline `agent.profile_list` works directly on WorkerRuntime without Cloud
     let resp = worker

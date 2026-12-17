@@ -10,7 +10,7 @@ use sheepcote_transport::http::server::{build_tls_server_config, serve_http, Htt
 use sheepcote_transport::ssh::server::{
     host_key_fingerprint, load_or_generate_host_key, serve_ssh,
 };
-use sheepcote_transport::{serve_local_ipc, DefaultTransportDialer};
+use sheepcote_transport::{serve_local, DefaultTransportDialer};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -97,13 +97,13 @@ pub async fn run(config_path: Option<&Path>, args: CloudArgs) -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // 1. LocalIpc OpenRPC listener
-    let ipc_dir = cfg.cloud.state_dir.clone();
-    let cloud_ipc = Arc::clone(&cloud);
-    let sd_ipc = shutdown_rx.clone();
-    let ipc_task = tokio::spawn(async move {
-        if let Err(e) = serve_local_ipc(&ipc_dir, cloud_ipc.clone(), cloud_ipc, sd_ipc).await {
-            tracing::error!(error = %e, "Cloud LocalIpc exited with error");
+    // 1. LocalTransport OpenRPC listener
+    let local_dir = cfg.cloud.state_dir.clone();
+    let cloud_local = Arc::clone(&cloud);
+    let sd_local = shutdown_rx.clone();
+    let local_task = tokio::spawn(async move {
+        if let Err(e) = serve_local(&local_dir, cloud_local.clone(), cloud_local, sd_local).await {
+            tracing::error!(error = %e, "Cloud LocalTransport exited with error");
         }
     });
 
@@ -177,7 +177,7 @@ pub async fn run(config_path: Option<&Path>, args: CloudArgs) -> Result<()> {
     tokio::signal::ctrl_c().await?;
     tracing::info!("shutdown signal received; stopping sheepcote cloud");
     let _ = shutdown_tx.send(true);
-    let _ = tokio::join!(ipc_task, ssh_task, http_task);
+    let _ = tokio::join!(local_task, ssh_task, http_task);
     if let Some(t) = herdr_task {
         let _ = t.await;
     }

@@ -1,4 +1,4 @@
-//! Dual-stack transport crate (`LocalIpc`, embedded `russh`, `axum` 0.8 HTTPS/WSS/SSE, `--via`).
+//! Dual-stack transport crate (`LocalTransport`, embedded `russh`, `axum` 0.8 HTTPS/WSS/SSE, `--via`).
 //!
 //! Strictly depends only on `sheepcote-proto` and `sheepcote-core`.
 
@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use sheepcote_core::local_ipc::{
-    LocalEndpointKind, LocalIpcListener, LocalIpcStream, PrefixedStream,
+use sheepcote_core::local_transport::{
+    LocalEndpointKind, LocalListener, LocalStream, PrefixedStream,
 };
 use sheepcote_core::ports::{
     CallContext, FrameReader, FrameWriter, PrincipalRecord, RpcDispatcher, SessionAcceptor,
@@ -166,20 +166,23 @@ where
     }
 }
 
-/// Starts the OS-user-boundary `LocalIpc` OpenRPC server (`sheepcote.sock` / Named Pipe).
+#[doc(hidden)]
+pub use serve_local as serve_local_ipc;
+
+/// Starts the OS-user-boundary `LocalTransport` OpenRPC server (`sheepcote.sock` / Named Pipe).
 ///
 /// Accepts connections in Plain newline-delimited JSON-RPC 2.0 mode with synthetic
 /// `PrincipalRecord::local_admin()`. When a client sends `system.hello { framed: true }`
 /// (or `FeatureFlag::FramedBinary`), writes the `\n`-terminated response and losslessly
 /// hands off remaining buffered bytes + stream as `FramedStreamTransport` to `SessionAcceptor`.
-pub async fn serve_local_ipc(
+pub async fn serve_local(
     state_dir: &Path,
     dispatcher: Arc<dyn RpcDispatcher>,
     acceptor: Arc<dyn SessionAcceptor>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let listener = LocalIpcListener::bind(state_dir, LocalEndpointKind::Rpc)
-        .with_context(|| format!("failed to bind LocalIpc in {}", state_dir.display()))?;
+    let listener = LocalListener::bind(state_dir, LocalEndpointKind::Rpc)
+        .with_context(|| format!("failed to bind LocalTransport in {}", state_dir.display()))?;
 
     loop {
         tokio::select! {
@@ -196,9 +199,9 @@ pub async fn serve_local_ipc(
                         let mut conn_sd = shutdown.clone();
                         tokio::spawn(async move {
                             tokio::select! {
-                                res = handle_local_ipc_connection(stream, d, a) => {
+                                res = handle_local_connection(stream, d, a) => {
                                     if let Err(e) = res {
-                                        tracing::debug!(error = %e, "LocalIpc connection ended");
+                                        tracing::debug!(error = %e, "LocalTransport connection ended");
                                     }
                                 }
                                 _ = conn_sd.wait_for(|&v| v) => {}
@@ -206,7 +209,7 @@ pub async fn serve_local_ipc(
                         });
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "LocalIpc accept error");
+                        tracing::warn!(error = %e, "LocalTransport accept error");
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
                 }
@@ -216,8 +219,8 @@ pub async fn serve_local_ipc(
     Ok(())
 }
 
-async fn handle_local_ipc_connection(
-    mut stream: LocalIpcStream,
+async fn handle_local_connection(
+    mut stream: LocalStream,
     dispatcher: Arc<dyn RpcDispatcher>,
     acceptor: Arc<dyn SessionAcceptor>,
 ) -> Result<()> {
@@ -257,7 +260,7 @@ async fn handle_local_ipc_connection(
                         false
                     };
 
-                    let mut ctx = CallContext::new(principal.clone(), TransportKind::LocalIpc, 0);
+                    let mut ctx = CallContext::new(principal.clone(), TransportKind::Local, 0);
                     ctx.is_framed = false;
                     let resp = dispatcher.dispatch(&ctx, req).await;
                     let mut out = serde_json::to_vec(&resp)?;
@@ -266,25 +269,23 @@ async fn handle_local_ipc_connection(
                     stream.flush().await?;
 
                     if wants_framed && resp.error.is_none() {
-                        // Losslessly hand off remaining BytesMut prefix + LocalIpcStream to framed mode.
+                        // Losslessly hand off remaining BytesMut prefix + LocalStream to framed mode.
                         let prefixed = PrefixedStream::new(buf, stream);
-                        let transport = Box::new(FramedStreamTransport::new(
-                            TransportKind::LocalIpc,
-                            prefixed,
-                        ));
+                        let transport =
+                            Box::new(FramedStreamTransport::new(TransportKind::Local, prefixed));
                         acceptor.accept_session(principal, transport).await;
                         return Ok(());
                     }
                 }
                 RpcMessage::Notification(_) => {
-                    // Notifications in Plain LocalIpc mode are ignored before framing upgrade.
+                    // Notifications in Plain LocalTransport mode are ignored before framing upgrade.
                 }
                 RpcMessage::Response(_) => {
                     let resp = RpcResponse::err(
                         None,
                         RpcError::from_kind(
                             ErrorKind::InvalidParams,
-                            "unexpected response on LocalIpc Plain listener",
+                            "unexpected response on LocalTransport Plain listener",
                         ),
                     );
                     let mut out = serde_json::to_vec(&resp)?;
@@ -297,7 +298,9 @@ async fn handle_local_ipc_connection(
         }
 
         if buf.len() > sheepcote_proto::frame::MAX_CH0_FRAME_LEN {
-            return Err(anyhow::anyhow!("Plain LocalIpc line exceeded 2 MiB limit"));
+            return Err(anyhow::anyhow!(
+                "Plain LocalTransport line exceeded 2 MiB limit"
+            ));
         }
 
         let n = stream.read(&mut tmp).await?;

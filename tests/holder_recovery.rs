@@ -101,7 +101,7 @@ async fn holder_auto_spawn_survives_core_and_cloud_restart_stream_gap_and_tree_k
                 allowed_machines: vec!["*".into()],
                 ..Default::default()
             },
-            TransportKind::LocalIpc,
+            TransportKind::Local,
             1,
         );
 
@@ -240,7 +240,7 @@ async fn holder_auto_spawn_survives_core_and_cloud_restart_stream_gap_and_tree_k
             allowed_machines: vec!["*".into()],
             ..Default::default()
         },
-        TransportKind::LocalIpc,
+        TransportKind::Local,
         2,
     );
     let bob_kill = hub2
@@ -268,7 +268,7 @@ async fn holder_auto_spawn_survives_core_and_cloud_restart_stream_gap_and_tree_k
             allowed_machines: vec!["*".into()],
             ..Default::default()
         },
-        TransportKind::LocalIpc,
+        TransportKind::Local,
         3,
     );
     let burst_run = hub2

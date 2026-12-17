@@ -1,7 +1,7 @@
 # Sheepcote Runtime VT 引擎迁移至 `libghostty-vt` 设计文档
 
 **目标仓库**：`maojiaxing/sheepcote`  
-**核心受影响模块**：`crates/sheepcote-runtime/src/vt.rs`、`crates/sheepcote-runtime/src/services/terminal.rs`、`crates/sheepcote-runtime/src/hub_relay.rs`、`crates/sheepcote-runtime/src/holder_client.rs`、`crates/sheepcote-core/src/{config.rs,holder_ipc.rs}`、`crates/sheepcote-holder/src/{ipc_server.rs,pty_unix.rs}`、`crates/sheepcote-proto/src/{frame.rs,methods/terminal.rs}`、`crates/sheepcote-transport/src/herdr/{mod.rs,handshake.rs,adapter.rs}`、`.github/workflows/ci.yml`  
+**核心受影响模块**：`crates/sheepcote-runtime/src/vt.rs`、`crates/sheepcote-runtime/src/services/terminal.rs`、`crates/sheepcote-runtime/src/hub_relay.rs`、`crates/sheepcote-core/src/config.rs`、`crates/sheepcote-holder/src/{client.rs,protocol.rs,supervisor.rs,pty/unix.rs}`、`crates/sheepcote-proto/src/{frame.rs,methods/terminal.rs}`、`crates/sheepcote-transport/src/herdr/{mod.rs,handshake.rs,adapter.rs}`、`.github/workflows/ci.yml`
 **参考基线**：`herdr-core`（Active Viewer 仲裁、9 字节分帧控制语义、默认 Shell 优先级与 `libghostty-vt` 服务端状态建模）  
 **状态**：Draft (v3 — 补全 `herdr` 兼容端点默认交互 Shell 解析：`[herdr].default_shell` + 本机 `$SHELL` basename 回退与沙箱白名单协同)
 
@@ -17,7 +17,7 @@
 2. **与 `herdr-app` 渲染语义不一致**：`herdr-app` 前端基于 `libghostty-vt` 渲染，服务端采用 `alacritty_terminal` 时在宽字符、折行与 Resize Reflow 行为上容易出现状态漂移。
 3. **Agent 读屏与匹配被列宽截断**：[read_text](file:///root/workspace/sheepcote/crates/sheepcote-runtime/src/vt.rs#L230-L264) 按物理列宽硬插 `\n` 且丢弃组合字符，导致长 URL、文件路径或 JSON 跨行折断，引发 `terminal.wait(WaitPredicate::OutputContains)` 误判超时与 LLM 读屏噪声。
 4. **无头终端查询无应答**：[NoopEventListener](file:///root/workspace/sheepcote/crates/sheepcote-runtime/src/vt.rs#L14-L19) 丢弃了所有 `Event::PtyWrite`（DA1/DA2、DSR/CPR、DECRQM、OSC 10/11），无客户端 `attach` 时部分 TUI 会启动卡顿超时或降级渲染。
-5. **配套交互、像素能力与默认 Shell 未闭环**：[terminal.rs](file:///root/workspace/sheepcote/crates/sheepcote-runtime/src/services/terminal.rs#L878-L943) 当前忽略 `FrameKind::Focus`、`FrameKind::Facts` 仅消费 `readonly`、多观察者缺少 `Active Viewer` 仲裁、`terminal.keys` 为静态硬编码；[pty_unix.rs:63-68](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/pty_unix.rs#L63-L68) 将 `TIOCSWINSZ` 像素宽高硬编码为 `0x0`；同时 [herdr/adapter.rs:341-395](file:///root/workspace/sheepcote/crates/sheepcote-transport/src/herdr/adapter.rs#L341-L395) 在 `terminal.run` 未传 `argv`/`cmd`/`line` 时硬编码启动裸 `"sh"`，未读取本机 `$SHELL` 且不可配置。
+5. **配套交互、像素能力与默认 Shell 未闭环**：[terminal.rs](file:///root/workspace/sheepcote/crates/sheepcote-runtime/src/services/terminal.rs#L878-L943) 当前忽略 `FrameKind::Focus`、`FrameKind::Facts` 仅消费 `readonly`、多观察者缺少 `Active Viewer` 仲裁、`terminal.keys` 为静态硬编码；[pty/unix.rs:63-68](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/pty/unix.rs#L63-L68) 将 `TIOCSWINSZ` 像素宽高硬编码为 `0x0`；同时 [herdr/adapter.rs:341-395](file:///root/workspace/sheepcote/crates/sheepcote-transport/src/herdr/adapter.rs#L341-L395) 在 `terminal.run` 未传 `argv`/`cmd`/`line` 时硬编码启动裸 `"sh"`，未读取本机 `$SHELL` 且不可配置。
 
 ### 1.2 设计目标
 
@@ -268,7 +268,7 @@ pub enum SnapshotMode {
 
 * **`StreamGap`**：重置 `Osc7501Scanner`；向 `session.term.vt_write(&[0x18])` 注入 `CAN (0x18)` 中止残余转义序列，更新 `session.applied_offset = new_offset` 并置 `full_rescan_needed = true`；向所有在线观察者注入 `[0x18]` 并调用 `holder.trigger_redraw(terminal_id).await`。
 * **`reconcile_existing_holder` 历史环回放保护（修复幽灵应答漏洞）**：
-  * 重启重连 `holder` 时，从 `HolderActiveTerminal`（[holder_ipc.rs:62-69](file:///root/workspace/sheepcote/crates/sheepcote-core/src/holder_ipc.rs#L62-L69)）读取 `info.current_offset`，写入 `ManagedTerminalMeta.replay_until_offset = info.current_offset`；
+  * 重启重连 `holder` 时，从 `HolderActiveTerminal`（[protocol.rs:62-69](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/protocol.rs#L62-L69)）读取 `info.current_offset`，写入 `ManagedTerminalMeta.replay_until_offset = info.current_offset`；
   * 在 `handle_holder_event(Output { stream_offset, data })` 中，计算 `end_offset = stream_offset + data.len() as u64`：
     * 只要 `stream_offset < t.replay_until_offset`，传递给 VT Actor 的 **`suppress_pty_write = true`**（回放结束、追平 `replay_until_offset` 后自动清零），彻底阻止历史环中残留的 DA1/DSR/OSC 10/11 查询在重启时向存活 PTY 注入过期垃圾字节！
 
@@ -356,7 +356,7 @@ pub enum SnapshotMode {
 为支持现代终端图像协议所需的准确像素维度：
 
 1. **向后兼容扩展 `holder` IPC（保持 `HOLDER_PROTOCOL_VERSION = 1`）**：
-   * 在 [crates/sheepcote-core/src/holder_ipc.rs:94-99](file:///root/workspace/sheepcote/crates/sheepcote-core/src/holder_ipc.rs#L94-L99) 的 `HolderFrame::Resize` JSON 结构中新增可选字段：
+   * 在 [crates/sheepcote-holder/src/protocol.rs:94-99](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/protocol.rs#L94-L99) 的 `HolderFrame::Resize` JSON 结构中新增可选字段：
      ```rust
      Resize {
          req_id: u64,
@@ -369,7 +369,7 @@ pub enum SnapshotMode {
          pixel_height: Option<u16>,
      }
      ```
-   * 旧版 `holder` 忽略未知 JSON 字段，新版 `holder` 在 [crates/sheepcote-holder/src/pty_unix.rs](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/pty_unix.rs) 中保存当前 `pixel_width`/`pixel_height` 并在 `resize()` 与 `trigger_redraw()`（`cols ± 1` 抖动复原）时透传给 `portable_pty::PtySize`（填充底层 `TIOCSWINSZ` 的 `ws_xpixel`/`ws_ypixel`）；Windows ConPTY（[pty_windows.rs](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/pty_windows.rs)）因系统 `ResizePseudoConsole` 仅支持字符网格 `COORD` 而安全忽略像素字段。
+   * 旧版 `holder` 忽略未知 JSON 字段，新版 `holder` 在 [crates/sheepcote-holder/src/pty/unix.rs](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/pty/unix.rs) 中保存当前 `pixel_width`/`pixel_height` 并在 `resize()` 与 `trigger_redraw()`（`cols ± 1` 抖动复原）时透传给 `portable_pty::PtySize`（填充底层 `TIOCSWINSZ` 的 `ws_xpixel`/`ws_ypixel`）；Windows ConPTY（[pty/windows.rs](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/pty/windows.rs)）因系统 `ResizePseudoConsole` 仅支持字符网格 `COORD` 而安全忽略像素字段。
    * `TerminalService` 在已知 `cell_width_px`/`cell_height_px` 时计算 `pixel_width = (cols as u32 * cell_w).min(u16::MAX as u32) as u16` 与 `pixel_height = (rows as u32 * cell_h).min(u16::MAX as u32) as u16`，同步发给 `holder.resize(...)` 与 `vt.resize(...)`。
 2. **Kitty Graphics 与 Sixel 的真实能力边界（重要声明）**：
    * **Kitty Graphics Protocol（完整支持）**：
@@ -480,7 +480,7 @@ pub enum SnapshotMode {
 * [Cargo.toml](file:///root/workspace/sheepcote/Cargo.toml) & [crates/sheepcote-runtime/Cargo.toml](file:///root/workspace/sheepcote/crates/sheepcote-runtime/Cargo.toml)：升级 MSRV 至 `1.96`，切换依赖至 `libghostty-vt (kitty-graphics)`，移除 `alacritty_terminal`/`vte`/`rustix` workaround。
 * [crates/sheepcote-core/src/config.rs](file:///root/workspace/sheepcote/crates/sheepcote-core/src/config.rs) & [sheepcote.example.toml](file:///root/workspace/sheepcote/sheepcote.example.toml)：新增 `[worker].vt_scrollback_bytes`、`[worker].vt_kitty_image_storage_bytes`、`vt_scrollback_lines` 兼容换算，以及 `[herdr].default_shell`（含单字符串/数组反序列化与非空校验，并在示例白名单补充 `["zsh"]`）。
 * [crates/sheepcote-proto/src/frame.rs](file:///root/workspace/sheepcote/crates/sheepcote-proto/src/frame.rs)、[crates/sheepcote-proto/src/methods/terminal.rs](file:///root/workspace/sheepcote/crates/sheepcote-proto/src/methods/terminal.rs)、[schema/current.openrpc.json](file:///root/workspace/sheepcote/schema/current.openrpc.json)：向后兼容扩展 `FactsPayload`（含 `serde(alias)`）与 `TerminalAttachParams { cols, rows }`；同步更新 `schema_guard.rs`、`runtime_coverage.rs`、`parity_suite.rs` 中 3 处 `FactsPayload` 字面量。
-* [crates/sheepcote-core/src/holder_ipc.rs](file:///root/workspace/sheepcote/crates/sheepcote-core/src/holder_ipc.rs)、[crates/sheepcote-holder/src/ipc_server.rs](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/ipc_server.rs)、[crates/sheepcote-holder/src/pty_unix.rs](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/pty_unix.rs)、[crates/sheepcote-runtime/src/holder_client.rs](file:///root/workspace/sheepcote/crates/sheepcote-runtime/src/holder_client.rs)：向后兼容扩展 `HolderFrame::Resize` 的可选 `pixel_width`/`pixel_height` 并在 Unix `PtySize` 与 `trigger_redraw` 中保留透传。
+* [crates/sheepcote-holder/src/protocol.rs](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/protocol.rs)、[crates/sheepcote-holder/src/supervisor.rs](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/supervisor.rs)、[crates/sheepcote-holder/src/pty/unix.rs](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/pty/unix.rs)、[crates/sheepcote-holder/src/client.rs](file:///root/workspace/sheepcote/crates/sheepcote-holder/src/client.rs)：向后兼容扩展 `HolderFrame::Resize` 的可选 `pixel_width`/`pixel_height` 并在 Unix `PtySize` 与 `trigger_redraw` 中保留透传。
 
 ### Stage 2：重写 `vt.rs`（`libghostty-vt` + Single VT Actor Thread）
 * 重写 [crates/sheepcote-runtime/src/vt.rs](file:///root/workspace/sheepcote/crates/sheepcote-runtime/src/vt.rs)：

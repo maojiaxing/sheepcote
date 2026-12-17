@@ -5,22 +5,29 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["client", "server"]
+client = ["dep:anyhow", "dep:futures", "dep:sheepcote-core", "dep:tokio", "dep:nix"]
+server = [
+    "dep:anyhow", "dep:futures", "dep:sheepcote-core", "dep:tokio", "dep:nix",
+    "dep:tracing", "dep:portable-pty", "dep:windows-sys",
+]
+
 [dependencies]
-anyhow = { workspace = true }
+anyhow = { workspace = true, optional = true }
 bytes = { workspace = true }
-futures = { workspace = true }
+futures = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sheepcote-core = { workspace = true }
-sheepcote-proto = { workspace = true }
+sheepcote-core = { workspace = true, optional = true }
 thiserror = { workspace = true }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal", "fs"] }
+tokio = { version = "1", optional = true, features = ["rt", "macros", "sync", "time", "io-util"] }
 tokio-util = { version = "0.7", default-features = false, features = ["codec"] }
-tracing = { workspace = true }
+tracing = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true }
-portable-pty = { workspace = true }
+nix = { workspace = true, optional = true }
+portable-pty = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true }
+windows-sys = { workspace = true, optional = true }

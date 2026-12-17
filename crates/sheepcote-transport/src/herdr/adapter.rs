@@ -2408,7 +2408,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     fn kind(&self) -> TransportKind {
-        TransportKind::LocalIpc
+        TransportKind::Local
     }
 
     fn initial_features(&self) -> Vec<FeatureFlag> {
@@ -2738,8 +2738,7 @@ impl HerdrFrameWriter {
         let Some(ref disp) = self.dispatcher else {
             return Vec::new();
         };
-        let mut ctx =
-            CallContext::new(self.cfg.local_principal.clone(), TransportKind::LocalIpc, 0);
+        let mut ctx = CallContext::new(self.cfg.local_principal.clone(), TransportKind::Local, 0);
         ctx.is_framed = false;
         let req = RpcRequest::new(
             RpcId::String("_herdr_sub_list".into()),
@@ -2774,8 +2773,7 @@ impl HerdrFrameWriter {
         terminal_id: &str,
     ) -> Option<HerdrTerminal> {
         let disp = self.dispatcher.as_ref()?;
-        let mut ctx =
-            CallContext::new(self.cfg.local_principal.clone(), TransportKind::LocalIpc, 0);
+        let mut ctx = CallContext::new(self.cfg.local_principal.clone(), TransportKind::Local, 0);
         ctx.is_framed = false;
         let params = TerminalGetParams {
             machine: machine.map(ToString::to_string),

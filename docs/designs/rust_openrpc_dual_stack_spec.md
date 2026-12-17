@@ -367,7 +367,7 @@ pub trait FrameTransport:
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
-    LocalIpc,               // Unix Socket / Named Pipe
+    Local,                  // Unix Socket / Named Pipe
     SshDirect,              // 正向 ssh host sheepcote connect
     SshReverseTunnel,       // 出站反向 ssh hub sheepcote tunnel-accept
     HttpRpc,                // 无状态 POST /v1/rpc（单次请求-响应适配）
@@ -665,7 +665,7 @@ HTTP/WebSocket (Bearer/mTLS) ──┘
 | **载荷端到端加密（E2EE）** | 支持可选 X25519 + ChaCha20-Poly1305 信封（经 Hub 中继时 Hub 不可见明文） | 支持完全一致的 X25519 + ChaCha20-Poly1305 信封 | 
 | **结构化审计日志** | 按日追加写入 `audit/YYYY-MM-DD.jsonl`（含 `transport = ssh_direct / ssh_reverse`） | 按日追加写入 `audit/YYYY-MM-DD.jsonl`（含 `transport = http_rpc / websocket_direct / websocket_reverse`） | 
 
-> **默认配置便利性**：本机开发模式下可为 `LocalIpc` / 本机同账户 SSH 预置 `owner` 角色策略以保持零配置体验；但在多机/团队/公网部署中，SSH 与 HTTP 均可绑定细粒度角色策略，不存在“必须换 HTTP 才有 ACL/审计”的限制。
+> **默认配置便利性**：本机开发模式下可为 `LocalTransport` / 本机同账户 SSH 预置 `owner` 角色策略以保持零配置体验；但在多机/团队/公网部署中，SSH 与 HTTP 均可绑定细粒度角色策略，不存在“必须换 HTTP 才有 ACL/审计”的限制。
 
 ## 7. 分阶段工程落地路线图与对等验证矩阵
 
@@ -681,7 +681,7 @@ HTTP/WebSocket (Bearer/mTLS) ──┘
 
 ### 7.2 双栈对等与持久化验证矩阵（CI 强制门禁）
 
-* **100% 双栈等价性测试（Parity Suite）**：编写一套传输无关的测试集，覆盖全部 8 个命名空间（`terminal.attach`、`machine.exec_stream` 无 PTY 纯净字节流、`agent.register/heartbeat/list`、`filesystem.edit/upload/download`、`store.put/get/stream_put/stream_get`、`inbox.send` 单发与 `selector` 广播、离线附件拉取、`events.subscribe`、出站反向隧道、ACL 拦截与审计日志），在 CI 中**参数化跑满 5 种传输通道**（`LocalIpc`、`SshDirect`、`SshReverseTunnel`、`WebSocketDirect`、`WebSocketReverseTunnel`），断言所有响应、错误码、流控行为与审计记录完全一致。
+* **100% 双栈等价性测试（Parity Suite）**：编写一套传输无关的测试集，覆盖全部 8 个命名空间（`terminal.attach`、`machine.exec_stream` 无 PTY 纯净字节流、`agent.register/heartbeat/list`、`filesystem.edit/upload/download`、`store.put/get/stream_put/stream_get`、`inbox.send` 单发与 `selector` 广播、离线附件拉取、`events.subscribe`、出站反向隧道、ACL 拦截与审计日志），在 CI 中**参数化跑满 5 种传输通道**（`LocalTransport`、`SshDirect`、`SshReverseTunnel`、`WebSocketDirect`、`WebSocketReverseTunnel`），断言所有响应、错误码、流控行为与审计记录完全一致。
 
 * **纯文件系统崩溃与锁测试**：验证第二个进程打开同一 `<state_dir>` 时被 `sheepcote.lock` 立即拒绝；向 `inbox/events.wal.jsonl` 与 `idempotency/wal.jsonl` 末尾人为注入半截损坏 JSON 行后重启，验证自动截断修复且之前所有状态与租约完整恢复；验证 `store` 过期对象的 `blobs/` 引用计数回收无误删。
 

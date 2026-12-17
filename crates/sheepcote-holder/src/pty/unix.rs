@@ -1,7 +1,7 @@
 //! POSIX PTY backend using `portable-pty`, process-group tree termination, and `TIOCSWINSZ`
 //! `cols ± 1` jitter redraw (`SIGWINCH`).
 
-#![cfg(unix)]
+use super::PtyEvent;
 
 use crate::ring::OffsetRingBuffer;
 use anyhow::{anyhow, Context, Result};
@@ -13,19 +13,6 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
-
-/// Event emitted asynchronously from a PTY session to the holder IPC server.
-#[derive(Debug, Clone)]
-pub enum PtyEvent {
-    OutputAvailable {
-        terminal_id: String,
-    },
-    Exited {
-        terminal_id: String,
-        exit_code: Option<i32>,
-        signal: Option<String>,
-    },
-}
 
 /// Live POSIX PTY managed by `sheepcote-holder`.
 pub struct UnixPtySession {

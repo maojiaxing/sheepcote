@@ -1,4 +1,4 @@
-//! POSIX Unix Domain Socket `local_ipc` (`0700` runtime dir + `0600` socket + stale probe).
+//! POSIX Unix Domain Socket `local_transport` (`0700` runtime dir + `0600` socket + stale probe).
 
 use super::{resolve_runtime_dir, LocalEndpointKind};
 use std::io;
@@ -10,12 +10,12 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 
 /// POSIX Unix Domain Socket listener bound inside a `0700` runtime directory with `0600` socket mode.
-pub struct LocalIpcListener {
+pub struct LocalListener {
     listener: UnixListener,
     socket_path: PathBuf,
 }
 
-impl LocalIpcListener {
+impl LocalListener {
     pub fn bind(state_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
         let runtime_dir = resolve_runtime_dir(state_dir);
         ensure_private_dir(&runtime_dir)?;
@@ -65,24 +65,24 @@ impl LocalIpcListener {
         &self.socket_path
     }
 
-    pub async fn accept(&self) -> io::Result<LocalIpcStream> {
+    pub async fn accept(&self) -> io::Result<LocalStream> {
         let (stream, _addr) = self.listener.accept().await?;
-        Ok(LocalIpcStream { inner: stream })
+        Ok(LocalStream { inner: stream })
     }
 }
 
-impl Drop for LocalIpcListener {
+impl Drop for LocalListener {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
 /// POSIX Unix Domain Socket client/accepted stream.
-pub struct LocalIpcStream {
+pub struct LocalStream {
     inner: UnixStream,
 }
 
-impl LocalIpcStream {
+impl LocalStream {
     pub async fn connect(state_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
         let runtime_dir = resolve_runtime_dir(state_dir);
         let socket_path = runtime_dir.join(kind.unix_filename());
@@ -95,7 +95,7 @@ impl LocalIpcStream {
     }
 }
 
-impl AsyncRead for LocalIpcStream {
+impl AsyncRead for LocalStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -105,7 +105,7 @@ impl AsyncRead for LocalIpcStream {
     }
 }
 
-impl AsyncWrite for LocalIpcStream {
+impl AsyncWrite for LocalStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

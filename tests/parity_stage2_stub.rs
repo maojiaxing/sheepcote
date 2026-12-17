@@ -1,7 +1,7 @@
 //! Stage 2 dual-stack transport parity & Cloud multi-hop relay gate (`parity_stage2_stub`).
 //!
 //! Parameterized over all 6 framed connection modes + `POST /v1/rpc` + SSE `GET /v1/events`:
-//! 1. LocalIpc (Plain -> Framed lossless upgrade)
+//! 1. LocalTransport (Plain -> Framed lossless upgrade)
 //! 2. SshDirect (`russh` `sheepcote-connect`)
 //! 3. SshReverseTunnel (`russh` `sheepcote-tunnel`)
 //! 4. WebSocketDirect (`/v1/websocket`)
@@ -14,7 +14,7 @@ mod common;
 use common::stub_services::{ClientStubHandler, StubHub, StubWorker};
 use common::{generate_test_ssh_key, generate_test_tls, sha256_hex};
 use serde_json::json;
-use sheepcote_core::local_ipc::{LocalEndpointKind, LocalIpcStream, PrefixedStream};
+use sheepcote_core::local_transport::{LocalEndpointKind, LocalStream, PrefixedStream};
 use sheepcote_core::ports::{PrincipalRecord, SessionTransport, TransportKind};
 use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind};
 use sheepcote_proto::methods::{EventPayload, EventScope, FeatureFlag};
@@ -29,7 +29,7 @@ use sheepcote_transport::http::server::{build_tls_server_config_der, serve_https
 use sheepcote_transport::ssh::client::{connect_ssh_direct, connect_ssh_tunnel_with_key};
 use sheepcote_transport::ssh::server::{host_key_fingerprint, serve_ssh};
 use sheepcote_transport::ssh::via::spawn_via_pipe;
-use sheepcote_transport::{install_ring_crypto_provider, serve_local_ipc, FramedStreamTransport};
+use sheepcote_transport::{install_ring_crypto_provider, serve_local, FramedStreamTransport};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,11 +37,11 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Opens a LocalIpc client connection and upgrades from Plain -> Framed via `system.hello` (`framed_binary`).
-async fn connect_local_ipc_framed(state_dir: &Path) -> Box<dyn SessionTransport> {
-    let mut stream = LocalIpcStream::connect(state_dir, LocalEndpointKind::Rpc)
+/// Opens a LocalTransport client connection and upgrades from Plain -> Framed via `system.hello` (`framed_binary`).
+async fn connect_local_framed(state_dir: &Path) -> Box<dyn SessionTransport> {
+    let mut stream = LocalStream::connect(state_dir, LocalEndpointKind::Rpc)
         .await
-        .expect("connect LocalIpc");
+        .expect("connect LocalTransport");
 
     // Verify Plain RPC works BEFORE framing upgrade
     let status_req = RpcRequest::new(RpcId::Number(1), "system.status", json!({}));
@@ -93,7 +93,7 @@ async fn connect_local_ipc_framed(state_dir: &Path) -> Box<dyn SessionTransport>
     assert!(hresp.error.is_none());
 
     Box::new(FramedStreamTransport::new(
-        TransportKind::LocalIpc,
+        TransportKind::Local,
         PrefixedStream::new(buf, stream),
     ))
 }
@@ -306,12 +306,12 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // Start Cloud LocalIpc
-    let cloud_ipc_dir = cloud_dir.path().to_path_buf();
+    // Start Cloud LocalTransport
+    let cloud_local_dir = cloud_dir.path().to_path_buf();
     let cloud_c = Arc::clone(&cloud);
     let sd_rx = shutdown_rx.clone();
     tokio::spawn(async move {
-        let _ = serve_local_ipc(&cloud_ipc_dir, cloud_c.clone(), cloud_c, sd_rx).await;
+        let _ = serve_local(&cloud_local_dir, cloud_c.clone(), cloud_c, sd_rx).await;
     });
 
     // Start Cloud SSH server
@@ -426,7 +426,7 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
     let via_dir_c = via_worker_dir.path().to_path_buf();
     let sd_rx = shutdown_rx.clone();
     tokio::spawn(async move {
-        let _ = serve_local_ipc(&via_dir_c, via_worker.clone(), via_worker, sd_rx).await;
+        let _ = serve_local(&via_dir_c, via_worker.clone(), via_worker, sd_rx).await;
     });
     tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -465,10 +465,13 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
         is_via: true,
     });
 
-    // ---- Run parameterized parity across Client modes: LocalIpc, SshDirect, WebSocketDirect ----
+    // ---- Run parameterized parity across Client modes: LocalTransport, SshDirect, WebSocketDirect ----
     // targeting ALL 3 worker modes (SshReverseTunnel, WebSocketReverseTunnel, ViaPipe)!
     let client_modes: Vec<(&str, Box<dyn SessionTransport>)> = vec![
-        ("LocalIpc", connect_local_ipc_framed(cloud_dir.path()).await),
+        (
+            "LocalTransport",
+            connect_local_framed(cloud_dir.path()).await,
+        ),
         (
             "SshDirect",
             connect_ssh_direct(

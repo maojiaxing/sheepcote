@@ -1,4 +1,4 @@
-//! `core <-> holder` multiplexed binary IPC wire protocol (`HolderIpcProto`).
+//! `core <-> holder` multiplexed binary IPC wire protocol (`HolderProtocol`).
 //!
 //! Framing layout:
 //! `| len: u32 LE (1 + payload_len) | tag: u8 | payload ... |`
@@ -12,7 +12,7 @@ use tokio_util::codec::{Decoder, Encoder};
 
 /// Current `core <-> holder` wire protocol version.
 pub const HOLDER_PROTOCOL_VERSION: u32 = 1;
-/// Hard upper bound on a single `HolderIpcProto` frame (`len` field): 4 MiB.
+/// Hard upper bound on a single `HolderProtocol` frame (`len` field): 4 MiB.
 pub const HOLDER_MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 
 // Frame tags
@@ -33,7 +33,7 @@ pub const TAG_FOREGROUND_PROCESS: u8 = 0x22;
 pub const TAG_EXITED: u8 = 0x23;
 
 #[derive(Debug, Error)]
-pub enum HolderIpcError {
+pub enum HolderProtocolError {
     #[error("frame length {0} exceeds 4 MiB limit")]
     FrameTooLarge(usize),
     #[error("empty holder IPC frame")]
@@ -248,11 +248,11 @@ struct ExitedBody {
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct HolderIpcCodec;
+pub struct HolderCodec;
 
-impl Decoder for HolderIpcCodec {
+impl Decoder for HolderCodec {
     type Item = HolderFrame;
-    type Error = HolderIpcError;
+    type Error = HolderProtocolError;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         if src.len() < 4 {
@@ -260,10 +260,10 @@ impl Decoder for HolderIpcCodec {
         }
         let body_len = u32::from_le_bytes([src[0], src[1], src[2], src[3]]) as usize;
         if body_len == 0 {
-            return Err(HolderIpcError::EmptyFrame);
+            return Err(HolderProtocolError::EmptyFrame);
         }
         if body_len > HOLDER_MAX_FRAME_LEN {
-            return Err(HolderIpcError::FrameTooLarge(body_len));
+            return Err(HolderProtocolError::FrameTooLarge(body_len));
         }
         if src.len() < 4 + body_len {
             let missing = 4 + body_len - src.len();
@@ -349,19 +349,19 @@ impl Decoder for HolderIpcCodec {
             }
             TAG_WRITE => {
                 if frame_bytes.len() < 2 {
-                    return Err(HolderIpcError::MalformedPayload(
+                    return Err(HolderProtocolError::MalformedPayload(
                         "Write missing tid_len".into(),
                     ));
                 }
                 let tid_len = frame_bytes.get_u16_le() as usize;
                 if frame_bytes.len() < tid_len {
-                    return Err(HolderIpcError::MalformedPayload(
+                    return Err(HolderProtocolError::MalformedPayload(
                         "Write truncated tid".into(),
                     ));
                 }
                 let tid_bytes = frame_bytes.split_to(tid_len);
                 let terminal_id = String::from_utf8(tid_bytes.to_vec())
-                    .map_err(|e| HolderIpcError::MalformedPayload(e.to_string()))?;
+                    .map_err(|e| HolderProtocolError::MalformedPayload(e.to_string()))?;
                 HolderFrame::Write {
                     terminal_id,
                     data: frame_bytes.freeze(),
@@ -369,19 +369,19 @@ impl Decoder for HolderIpcCodec {
             }
             TAG_OUTPUT => {
                 if frame_bytes.len() < 2 {
-                    return Err(HolderIpcError::MalformedPayload(
+                    return Err(HolderProtocolError::MalformedPayload(
                         "Output missing tid_len".into(),
                     ));
                 }
                 let tid_len = frame_bytes.get_u16_le() as usize;
                 if frame_bytes.len() < tid_len + 8 {
-                    return Err(HolderIpcError::MalformedPayload(
+                    return Err(HolderProtocolError::MalformedPayload(
                         "Output truncated tid or offset".into(),
                     ));
                 }
                 let tid_bytes = frame_bytes.split_to(tid_len);
                 let terminal_id = String::from_utf8(tid_bytes.to_vec())
-                    .map_err(|e| HolderIpcError::MalformedPayload(e.to_string()))?;
+                    .map_err(|e| HolderProtocolError::MalformedPayload(e.to_string()))?;
                 let stream_offset = frame_bytes.get_u64_le();
                 HolderFrame::Output {
                     terminal_id,
@@ -422,15 +422,15 @@ impl Decoder for HolderIpcCodec {
                     signal: b.signal,
                 }
             }
-            other => return Err(HolderIpcError::UnknownTag(other)),
+            other => return Err(HolderProtocolError::UnknownTag(other)),
         };
 
         Ok(Some(frame))
     }
 }
 
-impl Encoder<HolderFrame> for HolderIpcCodec {
-    type Error = HolderIpcError;
+impl Encoder<HolderFrame> for HolderCodec {
+    type Error = HolderProtocolError;
 
     fn encode(&mut self, item: HolderFrame, dst: &mut BytesMut) -> Result<(), Self::Error> {
         let mut body = BytesMut::new();
@@ -539,8 +539,9 @@ impl Encoder<HolderFrame> for HolderIpcCodec {
             }
             HolderFrame::Write { terminal_id, data } => {
                 let tid = terminal_id.as_bytes();
-                let tid_len = u16::try_from(tid.len())
-                    .map_err(|_| HolderIpcError::MalformedPayload("terminal_id too long".into()))?;
+                let tid_len = u16::try_from(tid.len()).map_err(|_| {
+                    HolderProtocolError::MalformedPayload("terminal_id too long".into())
+                })?;
                 body.reserve(1 + 2 + tid.len() + data.len());
                 body.put_u8(TAG_WRITE);
                 body.put_u16_le(tid_len);
@@ -553,8 +554,9 @@ impl Encoder<HolderFrame> for HolderIpcCodec {
                 data,
             } => {
                 let tid = terminal_id.as_bytes();
-                let tid_len = u16::try_from(tid.len())
-                    .map_err(|_| HolderIpcError::MalformedPayload("terminal_id too long".into()))?;
+                let tid_len = u16::try_from(tid.len()).map_err(|_| {
+                    HolderProtocolError::MalformedPayload("terminal_id too long".into())
+                })?;
                 body.reserve(1 + 2 + tid.len() + 8 + data.len());
                 body.put_u8(TAG_OUTPUT);
                 body.put_u16_le(tid_len);
@@ -615,11 +617,29 @@ impl Encoder<HolderFrame> for HolderIpcCodec {
         }
 
         if body.len() > HOLDER_MAX_FRAME_LEN {
-            return Err(HolderIpcError::FrameTooLarge(body.len()));
+            return Err(HolderProtocolError::FrameTooLarge(body.len()));
         }
         dst.reserve(4 + body.len());
         dst.put_u32_le(body.len() as u32);
         dst.extend_from_slice(&body);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hello_matches_the_existing_v1_wire_format() {
+        let wire = b"\x17\x00\x00\x00\x01{\"protocol_version\":1}";
+        let mut bytes = BytesMut::new();
+        let hello = HolderFrame::Hello {
+            protocol_version: HOLDER_PROTOCOL_VERSION,
+        };
+        HolderCodec.encode(hello.clone(), &mut bytes).unwrap();
+        assert_eq!(&bytes[..], wire);
+        assert_eq!(HolderCodec.decode(&mut bytes).unwrap(), Some(hello));
+        assert!(bytes.is_empty());
     }
 }

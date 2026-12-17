@@ -1,7 +1,7 @@
 //! Full Stage 3 E2E parity, security, multi-user isolation, enrollment, and CUJ 1-4 test suite.
 //!
 //! Uses real `CloudRuntime`, real `WorkerRuntime`, real `sheepcote` CLI binary (`holder`,
-//! `connect --stdio`, `debug db-dump`), and dual-stack SSH + HTTPS/WSS + LocalIpc + ViaPipe.
+//! `connect --stdio`, `debug db-dump`), and dual-stack SSH + HTTPS/WSS + LocalTransport + ViaPipe.
 
 mod common;
 
@@ -28,7 +28,7 @@ use sheepcote_transport::ssh::client::{
     connect_ssh_direct, connect_ssh_tunnel_with_key, enroll_over_ssh,
 };
 use sheepcote_transport::ssh::server::{host_key_fingerprint, serve_ssh};
-use sheepcote_transport::{install_ring_crypto_provider, serve_local_ipc, DefaultTransportDialer};
+use sheepcote_transport::{install_ring_crypto_provider, serve_local, DefaultTransportDialer};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -231,12 +231,12 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // Start Cloud LocalIpc, SSH, HTTPS/WSS/SSE
-    let h_ipc_dir = cloud_dir.path().to_path_buf();
+    // Start Cloud LocalTransport, SSH, HTTPS/WSS/SSE
+    let h_local_dir = cloud_dir.path().to_path_buf();
     let h_c = Arc::clone(&cloud);
     let sd = shutdown_rx.clone();
-    let ipc_task = tokio::spawn(async move {
-        let _ = serve_local_ipc(&h_ipc_dir, h_c.clone(), h_c, sd).await;
+    let local_task = tokio::spawn(async move {
+        let _ = serve_local(&h_local_dir, h_c.clone(), h_c, sd).await;
     });
 
     let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -486,7 +486,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
         .unwrap();
     assert!(r.error.is_none());
 
-    // 2c. Start a `--via` worker listening on LocalIpc and add it via `machine.add` using real `sheepcote connect --stdio`!
+    // 2c. Start a `--via` worker listening on LocalTransport and add it via `machine.add` using real `sheepcote connect --stdio`!
     let w_via_rt = WorkerRuntime::new(
         "worker-via".into(),
         WorkerConfig {
@@ -503,7 +503,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     let w_via_dir_c = worker_via_dir.path().to_path_buf();
     let sd = shutdown_rx.clone();
     tokio::spawn(async move {
-        let _ = serve_local_ipc(&w_via_dir_c, w_via_rt.clone(), w_via_rt, sd).await;
+        let _ = serve_local(&w_via_dir_c, w_via_rt.clone(), w_via_rt, sd).await;
     });
     tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -1240,7 +1240,7 @@ async fn full_stage3_cuj1_to_cuj4_parity_security_and_offline_dump() {
     drop(sse_rx);
     cloud.shutdown();
     let _ = shutdown_tx.send(true);
-    let _ = tokio::join!(ipc_task, ssh_task, https_task);
+    let _ = tokio::join!(local_task, ssh_task, https_task);
     let cloud_weak = Arc::downgrade(&cloud);
     drop(cloud);
     for _ in 0..40 {

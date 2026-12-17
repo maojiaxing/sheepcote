@@ -8,7 +8,7 @@ use crate::SplitStreamTransport;
 use anyhow::{anyhow, Context, Result};
 use bytes::BytesMut;
 use serde_json::json;
-use sheepcote_core::local_ipc::PrefixedStream;
+use sheepcote_core::local_transport::PrefixedStream;
 use sheepcote_core::ports::{SessionTransport, TransportKind};
 use sheepcote_proto::methods::FeatureFlag;
 use sheepcote_proto::rpc::{RpcId, RpcMessage, RpcRequest};

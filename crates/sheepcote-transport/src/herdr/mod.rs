@@ -148,7 +148,7 @@ pub fn resolve_hostname() -> String {
     "sheepcote".to_string()
 }
 
-/// Constructs a synthetic OS-user-gated admin principal matching `LocalIpc`'s trust boundary,
+/// Constructs a synthetic OS-user-gated admin principal matching `LocalTransport`'s trust boundary,
 /// with an optional custom audit `principal_id` (defaults to `"local-herdr"`).
 pub fn default_herdr_principal(principal_id: Option<&str>) -> PrincipalRecord {
     let mut p = PrincipalRecord::local_admin();

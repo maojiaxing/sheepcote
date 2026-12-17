@@ -8,7 +8,7 @@ use crate::herdr::errors::invalid_state_response;
 use crate::herdr::{HerdrConfig, HerdrFramedTransport};
 use anyhow::Result;
 use bytes::BytesMut;
-use sheepcote_core::local_ipc::PrefixedStream;
+use sheepcote_core::local_transport::PrefixedStream;
 use sheepcote_core::ports::{CallContext, RpcDispatcher, SessionAcceptor, TransportKind};
 use sheepcote_proto::frame::MAX_CH0_FRAME_LEN;
 use sheepcote_proto::rpc::{ErrorKind, RpcError, RpcMessage};
@@ -75,7 +75,7 @@ where
                                 matches!(kind, PendingRpcKind::Hello { framed: true });
                             let mut ctx = CallContext::new(
                                 cfg.local_principal.clone(),
-                                TransportKind::LocalIpc,
+                                TransportKind::Local,
                                 0,
                             );
                             ctx.is_framed = false;

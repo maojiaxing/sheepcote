@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 /// Transport channel kind carrying an RPC session or single HTTP call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransportKind {
-    LocalIpc,
+    Local,
     SshDirect,
     SshReverseTunnel,
     WebSocketDirect,
@@ -23,6 +23,10 @@ pub enum TransportKind {
 }
 
 impl TransportKind {
+    #[doc(hidden)]
+    #[allow(non_upper_case_globals)]
+    pub const LocalIpc: Self = Self::Local;
+
     /// Returns true if this transport runs over a full-duplex 9-byte framed stream.
     pub fn is_framed(self) -> bool {
         !matches!(self, TransportKind::HttpRpc)
@@ -158,7 +162,7 @@ impl SessionTransport for InMemoryTransport {
     }
 }
 
-/// Inbound RPC dispatcher implemented by `sheepcote-runtime` (used by `POST /v1/rpc` & `LocalIpc` Plain).
+/// Inbound RPC dispatcher implemented by `sheepcote-runtime` (used by `POST /v1/rpc` & `LocalTransport` Plain).
 #[async_trait]
 pub trait RpcDispatcher: Send + Sync + 'static {
     async fn dispatch(&self, ctx: &CallContext, req: RpcRequest) -> RpcResponse;

@@ -4,7 +4,7 @@ use crate::cli::config::{load_config, spawn_sighup_reloader, WorkerDiskReloader}
 use anyhow::Result;
 use clap::Args;
 use sheepcote_runtime::WorkerRuntime;
-use sheepcote_transport::{serve_local_ipc, DefaultTransportDialer, NodeTokenFile};
+use sheepcote_transport::{serve_local, DefaultTransportDialer, NodeTokenFile};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -46,13 +46,13 @@ pub async fn run(config_path: Option<&Path>, args: CoreArgs) -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // LocalIpc OpenRPC endpoint (used by local CLI and `--via` `connect --stdio`)
-    let ipc_dir = cfg.worker.state_dir.clone();
-    let w_ipc = Arc::clone(&worker);
-    let sd_ipc = shutdown_rx.clone();
-    let ipc_task = tokio::spawn(async move {
-        if let Err(e) = serve_local_ipc(&ipc_dir, w_ipc.clone(), w_ipc, sd_ipc).await {
-            tracing::error!(error = %e, "Worker LocalIpc exited");
+    // LocalTransport OpenRPC endpoint (used by local CLI and `--via` `connect --stdio`)
+    let local_dir = cfg.worker.state_dir.clone();
+    let w_local = Arc::clone(&worker);
+    let sd_local = shutdown_rx.clone();
+    let local_task = tokio::spawn(async move {
+        if let Err(e) = serve_local(&local_dir, w_local.clone(), w_local, sd_local).await {
+            tracing::error!(error = %e, "Worker LocalTransport exited");
         }
     });
 
@@ -68,7 +68,7 @@ pub async fn run(config_path: Option<&Path>, args: CoreArgs) -> Result<()> {
     } else {
         tracing::info!(
             machine_id = %machine_id,
-            "no node_token.json found; running Worker LocalIpc only (suitable for --via)"
+            "no node_token.json found; running Worker LocalTransport only (suitable for --via)"
         );
         None
     };
@@ -81,7 +81,7 @@ pub async fn run(config_path: Option<&Path>, args: CoreArgs) -> Result<()> {
 
     tokio::signal::ctrl_c().await?;
     let _ = shutdown_tx.send(true);
-    let _ = ipc_task.await;
+    let _ = local_task.await;
     if let Some(t) = tunnel_task {
         let _ = t.await;
     }

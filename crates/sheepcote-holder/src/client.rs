@@ -1,13 +1,11 @@
 //! `core <-> holder` IPC client with detached auto-spawn (`50ms -> 200ms`, `5s` timeout)
 //! and automatic reconnect + `ListActive`/`AttachFromOffset` reconciliation.
 
+use crate::protocol::{HolderActiveTerminal, HolderCodec, HolderFrame, HOLDER_PROTOCOL_VERSION};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use sheepcote_core::holder_ipc::{
-    HolderActiveTerminal, HolderFrame, HolderIpcCodec, HOLDER_PROTOCOL_VERSION,
-};
-use sheepcote_core::local_ipc::{LocalEndpointKind, LocalIpcStream};
+use sheepcote_core::local_transport::{LocalEndpointKind, LocalStream};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -101,7 +99,7 @@ impl HolderClient {
 
         // First probe existing holder endpoint
         if let Ok(stream) =
-            LocalIpcStream::connect(&self.inner.state_dir, LocalEndpointKind::Holder).await
+            LocalStream::connect(&self.inner.state_dir, LocalEndpointKind::Holder).await
         {
             if self.attach_stream(stream).await.is_ok() {
                 return Ok(());
@@ -115,7 +113,7 @@ impl HolderClient {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut delay = Duration::from_millis(50);
         loop {
-            match LocalIpcStream::connect(&self.inner.state_dir, LocalEndpointKind::Holder).await {
+            match LocalStream::connect(&self.inner.state_dir, LocalEndpointKind::Holder).await {
                 Ok(stream) => {
                     self.attach_stream(stream).await?;
                     return Ok(());
@@ -139,7 +137,7 @@ impl HolderClient {
         if self.is_connected() {
             return Ok(true);
         }
-        match LocalIpcStream::connect(&self.inner.state_dir, LocalEndpointKind::Holder).await {
+        match LocalStream::connect(&self.inner.state_dir, LocalEndpointKind::Holder).await {
             Ok(stream) => {
                 self.attach_stream(stream).await?;
                 Ok(true)
@@ -191,10 +189,10 @@ impl HolderClient {
         Ok(())
     }
 
-    async fn attach_stream(&self, stream: LocalIpcStream) -> Result<()> {
+    async fn attach_stream(&self, stream: LocalStream) -> Result<()> {
         let (r, w) = tokio::io::split(stream);
-        let mut reader = FramedRead::new(r, HolderIpcCodec);
-        let mut writer = FramedWrite::new(w, HolderIpcCodec);
+        let mut reader = FramedRead::new(r, HolderCodec);
+        let mut writer = FramedWrite::new(w, HolderCodec);
 
         // Mandatory Hello handshake
         writer

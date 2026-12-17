@@ -32,7 +32,7 @@ rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-sheepcote-holder = { workspace = true }
+sheepcote-holder = { workspace = true, features = ["server"] }
 sheepcote-core = { workspace = true }
 sheepcote-proto = { workspace = true }
 sheepcote-runtime = { workspace = true }
@@ -67,7 +67,7 @@ sheepcote-proto = { path = "crates/sheepcote-proto" }
 sheepcote-core = { path = "crates/sheepcote-core" }
 sheepcote-storage = { path = "crates/sheepcote-storage" }
 sheepcote-transport = { path = "crates/sheepcote-transport" }
-sheepcote-holder = { path = "crates/sheepcote-holder" }
+sheepcote-holder = { path = "crates/sheepcote-holder", default-features = false }
 sheepcote-runtime = { path = "crates/sheepcote-runtime" }
 
 # Async & codec

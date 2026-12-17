@@ -147,7 +147,7 @@ impl PrincipalRecord {
         copy
     }
 
-    /// Synthetic local administrator principal granted on OS-user-gated `LocalIpc`.
+    /// Synthetic local administrator principal granted on OS-user-gated `LocalTransport`.
     pub fn local_admin() -> Self {
         let mut allowed_namespaces = BTreeMap::new();
         allowed_namespaces.insert("*".to_string(), NamespaceAccess::ReadWrite);

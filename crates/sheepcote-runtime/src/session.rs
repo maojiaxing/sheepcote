@@ -776,7 +776,7 @@ mod tests {
                     allowed_machines: vec!["*".into()],
                     allowed_agent_profiles: None,
                 },
-                transport_kind: TransportKind::LocalIpc,
+                transport_kind: TransportKind::Local,
                 scheduler: OutboundScheduler::new(),
                 channel_alloc: ChannelAllocator::new(false),
                 next_rpc_id: AtomicU64::new(1),

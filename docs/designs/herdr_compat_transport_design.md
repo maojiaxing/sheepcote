@@ -18,8 +18,8 @@
 - **`transport` 层无业务持久态，允许连接级协议翻译态**：`crates/sheepcote-transport/src/herdr/` 不维护任何业务存储、文档数据或全局事件总线；但为满足 JSON-RPC 2.0 响应改写（响应不含 `method`）、`events.subscribe`（Hub `Ch >= 1` 事件流 → `herdr-core` Ch 0 Notification 桥接）及 `terminal.put_*` 上传分片桥接，允许在单连接生命周期内维护轻量**连接级协议翻译状态**（`in-flight RpcId -> RequestKind`、内部事件通道集、上传会话上下文）。
 - **最大化复用既有 `runtime` / `storage` 能力，仅做最小增量补齐**：
   - `crates/sheepcote-storage/src/actor.rs` 已原生实现 `store` 原子 `expected_version` CAS，仅需在 `Conflict` 错误中补齐结构化 `details.current_version`；
-  - `crates/sheepcote-runtime/src/services/store.rs` 已原生发布 `StoreUpdated` / `StoreDeleted` 事件，仅需在 `EventBus`（`events.rs`）中增量支持按 `(namespace, key_prefixes)` 过滤 `store` 变更事件，供 HTTP/SSE、SSH、LocalIpc 与 Herdr 全栈复用；
-  - 直接复用 `crates/sheepcote-proto/src/frame.rs`（9B 帧编解码）、`crates/sheepcote-core/src/local_ipc/`（`PrefixedStream`、`LocalIpcListener::bind_path`、`LocalIpcStream::connect_path`）与 `FilesystemUploadTarget::TerminalStaging`。
+  - `crates/sheepcote-runtime/src/services/store.rs` 已原生发布 `StoreUpdated` / `StoreDeleted` 事件，仅需在 `EventBus`（`events.rs`）中增量支持按 `(namespace, key_prefixes)` 过滤 `store` 变更事件，供 HTTP/SSE、SSH、LocalTransport 与 Herdr 全栈复用；
+  - 直接复用 `crates/sheepcote-proto/src/frame.rs`（9B 帧编解码）、`crates/sheepcote-core/src/local_transport/`（`PrefixedStream`、`LocalListener::bind_path`、`LocalStream::connect_path`）与 `FilesystemUploadTarget::TerminalStaging`。
 - **部署定位与远程 SSH 接入**：`[herdr]` 仅挂载于 `sheepcote hub`（推荐以 `Standalone` / `--with-local-worker` 运行，不带 `machine` 走 `"local"`，带 `machine/target` 或 `on` 参数走多机中继）；远程接入通过宿主机 `sshd` 承接 `ssh <host> hc connect`，经无状态 stdio 桥接转发至本地兼容 Socket，不暴露新的 TCP/SSH 监听端口。
 
 ### 1.2 非目标（Non-Goals）
@@ -41,7 +41,7 @@ flowchart LR
     Wrapper --> Bridge["herdr/bridge.rs (stdio 双向透传)"]
     Bridge --> HerdrSock
 
-    HerdrSock --> Server["herdr/server.rs (复用 LocalIpcListener::bind_path)"]
+    HerdrSock --> Server["herdr/server.rs (复用 LocalListener::bind_path)"]
     Server --> Handshake["herdr/handshake.rs (Plain NDJSON + PrefixedStream)"]
     Handshake -->|"单次 Plain RPC"| AdapterPlain["herdr/adapter.rs (请求/响应协议转换)"]
     Handshake -->|"hello framed=true 升级"| AdapterFramed["herdr/adapter.rs (HerdrFramedTransport)"]
@@ -57,7 +57,7 @@ flowchart LR
 | 层级 / 组件 | 代码位置 | 策略 | 职责边界 |
 | :--- | :--- | :--- | :--- |
 | **9 字节帧头与流控** | `crates/sheepcote-proto/src/frame.rs` | **直接复用** | `[channel: u32 LE][kind: u8][len: u32 LE][payload]`，`FrameKind` `0..=6`、`Resize`/`Focus`/`Facts`/`Close` 编码与 `herdr-core` 逐字节对齐，`INITIAL_CHANNEL_CREDIT = 256 KiB`。 |
-| **本地 Socket 与无损升级原语** | `crates/sheepcote-core/src/local_ipc/` | **直接复用** | 直接复用 `PrefixedStream<S>`、`LocalIpcListener::bind_path`（含 stale socket 探测与 `0700`/`0600` 权限）及 `LocalIpcStream::connect_path`。 |
+| **本地 Socket 与无损升级原语** | `crates/sheepcote-core/src/local_transport/` | **直接复用** | 直接复用 `PrefixedStream<S>`、`LocalListener::bind_path`（含 stale socket 探测与 `0700`/`0600` 权限）及 `LocalStream::connect_path`。 |
 | **Herdr 兼容传输与协议适配** | `crates/sheepcote-transport/src/herdr/` | **新增模块** | 监听循环、Plain → Framed 握手升级、读路径超长帧切片、连接级 `id -> RequestKind` 响应改写、`system.ping` 本地代答、内部 `events` 通道 `Ch >= 1 → Ch 0` Notification 转换与 `Credit` 补发、Phase 2 `terminal.put_*` 上传桥接。 |
 | **SSH 远程入口** | 宿主机 `sshd` + `herdr/bridge.rs` | **新增桥接** | 复用宿主机系统 `sshd` 与用户 SSH 认证，通过 `sheepcote herdr-connect` 透传 stdin/stdout 到本地兼容 Socket。 |
 | **`store` CAS 冲突详情** | `crates/sheepcote-storage/src/actor.rs` | **微小增量** | 保留既有原子 `expected_version` CAS，仅在 `Conflict` 错误上附加 `.with_details(json!({ "current_version": effective }))`。 |
@@ -109,12 +109,12 @@ sequenceDiagram
     H->>A: "映射调用 system.hello 并构造 herdr-core 兼容响应"
     A-->>H: "JSON-RPC result"
     H-->>C: "写回 hello 响应并 flush"
-    Note over H,A: "复用 sheepcote_core::local_ipc::PrefixedStream 保留残留字节"
+    Note over H,A: "复用 sheepcote_core::local_transport::PrefixedStream 保留残留字节"
     H->>R: "SessionAcceptor::accept_session(herdr_principal, HerdrFramedTransport)"
     Note over C,R: "进入 9 字节 Framed 全双工模式 (Ch 0 控制面 + Ch>=1 数据流)"
 ```
 
-握手升级直接复用 `sheepcote_core::local_ipc::PrefixedStream`（参考 `crates/sheepcote-transport/src/lib.rs` 中 `handle_local_ipc_connection` 的成熟模式），确保客户端在发送 `hello\n` 后立刻流水线写入首个 9 字节帧时不丢失字节。
+握手升级直接复用 `sheepcote_core::local_transport::PrefixedStream`（参考 `crates/sheepcote-transport/src/lib.rs` 中 `handle_local_connection` 的成熟模式），确保客户端在发送 `hello\n` 后立刻流水线写入首个 9 字节帧时不丢失字节。
 
 ### 3.3 Ch 0 心跳保活（`system.ping` 本地代答机制）
 
@@ -165,7 +165,7 @@ sequenceDiagram
      }
      ```
    - `EventBus::subscribe` 在匹配 `EventPayload::StoreUpdated` / `StoreDeleted` 时校验 `store_filter`；非 `Store` 事件不受影响。
-   - **优势**：过滤直接在 `EventBus` 源头完成，避免在传输层丢弃大量无关事件并额外合成 `Credit`，且 HTTP/SSE、SSH、LocalIpc、Herdr 全栈受益。
+   - **优势**：过滤直接在 `EventBus` 源头完成，避免在传输层丢弃大量无关事件并额外合成 `Credit`，且 HTTP/SSE、SSH、LocalTransport、Herdr 全栈受益。
 
 ### 3.6 传输层协议桥接细节
 
@@ -210,7 +210,7 @@ crates/sheepcote-transport/src/
 ├── ssh/                   # 零改动
 └── herdr/                 # 纯传输与连接级协议适配层
     ├── mod.rs             # HerdrConfig、路径解析与公共导出
-    ├── server.rs          # 基于 LocalIpcListener::bind_path 的监听循环与优雅停机
+    ├── server.rs          # 基于 LocalListener::bind_path 的监听循环与优雅停机
     ├── handshake.rs       # Plain NDJSON 循环、hello 升级（复用 PrefixedStream）
     ├── codec.rs           # 基于 FrameCodec::with_limits(16MiB) 的解码与 64 KiB 切片封装
     ├── adapter.rs         # HerdrRpcAdapter + HerdrFramedTransport (连接级翻译态 / ping 代答 / 事件桥接)
@@ -264,7 +264,7 @@ impl HerdrConfig {
     /// 3. Unix: $XDG_RUNTIME_DIR/herdr-core/<session>.sock（或 /run/user/<uid>/herdr-core/<session>.sock）
     /// 4. Unix 回退: ~/.local/state/herdr-core/<session>/<session>.sock
     pub fn resolve_socket_path(&self) -> PathBuf {
-        // 按上述优先级解析；绑定时复用 LocalIpcListener::bind_path 确保 0o700/0o600 与 stale socket 清理
+        // 按上述优先级解析；绑定时复用 LocalListener::bind_path 确保 0o700/0o600 与 stale socket 清理
         todo!()
     }
 }
@@ -294,7 +294,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     fn kind(&self) -> TransportKind {
-        TransportKind::LocalIpc
+        TransportKind::Local
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn FrameReader>, Box<dyn FrameWriter>) {
@@ -333,7 +333,7 @@ where
 
 ```rust
 pub async fn run_stdio_bridge(socket_path: &Path) -> std::io::Result<()> {
-    let mut stream = LocalIpcStream::connect_path(socket_path).await?;
+    let mut stream = LocalStream::connect_path(socket_path).await?;
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let (mut r, mut w) = tokio::io::split(&mut stream);
@@ -360,13 +360,13 @@ enabled = false
 session = "default"
 # 可选覆盖默认 socket 路径，留空时遵循 HC_SOCKET -> XDG runtime/state 规则
 # socket_path = "/run/user/1000/herdr-core/default.sock"
-# 本地合成 admin 主体的审计标识，默认 "local-herdr"（沿用 LocalIpc OS 用户信任边界）
+# 本地合成 admin 主体的审计标识，默认 "local-herdr"（沿用 LocalTransport OS 用户信任边界）
 # principal_id = "local-herdr"
 ```
 
 ### 5.2 Hub 启动入口（`src/cli/hub.rs`）
 
-在 `HubRuntime::start` 之后，与 `serve_local_ipc`、`serve_ssh`、`serve_http` 并列新增第 4 个 `tokio::spawn` 任务，共享同一个 `Arc<HubRuntime>` 和 `shutdown_rx`：
+在 `HubRuntime::start` 之后，与 `serve_local`、`serve_ssh`、`serve_http` 并列新增第 4 个 `tokio::spawn` 任务，共享同一个 `Arc<HubRuntime>` 和 `shutdown_rx`：
 
 ```rust
 let herdr_task = if cfg.herdr.enabled {
@@ -441,7 +441,7 @@ ln -sf /usr/local/bin/hc /usr/local/bin/herdr-core
 
 ### 6.2 权限隔离、沙箱边界与共存策略
 
-- **OS 用户认证与权限边界**：复用 `LocalIpcListener::bind_path`，Unix Socket 文件权限强制为 `0o600`，父目录权限为 `0o700`，启动前自动探测并清理无活跃监听者的 stale socket。远程连接依托宿主机 `sshd` 的 SSH 密钥认证与操作系统 UID 隔离；接入主体采用合成 `admin` `PrincipalRecord`（默认 `id = "local-herdr"`，可在审计日志中与 `local-admin` 区分）。
+- **OS 用户认证与权限边界**：复用 `LocalListener::bind_path`，Unix Socket 文件权限强制为 `0o600`，父目录权限为 `0o700`，启动前自动探测并清理无活跃监听者的 stale socket。远程连接依托宿主机 `sshd` 的 SSH 密钥认证与操作系统 UID 隔离；接入主体采用合成 `admin` `PrincipalRecord`（默认 `id = "local-herdr"`，可在审计日志中与 `local-admin` 区分）。
 - **`WorkerLocalSandbox` 无条件生效**：即使接入主体具备 `admin` 角色，Worker 侧 [security.rs](file:///root/workspace/sheepcote/crates/sheepcote-runtime/src/security.rs) 的 `WorkerLocalSandbox` 仍无条件强制执行（`allowed_exec_prefixes` / `machine_allowed_roots` 默认为空即全拒绝）。部署者在启用 `[herdr]` 时必须按实际需要显式配置 `[worker]` 白名单。
 - **与原生 `herdr-core` 共存**：若宿主机同时运行原生 `herdr-core`，可通过配置 `[herdr].session = "sheepcote"` 或设置 `HC_SOCKET` 避免与默认 `default.sock` 冲突。
 
@@ -449,7 +449,7 @@ ln -sf /usr/local/bin/hc /usr/local/bin/herdr-core
 
 | 能力域 | 支持状态 | 实现归属 | 说明与边界 |
 | :--- | :--- | :--- | :--- |
-| 本地 Socket + `ssh hc connect` | **Phase 1 支持** | `herdr/server.rs` + `bridge.rs` + `LocalIpcListener::bind_path` | Linux/macOS Phase 1；Windows Named Pipe 归属 Phase 3 |
+| 本地 Socket + `ssh hc connect` | **Phase 1 支持** | `herdr/server.rs` + `bridge.rs` + `LocalListener::bind_path` | Linux/macOS Phase 1；Windows Named Pipe 归属 Phase 3 |
 | Plain NDJSON → 9 字节 Framed 升级 | **Phase 1 支持** | `herdr/handshake.rs` + `codec.rs` + `PrefixedStream` | `FrameKind` `0..=6` 与控制帧编码逐字节对齐，读路径超长帧自动切片 |
 | `terminal.*`（含 `terminal.attach` 与多机中继） | **Phase 1 支持** | 复用 `HubRuntime` + `herdr/adapter.rs` | 补齐 `machine/target` / `on` 拆解与上游 Schema 字段映射 |
 | `machine.*`、`exec`、`server.status` | **Phase 1 支持** | 复用 `HubRuntime` + `herdr/adapter.rs` | `exec` 映射至 `machine.exec` 并做 base64 解码 |
@@ -495,7 +495,7 @@ ln -sf /usr/local/bin/hc /usr/local/bin/herdr-core
 1. **Phase 1（Linux/macOS MVP：`hc` CLI 全链路 + `herdr-app` 基础连接与布局同步）**：
    - `sheepcote-storage/src/actor.rs` 补齐 CAS `Conflict` 错误的 `details.current_version`；
    - `sheepcote-proto` + `sheepcote-runtime/src/services/events.rs` 为 `EventBus` 增量补齐 `StoreEventFilter`（`namespace` + `key_prefixes`）；
-   - 实现 `crates/sheepcote-transport/src/herdr/{mod,server,handshake,codec,adapter,errors,bridge}.rs`（复用 `PrefixedStream` 与 `LocalIpcListener::bind_path`），打通 `hello` 升级、`server.status`、`terminal.*`（含 `terminal.attach` 与 `machine/target`）、`exec`、`machine.*`、`doc.get`/`doc.set`（`herdr_doc` namespace）、`events.subscribe`/`poll`（含 `Ch >= 1 → Ch 0` Notification 桥接与 `Credit` 补发）及 `system.ping` 本地代答；
+   - 实现 `crates/sheepcote-transport/src/herdr/{mod,server,handshake,codec,adapter,errors,bridge}.rs`（复用 `PrefixedStream` 与 `LocalListener::bind_path`），打通 `hello` 升级、`server.status`、`terminal.*`（含 `terminal.attach` 与 `machine/target`）、`exec`、`machine.*`、`doc.get`/`doc.set`（`herdr_doc` namespace）、`events.subscribe`/`poll`（含 `Ch >= 1 → Ch 0` Notification 桥接与 `Credit` 补发）及 `system.ping` 本地代答；
    - 完成 `[herdr]` 配置、`src/cli/hub.rs` 装配（含非 `Standalone` 警告）、`sheepcote herdr-connect` 子命令、`hc` wrapper 及单测/集成测试。
 2. **Phase 2（生态补全）**：
    - 实现 `herdr/upload.rs`：`terminal.put_begin/chunk/finish/abort`（Framed 模式）桥接至 `filesystem.upload_*`（`FilesystemUploadTarget::TerminalStaging`），含增量 `Sha256`、`Credit` 节奏控制与 `Close` 屏障；

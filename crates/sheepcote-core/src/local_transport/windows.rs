@@ -1,4 +1,4 @@
-//! Windows Named Pipe `local_ipc` with current-user SID DACL + `reject_remote_clients`.
+//! Windows Named Pipe `local_transport` with current-user SID DACL + `reject_remote_clients`.
 
 use super::{session_id_for_state_dir, LocalEndpointKind};
 use std::ffi::c_void;
@@ -130,13 +130,13 @@ fn create_pipe_instance(
 }
 
 /// Windows Named Pipe listener locked to the current OS user SID and rejecting remote SMB clients.
-pub struct LocalIpcListener {
+pub struct LocalListener {
     pipe_name: String,
     sd: CurrentUserSecurityDescriptor,
     next_server: Mutex<NamedPipeServer>,
 }
 
-impl LocalIpcListener {
+impl LocalListener {
     pub fn bind(state_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
         let session = session_id_for_state_dir(state_dir);
         let pipe_name = kind.windows_pipe_name(&session);
@@ -157,22 +157,22 @@ impl LocalIpcListener {
         &self.pipe_name
     }
 
-    pub async fn accept(&self) -> io::Result<LocalIpcStream> {
+    pub async fn accept(&self) -> io::Result<LocalStream> {
         let mut guard = self.next_server.lock().await;
         guard.connect().await?;
         let replacement = create_pipe_instance(&self.pipe_name, &self.sd, false)?;
         let connected = std::mem::replace(&mut *guard, replacement);
-        Ok(LocalIpcStream::Server(connected))
+        Ok(LocalStream::Server(connected))
     }
 }
 
 /// Windows Named Pipe stream (server or client side).
-pub enum LocalIpcStream {
+pub enum LocalStream {
     Server(NamedPipeServer),
     Client(NamedPipeClient),
 }
 
-impl LocalIpcStream {
+impl LocalStream {
     pub async fn connect(state_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
         let session = session_id_for_state_dir(state_dir);
         let pipe_name = kind.windows_pipe_name(&session);
@@ -182,7 +182,7 @@ impl LocalIpcStream {
     pub async fn connect_name(pipe_name: &str) -> io::Result<Self> {
         loop {
             match ClientOptions::new().open(pipe_name) {
-                Ok(client) => return Ok(LocalIpcStream::Client(client)),
+                Ok(client) => return Ok(LocalStream::Client(client)),
                 Err(e) if e.raw_os_error() == Some(231) => {
                     // ERROR_PIPE_BUSY: wait briefly for server to recreate next instance.
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -193,42 +193,42 @@ impl LocalIpcStream {
     }
 }
 
-impl AsyncRead for LocalIpcStream {
+impl AsyncRead for LocalStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         match &mut *self {
-            LocalIpcStream::Server(s) => Pin::new(s).poll_read(cx, buf),
-            LocalIpcStream::Client(c) => Pin::new(c).poll_read(cx, buf),
+            LocalStream::Server(s) => Pin::new(s).poll_read(cx, buf),
+            LocalStream::Client(c) => Pin::new(c).poll_read(cx, buf),
         }
     }
 }
 
-impl AsyncWrite for LocalIpcStream {
+impl AsyncWrite for LocalStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         match &mut *self {
-            LocalIpcStream::Server(s) => Pin::new(s).poll_write(cx, buf),
-            LocalIpcStream::Client(c) => Pin::new(c).poll_write(cx, buf),
+            LocalStream::Server(s) => Pin::new(s).poll_write(cx, buf),
+            LocalStream::Client(c) => Pin::new(c).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut *self {
-            LocalIpcStream::Server(s) => Pin::new(s).poll_flush(cx),
-            LocalIpcStream::Client(c) => Pin::new(c).poll_flush(cx),
+            LocalStream::Server(s) => Pin::new(s).poll_flush(cx),
+            LocalStream::Client(c) => Pin::new(c).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut *self {
-            LocalIpcStream::Server(s) => Pin::new(s).poll_shutdown(cx),
-            LocalIpcStream::Client(c) => Pin::new(c).poll_shutdown(cx),
+            LocalStream::Server(s) => Pin::new(s).poll_shutdown(cx),
+            LocalStream::Client(c) => Pin::new(c).poll_shutdown(cx),
         }
     }
 }

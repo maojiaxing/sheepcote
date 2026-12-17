@@ -2,7 +2,7 @@
 //! - `CloudPolicyEngine`, `WorkerLocalSandbox`, async daily JSONL `AuditLogger`
 //! - 2-tier inbound concurrency & 2-tier outbound priority scheduler
 //! - Full-duplex framed `SessionHandle` & `CloudRelay` multi-hop channel remapper
-//! - `libghostty-vt` VT screen engine (Single VT Actor Thread + `OSC 7501`), `holder` IPC client
+//! - `libghostty-vt` VT screen engine (Single VT Actor Thread + `OSC 7501`), terminal session recovery via `sheepcote-holder`
 //! - All 8 kernel OpenRPC services (`CloudRuntime` & `WorkerRuntime`)
 
 pub mod audit;
@@ -11,8 +11,6 @@ pub mod cloud_relay;
 #[cfg(feature = "worker")]
 pub mod foreground;
 pub mod harness;
-#[cfg(feature = "worker")]
-pub mod holder_client;
 #[cfg(feature = "worker")]
 mod local_sessions;
 pub mod scheduler;
@@ -30,8 +28,6 @@ pub use cloud_relay::{
 };
 #[cfg(feature = "worker")]
 pub use harness::manager::HarnessManager;
-#[cfg(feature = "worker")]
-pub use holder_client::{HolderClient, HolderClientEvent, HolderSpawner};
 pub use scheduler::{classify_method, ConcurrencyTier, InboundConcurrency, OutboundScheduler};
 #[cfg(feature = "cloud")]
 pub use security::CloudPolicyEngine;
@@ -48,5 +44,7 @@ pub use session::{
     SessionHandle, SessionHandler, SessionRegistry, KEEPALIVE_DEAD_TIMEOUT, KEEPALIVE_INTERVAL,
     STREAM_BARRIER_TIMEOUT,
 };
+#[cfg(feature = "worker")]
+pub use sheepcote_holder::{HolderClient, HolderClientEvent, HolderSpawner};
 #[cfg(feature = "worker")]
 pub use vt::{AdvanceOutcome, PtyWriteEvent, SnapshotMode, SnapshotOutput, VtActorHandle, VtError};

@@ -13,13 +13,13 @@
 //! - Human-vs-Agent conflict avoidance (`3s` quiet window + draft lock; `RespectHuman` / `NoDraftWait` / `Force`)
 //! - `OSC 7501 blocked` protection & `StreamGap` `CAN (0x18)` reset + `holder.trigger_redraw()`
 
-use crate::holder_client::{HolderClient, HolderClientEvent};
 use crate::security::WorkerLocalSandbox;
 use crate::services::filesystem::FilesystemService;
 use crate::session::SessionHandle;
 use crate::vt::{slice_text_last_lines, SnapshotMode, VtActorHandle, VtError};
 use bytes::Bytes;
 use sheepcote_core::ports::CallContext;
+use sheepcote_holder::{HolderClient, HolderClientEvent};
 use sheepcote_proto::frame::{ClosePayload, FocusState, Frame, FrameKind};
 use sheepcote_proto::methods::{
     ConflictMode, FeatureFlag, TerminalAttachParams, TerminalAttachResult, TerminalGetParams,

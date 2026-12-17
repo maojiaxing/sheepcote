@@ -6,7 +6,7 @@
 //! - `TerminateJobObject` for complete child process tree cleanup
 //! - `ResizePseudoConsole` `cols ± 1` jitter for screen redraw
 
-#![cfg(windows)]
+use super::PtyEvent;
 
 use crate::ring::OffsetRingBuffer;
 use anyhow::{anyhow, Result};
@@ -34,18 +34,6 @@ use windows_sys::Win32::System::Threading::{
     EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
-
-#[derive(Debug, Clone)]
-pub enum PtyEvent {
-    OutputAvailable {
-        terminal_id: String,
-    },
-    Exited {
-        terminal_id: String,
-        exit_code: Option<i32>,
-        signal: Option<String>,
-    },
-}
 
 struct SendHandle(HANDLE);
 unsafe impl Send for SendHandle {}

@@ -13,9 +13,9 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 #[cfg(unix)]
-pub use unix::{LocalIpcListener, LocalIpcStream};
+pub use unix::{LocalListener, LocalStream};
 #[cfg(windows)]
-pub use windows::{LocalIpcListener, LocalIpcStream};
+pub use windows::{LocalListener, LocalStream};
 
 /// Distinguishes the OpenRPC endpoint from the `core <-> holder` internal endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +87,7 @@ pub fn endpoint_address(state_dir: &Path, kind: LocalEndpointKind) -> String {
     }
 }
 
-/// Ensures `LocalIpcStream` always implements `AsyncRead + AsyncWrite + Unpin + Send`.
+/// Ensures `LocalStream` always implements `AsyncRead + AsyncWrite + Unpin + Send`.
 pub fn assert_stream_traits<S: AsyncRead + AsyncWrite + Unpin + Send>() {}
 
 /// Helper wrapper that prepends already-buffered bytes ahead of an `AsyncRead + AsyncWrite`
