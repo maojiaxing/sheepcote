@@ -1,6 +1,6 @@
 # Sheepcote 系统架构
 
-[文档索引](README.md) · [单机试运行](running.md) · [协议与客户端](protocol.md) · [备份与恢复](durability.md)
+[文档索引](README.md) · [单机试运行](running.md) · [Supervisor 运维](supervisor.md) · [协议与客户端](protocol.md) · [备份与恢复](durability.md)
 
 **Cloud 决定谁能在哪台机器上做什么，Worker 在目标机器上执行，Holder 保持交互终端存活。** 每台机器上的 Supervisor 负责管理本机进程，不转发业务请求。本文描述当前代码的行为，历史方案和迁移计划见[设计文档索引](README.md#设计文档)。
 

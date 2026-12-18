@@ -35,4 +35,4 @@
 3. 要检查已停用的 Cloud 数据库或其副本，使用 `sheepcote debug db-dump --db-path /path/to/state.redb`。诊断输出不能替代备份。恢复时不要让两个实例同时打开同一份数据。
 4. 启动后检查 `sheepcote rpc system.status`、`sheepcote rpc machine.list` 和实际业务数据。验证无误后再删除旧副本。
 
-`sheepcote update status` 查询更新事务，`sheepcote update rollback` 回退 Runtime 版本。**版本回滚不会把数据库或文件还原到更新前。**
+[Supervisor 更新与回滚](supervisor.md#runtime-更新与回滚)：`sheepcote update status` 查询更新事务，`sheepcote update rollback` 回退 Runtime 版本。**版本回滚不会把数据库或文件还原到更新前。**

@@ -8,6 +8,8 @@
 | --- | --- |
 | 了解进程职责、请求路由、数据归属和故障恢复 | [系统架构](architecture.md) |
 | 第一次启动，确认 Cloud 和 Worker 都能工作 | [单机试运行、安装与服务管理](running.md) |
+| 管理服务、排查重启循环或回退运行版本 | [Supervisor 运维指南](supervisor.md) |
+| 在 Rust 宿主中接入独立或嵌入式监管 | [sheepcote-supervisor 库指南](../crates/sheepcote-supervisor/README.md) |
 | 设置监听地址、工作目录、命令权限或注册远端节点 | [配置与访问控制](settings.md) |
 | 查找数据库、迁移机器、判断哪些数据可以清理 | [状态、备份与恢复](durability.md) |
 | 写客户端、查参数或接入现有 hc 工具 | [OpenRPC 与 herdr](protocol.md) |

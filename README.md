@@ -21,6 +21,6 @@ cargo build --locked -p sheepcote --bins
 
 ## 文档
 
-- [运行与安装](docs/running.md) · [配置与访问控制](docs/settings.md) · [状态、备份与恢复](docs/durability.md)
+- [运行与安装](docs/running.md) · [Supervisor 管理](docs/supervisor.md) · [配置与访问控制](docs/settings.md) · [状态、备份与恢复](docs/durability.md)
 - [客户端接入与协议](docs/protocol.md) · [Agent 会话与事件流](docs/agents.md)
 - [系统架构](docs/architecture.md) · [文档索引](docs/README.md) · [配置样例](sheepcote.example.toml) · [OpenRPC 契约](schema/current/index.openrpc.json)

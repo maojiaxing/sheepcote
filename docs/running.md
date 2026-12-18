@@ -71,6 +71,8 @@ sheepcote --version
 
 ## 管理已有服务
 
+需要判断服务为什么反复重启、如何让 systemd 接管，或怎样更新与回滚版本，见 [Supervisor 运维指南](supervisor.md)。
+
 | 目的 | 命令 | 影响 |
 | --- | --- | --- |
 | 查看全局状态 | `sheepcote supervisor status` | 只查询，不启动服务 |
