@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "sheepcote"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2346,7 +2346,7 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2362,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-proto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "schemars",
@@ -2374,7 +2374,7 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-runtime"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2409,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-storage"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "hex",
@@ -2428,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-supervisor"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-transport"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "async-trait",
