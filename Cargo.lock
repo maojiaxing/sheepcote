@@ -2328,6 +2328,7 @@ dependencies = [
  "sheepcote-proto",
  "sheepcote-runtime",
  "sheepcote-storage",
+ "sheepcote-supervisor",
  "sheepcote-transport",
  "ssh-key",
  "tar",
@@ -2352,11 +2353,11 @@ dependencies = [
  "bytes",
  "serde",
  "sheepcote-proto",
+ "sheepcote-supervisor",
  "thiserror 2.0.21",
  "tokio",
  "toml",
  "tracing",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2394,6 +2395,7 @@ dependencies = [
  "sheepcote-core",
  "sheepcote-proto",
  "sheepcote-storage",
+ "sheepcote-supervisor",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2422,6 +2424,32 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "ulid",
+]
+
+[[package]]
+name = "sheepcote-supervisor"
+version = "0.2.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64",
+ "bytes",
+ "ed25519-dalek",
+ "flate2",
+ "hex",
+ "nix 0.29.0",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "ulid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

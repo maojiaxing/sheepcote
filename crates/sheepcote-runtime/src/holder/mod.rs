@@ -12,7 +12,10 @@ pub mod pty;
 pub mod ring;
 
 #[cfg(feature = "worker")]
-pub use client::{HolderClient, HolderClientEvent};
+pub use client::{
+    register_sheepcote_holder_on_embedded, EmbeddedHolderEnsurer, HolderClient, HolderClientEvent,
+    HolderEnsurer,
+};
 #[cfg(feature = "holder")]
 pub use daemon::{
     run_holder_daemon, run_holder_daemon_with_options, HolderDaemonOptions,

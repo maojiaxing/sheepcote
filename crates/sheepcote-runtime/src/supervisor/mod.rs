@@ -13,11 +13,16 @@ pub mod update;
 
 pub use client::SupervisorClient;
 
-use crate::runtime_record::atomic_write_bytes;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+pub use sheepcote_supervisor::layout::{InstallMode, VersionState};
+pub use sheepcote_supervisor::process::health::{Clock, MockClock, ServiceState, SystemClock};
+pub use sheepcote_supervisor::update::{
+    ShutdownIntent, SupervisorAuditEntry, SupervisorPersistentState, UpdatePhase,
+};
 
 /// Hard single-line NDJSON message cap on the local Supervisor management endpoint (§4: 64 KiB).
 pub const SUPERVISOR_MAX_LINE_BYTES: usize = 64 * 1024;
@@ -35,30 +40,6 @@ pub const LAUNCHER_BIN_NAME: &str = if cfg!(windows) {
 } else {
     "sheepcote"
 };
-
-/// Deployment mode derived strictly from Launcher's canonical executable path (§2.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InstallMode {
-    System,
-    User,
-}
-
-impl InstallMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            InstallMode::System => "system",
-            InstallMode::User => "user",
-        }
-    }
-
-    pub fn opposite(self) -> Self {
-        match self {
-            InstallMode::System => InstallMode::User,
-            InstallMode::User => InstallMode::System,
-        }
-    }
-}
 
 /// Platform-standard directory layout (§2.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,60 +262,7 @@ fn env_path(name: &str) -> Option<PathBuf> {
 /// Validates that `version` is a single safe version path segment (no `/`, `\`, `..`, NUL,
 /// leading dot, or whitespace) (§2.2).
 pub fn validate_version_segment(version: &str) -> Result<()> {
-    if version.is_empty() || version.len() > 128 {
-        return Err(anyhow!("invalid version `{version}`: empty or too long"));
-    }
-    if version.starts_with('.') || version.contains("..") {
-        return Err(anyhow!(
-            "invalid version `{version}`: path traversal or leading dot rejected"
-        ));
-    }
-    if !version
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-    {
-        return Err(anyhow!(
-            "invalid version `{version}`: contains disallowed characters"
-        ));
-    }
-    Ok(())
-}
-
-/// Committed Runtime version pointers stored in `<runtime_root>/state.json` (§2.2).
-///
-/// Unknown fields are ignored by serde so forward compatibility is preserved.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VersionState {
-    pub current: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous: Option<String>,
-}
-
-impl VersionState {
-    pub fn read_file(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed reading version state {}", path.display()))?;
-        let state: Self = serde_json::from_str(&raw)
-            .with_context(|| format!("failed parsing version state {}", path.display()))?;
-        state.validate()?;
-        Ok(state)
-    }
-
-    pub fn write_atomic(&self, path: &Path) -> Result<()> {
-        self.validate()?;
-        let bytes = serde_json::to_vec_pretty(self)?;
-        atomic_write_bytes(path, &bytes)
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        validate_version_segment(&self.current)?;
-        if let Some(ref prev) = self.previous {
-            if !prev.is_empty() {
-                validate_version_segment(prev)?;
-            }
-        }
-        Ok(())
-    }
+    sheepcote_supervisor::validate_version_segment(version).map_err(|e| anyhow!(e))
 }
 
 /// Fixed enum of business services managed directly by Supervisor (§4.1).
@@ -351,55 +279,6 @@ impl ManagedService {
             ManagedService::Cloud => "cloud",
             ManagedService::Worker => "worker",
         }
-    }
-}
-
-/// Runtime lifecycle state of a supervised service.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ServiceState {
-    Stopped,
-    Starting,
-    Running,
-    Draining,
-    Stopping,
-    Backoff,
-    CircuitOpen,
-    Failed,
-    OwnershipConflict,
-}
-
-/// Explicit shutdown intent set for the current Supervisor exit cycle only (§3.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShutdownIntent {
-    Stop,
-    Restart,
-    Upgrade,
-}
-
-/// Persistent update transaction phases (§7.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UpdatePhase {
-    Preparing,
-    Draining,
-    Stopping,
-    Starting,
-    Observing,
-    Committing,
-    RollingBack,
-    Completed,
-    RolledBack,
-    RecoveryRequired,
-}
-
-impl UpdatePhase {
-    pub fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            UpdatePhase::Completed | UpdatePhase::RolledBack | UpdatePhase::RecoveryRequired
-        )
     }
 }
 
@@ -572,162 +451,4 @@ pub struct SupervisorStatusResult {
     pub holder: HolderStatusReport,
     pub update: UpdateStatusResult,
     pub security_summary: SecuritySummary,
-}
-
-// ============================================================================
-// Supervisor-only clock abstraction & persistent non-config state
-// ============================================================================
-
-#[cfg(feature = "supervisor")]
-pub trait Clock: Send + Sync {
-    fn now_unix_ms(&self) -> u64;
-    fn monotonic_ms(&self) -> u64;
-}
-
-#[cfg(feature = "supervisor")]
-pub struct SystemClock {
-    start: std::time::Instant,
-}
-
-#[cfg(feature = "supervisor")]
-impl Default for SystemClock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(feature = "supervisor")]
-impl SystemClock {
-    pub fn new() -> Self {
-        Self {
-            start: std::time::Instant::now(),
-        }
-    }
-}
-
-#[cfg(feature = "supervisor")]
-impl Clock for SystemClock {
-    fn now_unix_ms(&self) -> u64 {
-        crate::runtime_record::now_unix_ms()
-    }
-
-    fn monotonic_ms(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64
-    }
-}
-
-#[cfg(feature = "supervisor")]
-pub struct MockClock {
-    unix_ms: std::sync::atomic::AtomicU64,
-    mono_ms: std::sync::atomic::AtomicU64,
-}
-
-#[cfg(feature = "supervisor")]
-impl MockClock {
-    pub fn new(unix_ms: u64, mono_ms: u64) -> Self {
-        Self {
-            unix_ms: std::sync::atomic::AtomicU64::new(unix_ms),
-            mono_ms: std::sync::atomic::AtomicU64::new(mono_ms),
-        }
-    }
-
-    pub fn advance_ms(&self, delta: u64) {
-        self.unix_ms
-            .fetch_add(delta, std::sync::atomic::Ordering::AcqRel);
-        self.mono_ms
-            .fetch_add(delta, std::sync::atomic::Ordering::AcqRel);
-    }
-
-    pub fn set_unix_ms(&self, ms: u64) {
-        self.unix_ms.store(ms, std::sync::atomic::Ordering::Release);
-    }
-}
-
-#[cfg(feature = "supervisor")]
-impl Clock for MockClock {
-    fn now_unix_ms(&self) -> u64 {
-        self.unix_ms.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    fn monotonic_ms(&self) -> u64 {
-        self.mono_ms.load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-
-/// Sanitized Supervisor audit entry (§4.1: records actor, version digest, generation, time,
-/// result, rollback reason; never logs secrets, tokens, env, raw argv, user input, or PTY data).
-#[cfg(feature = "supervisor")]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SupervisorAuditEntry {
-    pub ts_ms: u64,
-    pub actor_pid: Option<u32>,
-    pub actor_uid: Option<u32>,
-    pub operation_id: Option<String>,
-    pub action: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation: Option<String>,
-    pub outcome: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-/// Persisted non-config Supervisor state stored in `<supervisor_state_dir>/supervisor_state.json`.
-#[cfg(feature = "supervisor")]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SupervisorPersistentState {
-    #[serde(default)]
-    pub last_update_check_ms: Option<u64>,
-    #[serde(default)]
-    pub available_version: Option<String>,
-    #[serde(default)]
-    pub last_update_error: Option<String>,
-    /// Rejected `(version, artifact_sha256)` pairs that must not be auto-installed repeatedly (§6.1).
-    #[serde(default)]
-    pub rejected_artifacts: Vec<(String, String)>,
-    /// Recent Unix-ms failure timestamps per service so circuit breaker survives Supervisor restarts (§5.1).
-    #[serde(default)]
-    pub recent_failures_unix_ms: BTreeMap<String, Vec<u64>>,
-    /// Recent sanitized audit entries (bounded).
-    #[serde(default)]
-    pub audit_log: Vec<SupervisorAuditEntry>,
-}
-
-#[cfg(feature = "supervisor")]
-impl SupervisorPersistentState {
-    pub fn load_or_default(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn save_atomic(&self, path: &Path) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(self)?;
-        atomic_write_bytes(path, &bytes)
-    }
-
-    pub fn record_audit(&mut self, entry: SupervisorAuditEntry) {
-        self.audit_log.push(entry);
-        const MAX_AUDIT: usize = 500;
-        if self.audit_log.len() > MAX_AUDIT {
-            let drain = self.audit_log.len() - MAX_AUDIT;
-            self.audit_log.drain(0..drain);
-        }
-    }
-
-    pub fn is_artifact_rejected(&self, version: &str, sha256: &str) -> bool {
-        self.rejected_artifacts
-            .iter()
-            .any(|(v, h)| v == version && h.eq_ignore_ascii_case(sha256))
-    }
-
-    pub fn mark_artifact_rejected(&mut self, version: String, sha256: String) {
-        if !self.is_artifact_rejected(&version, &sha256) {
-            self.rejected_artifacts.push((version, sha256));
-        }
-    }
 }

@@ -1,6 +1,6 @@
-//! Windows Named Pipe `local_transport` with current-user SID DACL + `reject_remote_clients`.
+//! Windows Named Pipe local IPC with current-user SID DACL + `reject_remote_clients`.
 
-use super::{session_id_for_state_dir, LocalEndpointKind, LocalPeerCred};
+use super::{endpoint_address_in_dir, LocalPeerCred};
 use std::ffi::c_void;
 use std::io;
 use std::path::Path;
@@ -137,13 +137,8 @@ pub struct LocalListener {
 }
 
 impl LocalListener {
-    pub fn bind(state_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
-        Self::bind_in_dir(state_dir, kind)
-    }
-
-    pub fn bind_in_dir(runtime_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
-        let session = session_id_for_state_dir(runtime_dir);
-        let pipe_name = kind.windows_pipe_name(&session);
+    pub fn bind_in_dir(runtime_dir: &Path, endpoint_name: &str) -> io::Result<Self> {
+        let pipe_name = endpoint_address_in_dir(runtime_dir, endpoint_name);
         Self::bind_name(pipe_name)
     }
 
@@ -159,6 +154,10 @@ impl LocalListener {
 
     pub fn pipe_name(&self) -> &str {
         &self.pipe_name
+    }
+
+    pub fn endpoint_string(&self) -> String {
+        self.pipe_name.clone()
     }
 
     pub async fn accept(&self) -> io::Result<LocalStream> {
@@ -177,13 +176,8 @@ pub enum LocalStream {
 }
 
 impl LocalStream {
-    pub async fn connect(state_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
-        Self::connect_in_dir(state_dir, kind).await
-    }
-
-    pub async fn connect_in_dir(runtime_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
-        let session = session_id_for_state_dir(runtime_dir);
-        let pipe_name = kind.windows_pipe_name(&session);
+    pub async fn connect_in_dir(runtime_dir: &Path, endpoint_name: &str) -> io::Result<Self> {
+        let pipe_name = endpoint_address_in_dir(runtime_dir, endpoint_name);
         Self::connect_name(&pipe_name).await
     }
 
@@ -212,7 +206,6 @@ impl LocalStream {
             match ClientOptions::new().open(pipe_name) {
                 Ok(client) => return Ok(LocalStream::Client(client)),
                 Err(e) if e.raw_os_error() == Some(231) => {
-                    // ERROR_PIPE_BUSY: wait briefly for server to recreate next instance.
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
                 Err(e) => return Err(e),

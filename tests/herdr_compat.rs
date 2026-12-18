@@ -885,15 +885,15 @@ async fn cli_herdr_connect_stdio_bridge_herdr_schema_and_put_abort() {
         start_standalone_cloud_with_herdr().await;
     let bin = sheepcote_bin();
 
-    // 1. Verify scripts/hc --version outputs `hc ...` prefix expected by herdr-app / hc machine add
+    // 1. Verify deploy/hc --version outputs `hc ...` prefix expected by herdr-app / hc machine add
     let wrapper = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("scripts")
+        .join("deploy")
         .join("hc");
     let ver_out = tokio::process::Command::new(&wrapper)
         .arg("--version")
         .output()
         .await
-        .expect("run scripts/hc --version");
+        .expect("run deploy/hc --version");
     assert!(ver_out.status.success());
     let ver_str = String::from_utf8_lossy(&ver_out.stdout);
     assert!(

@@ -7,9 +7,9 @@ license.workspace = true
 
 [features]
 default = ["supervisor", "cloud", "worker", "holder"]
-supervisor = ["dep:ed25519-dalek", "dep:hex", "dep:sha2", "dep:toml", "dep:toml_edit", "dep:base64"]
+supervisor = ["dep:ed25519-dalek", "dep:hex", "dep:sha2", "dep:toml", "dep:toml_edit", "dep:base64", "sheepcote-supervisor/daemon"]
 cloud = ["dep:sheepcote-storage", "dep:async-trait", "dep:base64", "dep:hex", "dep:rand", "dep:sha2"]
-worker = ["dep:libghostty-vt", "dep:dunce", "dep:redb", "dep:futures", "dep:async-trait", "dep:base64", "dep:hex", "dep:rand", "dep:sha2"]
+worker = ["dep:libghostty-vt", "dep:dunce", "dep:redb", "dep:futures", "dep:async-trait", "dep:base64", "dep:hex", "dep:rand", "dep:sha2", "sheepcote-supervisor/embedded"]
 holder = ["dep:futures", "dep:portable-pty"]
 
 [dependencies]
@@ -30,6 +30,7 @@ sha2 = { workspace = true, optional = true }
 sheepcote-core = { workspace = true }
 sheepcote-proto = { workspace = true }
 sheepcote-storage = { workspace = true, optional = true }
+sheepcote-supervisor = { workspace = true, default-features = false, features = ["process", "ipc", "update"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

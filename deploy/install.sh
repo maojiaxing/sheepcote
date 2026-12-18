@@ -2,7 +2,7 @@
 # Sheepcote installer supporting user-level and Linux system-level deployments (§2.1, §2.4, §8.3–§8.5).
 #
 # Usage:
-#   ./scripts/install.sh --mode user|system --version <ver> --launcher <path> --runtime <path> [--config <template>]
+#   ./deploy/install.sh --mode user|system --version <ver> --launcher <path> --runtime <path> [--config <template>]
 set -euo pipefail
 
 MODE="user"

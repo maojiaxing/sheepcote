@@ -408,7 +408,7 @@ let herdr_task = if cfg.herdr.enabled {
 
 `herdr-app`、`hc machine add` 及编码 Agent 通过 SSH 连接远端时，会探测 `hc --version`（校验输出以 `hc ` 开头）、执行 `hc connect` / `herdr-core connect` 或查询 `hc schema`。其中 **`hc machine add` 在远端默认查找的是 `herdr-core`**（优先 `command -v herdr-core`，回退 `$HOME/.local/bin/herdr-core`，找不到即报 `has no hc`）。
 
-因此，在目标宿主机非交互 SSH 登录 Shell 可见的路径（如 `/usr/local/bin/hc`）放置以下可执行脚本（仓库内见 `scripts/hc`），并**同时创建 `herdr-core` 软链**：
+因此，在目标宿主机非交互 SSH 登录 Shell 可见的路径（如 `/usr/local/bin/hc`）放置以下可执行脚本（仓库内见 `deploy/hc`），并**同时创建 `herdr-core` 软链**：
 
 ```sh
 #!/bin/sh
@@ -434,7 +434,7 @@ esac
 安装与软链命令（确保 `sheepcote` 同样位于非交互 SSH 的 `PATH` 中，或在脚本中改为 `sheepcote` 的绝对路径；若 `sheepcote hub` 使用自定义 `--config`，需在 `herdr-connect` / `herdr-schema` 前透传相同 `--config`）：
 
 ```sh
-install -m 755 scripts/hc /usr/local/bin/hc
+install -m 755 deploy/hc /usr/local/bin/hc
 ln -sf /usr/local/bin/hc /usr/local/bin/herdr-core
 # 若无 root 权限，也可安装到 $HOME/.local/bin/hc 并软链至 $HOME/.local/bin/herdr-core
 ```
@@ -442,7 +442,7 @@ ln -sf /usr/local/bin/hc /usr/local/bin/herdr-core
 ### 6.2 权限隔离、沙箱边界与共存策略
 
 - **OS 用户认证与权限边界**：复用 `LocalListener::bind_path`，Unix Socket 文件权限强制为 `0o600`，父目录权限为 `0o700`，启动前自动探测并清理无活跃监听者的 stale socket。远程连接依托宿主机 `sshd` 的 SSH 密钥认证与操作系统 UID 隔离；接入主体采用合成 `admin` `PrincipalRecord`（默认 `id = "local-herdr"`，可在审计日志中与 `local-admin` 区分）。
-- **`WorkerLocalSandbox` 无条件生效**：即使接入主体具备 `admin` 角色，Worker 侧 [security.rs](file:///root/workspace/sheepcote/crates/sheepcote-runtime/src/security.rs) 的 `WorkerLocalSandbox` 仍无条件强制执行（`allowed_exec_prefixes` / `machine_allowed_roots` 默认为空即全拒绝）。部署者在启用 `[herdr]` 时必须按实际需要显式配置 `[worker]` 白名单。
+- **`WorkerLocalSandbox` 无条件生效**：即使接入主体具备 `admin` 角色，Worker 侧 [security.rs](../../crates/sheepcote-runtime/src/security.rs) 的 `WorkerLocalSandbox` 仍无条件强制执行（`allowed_exec_prefixes` / `machine_allowed_roots` 默认为空即全拒绝）。部署者在启用 `[herdr]` 时必须按实际需要显式配置 `[worker]` 白名单。
 - **与原生 `herdr-core` 共存**：若宿主机同时运行原生 `herdr-core`，可通过配置 `[herdr].session = "sheepcote"` 或设置 `HC_SOCKET` 避免与默认 `default.sock` 冲突。
 
 ## 7. `herdr-core` 功能兼容性矩阵与运行时边界

@@ -11,16 +11,8 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true }
 sheepcote-proto = { workspace = true }
+sheepcote-supervisor = { workspace = true, default-features = false, features = ["ipc", "update"] }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["io-util", "net", "sync", "time", "fs"] }
 toml = { workspace = true }
 tracing = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_System_Pipes",
-    "Win32_System_Threading",
-] }

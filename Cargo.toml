@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/sheepcote-supervisor",
     "crates/sheepcote-proto",
     "crates/sheepcote-core",
     "crates/sheepcote-storage",
@@ -45,6 +46,7 @@ sheepcote-core = { workspace = true }
 sheepcote-proto = { workspace = true }
 sheepcote-runtime = { workspace = true }
 sheepcote-storage = { workspace = true }
+sheepcote-supervisor = { workspace = true, default-features = false, features = ["launcher"] }
 sheepcote-transport = { workspace = true }
 ssh-key = { workspace = true }
 tar = { workspace = true }
@@ -65,6 +67,7 @@ nix = { workspace = true }
 futures = { workspace = true }
 rcgen = { workspace = true }
 rustls-pki-types = { workspace = true }
+sheepcote-supervisor = { workspace = true, features = ["daemon", "embedded", "launcher"] }
 tempfile = { workspace = true }
 ulid = { workspace = true }
 
@@ -79,6 +82,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Internal crates
+sheepcote-supervisor = { path = "crates/sheepcote-supervisor", default-features = false }
 sheepcote-proto = { path = "crates/sheepcote-proto" }
 sheepcote-core = { path = "crates/sheepcote-core" }
 sheepcote-storage = { path = "crates/sheepcote-storage" }

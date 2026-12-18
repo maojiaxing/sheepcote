@@ -17,7 +17,7 @@ use crate::harness::{
     WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnStartParams, WorkerTurnSteerParams,
 };
 #[cfg(feature = "worker")]
-use crate::holder::HolderClient;
+use crate::holder::{HolderClient, HolderEnsurer};
 #[cfg(feature = "worker")]
 use crate::local_sessions::LocalSessionStore;
 use crate::runtime_record::{verify_record_matches_os, ServiceRuntimeRecord};
@@ -1002,13 +1002,21 @@ impl CloudRuntime {
                 },
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
-            "system.reload" => {
-                let rel = self.reloader.read().unwrap().clone();
-                match handle_reload(rel.as_ref()).await {
-                    Ok(r) => ok_json(req.id, r),
-                    Err(e) => RpcResponse::err(Some(req.id), e),
+            "system.reload" => match parse_params::<ReloadParams>(&req.params) {
+                Ok(p) => {
+                    if let Some(ref sup_gen) = p.supervisor_generation {
+                        if let Err(e) = self.control.verify_supervisor_caller(&ctx, Some(sup_gen)) {
+                            return RpcResponse::err(Some(req.id), e);
+                        }
+                    }
+                    let rel = self.reloader.read().unwrap().clone();
+                    match handle_reload(rel.as_ref()).await {
+                        Ok(r) => ok_json(req.id, r),
+                        Err(e) => RpcResponse::err(Some(req.id), e),
+                    }
                 }
-            }
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
             "system.inspect" => {
                 match handle_inspect(&self.registry, &self.relay, &self.storage, &self.blobs).await
                 {
@@ -2794,8 +2802,32 @@ impl WorkerRuntime {
         cfg: WorkerConfig,
         supervisor: Option<SupervisorClient>,
     ) -> Result<Arc<Self>> {
+        let ensurer: Option<Arc<dyn HolderEnsurer>> =
+            supervisor.map(|s| Arc::new(s) as Arc<dyn HolderEnsurer>);
         Self::new_with_options(
-            machine_id, cfg, None, supervisor, None, None, None, None, false,
+            machine_id, cfg, None, ensurer, None, None, None, None, false,
+        )
+    }
+
+    /// Creates a Mode B embedded `WorkerRuntime` backed by a private `embedded runtime_dir`
+    /// and a pluggable `HolderEnsurer` (e.g. `EmbeddedHolderEnsurer`), requiring zero external
+    /// Supervisor daemon (§4.2, §4.3).
+    pub fn new_embedded(
+        machine_id: String,
+        cfg: WorkerConfig,
+        runtime_dir: PathBuf,
+        ensurer: Arc<dyn HolderEnsurer>,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_options(
+            machine_id,
+            cfg,
+            Some(runtime_dir),
+            Some(ensurer),
+            None,
+            None,
+            None,
+            None,
+            false,
         )
     }
 
@@ -2813,11 +2845,12 @@ impl WorkerRuntime {
         supervisor_generation: Option<String>,
         shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
     ) -> Result<Arc<Self>> {
+        let ensurer: Arc<dyn HolderEnsurer> = Arc::new(supervisor);
         let worker = Self::new_with_options(
             machine_id,
             cfg,
             Some(runtime_dir.clone()),
-            Some(supervisor),
+            Some(ensurer),
             Some(generation.clone()),
             Some(version.clone()),
             supervisor_pid,
@@ -2841,7 +2874,7 @@ impl WorkerRuntime {
         machine_id: String,
         cfg: WorkerConfig,
         runtime_dir: Option<PathBuf>,
-        supervisor: Option<SupervisorClient>,
+        ensurer: Option<Arc<dyn HolderEnsurer>>,
         worker_generation: Option<String>,
         version: Option<String>,
         supervisor_pid: Option<u32>,
@@ -2862,10 +2895,12 @@ impl WorkerRuntime {
             cfg.node_staging_quota_bytes()?,
         );
         let (holder, holder_events) = match runtime_dir.clone() {
-            Some(rdir) => {
-                HolderClient::with_runtime_dir(rdir, supervisor, worker_generation.clone())
-            }
-            None => HolderClient::new(cfg.state_dir.clone(), supervisor),
+            Some(rdir) => HolderClient::with_ensurer(rdir, ensurer, worker_generation.clone()),
+            None => HolderClient::with_ensurer(
+                sheepcote_core::local_transport::resolve_runtime_dir(&cfg.state_dir),
+                ensurer,
+                worker_generation.clone(),
+            ),
         };
         let terminals = TerminalService::new(
             machine_id.clone(),
@@ -3691,13 +3726,21 @@ impl WorkerRuntime {
                 },
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
-            "system.reload" => {
-                let rel = self.reloader.read().unwrap().clone();
-                match handle_reload(rel.as_ref()).await {
-                    Ok(r) => ok_json(req.id, r),
-                    Err(e) => RpcResponse::err(Some(req.id), e),
+            "system.reload" => match parse_params::<ReloadParams>(&req.params) {
+                Ok(p) => {
+                    if let Some(ref sup_gen) = p.supervisor_generation {
+                        if let Err(e) = self.control.verify_supervisor_caller(&ctx, Some(sup_gen)) {
+                            return RpcResponse::err(Some(req.id), e);
+                        }
+                    }
+                    let rel = self.reloader.read().unwrap().clone();
+                    match handle_reload(rel.as_ref()).await {
+                        Ok(r) => ok_json(req.id, r),
+                        Err(e) => RpcResponse::err(Some(req.id), e),
+                    }
                 }
-            }
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
 
             // ---- terminal ----
             "terminal.run" => match parse_params(&req.params) {

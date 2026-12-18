@@ -302,14 +302,23 @@ pub struct ShutdownResult {
     pub accepted: bool,
 }
 
-/// `system.reload` parameters.
+/// `system.reload` parameters (supports optional local Supervisor caller verification, ID-8).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ReloadParams {}
+pub struct ReloadParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_digest: Option<String>,
+}
 
 /// `system.reload` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReloadResult {
     pub reloaded_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immutable_fields: Option<Vec<String>>,
 }
 
 /// `system.inspect` parameters.

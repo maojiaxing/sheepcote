@@ -621,7 +621,7 @@ fn load_supervisor_config(
 fn load_or_fallback_version_state(opts: &SupervisorDaemonOptions) -> Result<VersionState> {
     let state_path = opts.paths.state_json_path();
     if state_path.exists() {
-        return VersionState::read_file(&state_path);
+        return Ok(VersionState::read_file(&state_path)?);
     }
     if opts.fallback_runtime_bin.is_some() {
         return Ok(VersionState {

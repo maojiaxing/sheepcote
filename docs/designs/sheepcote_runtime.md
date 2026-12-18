@@ -449,7 +449,7 @@ sheepcote (CLI)
 
 ## Additional Resources
 
-*   原始架构规范：[rust_openrpc_dual_stack_spec.md](../../rust_openrpc_dual_stack_spec.md)
+*   原始架构规范：[rust_openrpc_dual_stack_spec.md](rust_openrpc_dual_stack_spec.md)
 *   上游参考设计：[herdrdev/herdr-core](https://github.com/herdrdev/herdr-core)（无头 PTY 托管、OpenRPC 契约、9 字节分帧流控）与 [myco-ai/myco](https://github.com/chenhg5/myco)（出站反向穿透、租约收件箱状态机、离线附件交付）
 
 ## Future Improvements

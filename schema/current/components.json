@@ -4822,17 +4822,46 @@
       "type": "object"
     },
     "ReloadParams": {
-      "description": "`system.reload` parameters.",
+      "description": "`system.reload` parameters (supports optional local Supervisor caller verification, ID-8).",
+      "properties": {
+        "config_digest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "supervisor_generation": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "ReloadResult": {
       "description": "`system.reload` response.",
       "properties": {
+        "immutable_fields": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "reloaded_keys": {
           "items": {
             "type": "string"
           },
           "type": "array"
+        },
+        "restart_required": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [

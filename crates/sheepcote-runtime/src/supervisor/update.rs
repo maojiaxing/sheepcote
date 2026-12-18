@@ -22,6 +22,86 @@ pub const SUPPORTED_HOLDER_PROTOCOL_VERSION: u32 = 1;
 /// Current Cloud redb schema version known by this Runtime binary.
 pub const CURRENT_CLOUD_SCHEMA_VERSION: u32 = 2;
 
+/// Sheepcote-specific `sheepcote_supervisor::update::UpdateHook` adapter validating
+/// `min_supervisor_version`, `holder_protocol_version`, `cloud_schema_version`, and
+/// `min_rollback_schema_version` from `ReleaseManifest::extra` (ID-3).
+#[derive(Debug, Clone)]
+pub struct SheepcoteUpdateHook {
+    pub running_holder_protocol: Option<u32>,
+    pub existing_cloud_schema_version: Option<u32>,
+    pub current_binary_max_schema: u32,
+}
+
+impl Default for SheepcoteUpdateHook {
+    fn default() -> Self {
+        Self {
+            running_holder_protocol: None,
+            existing_cloud_schema_version: None,
+            current_binary_max_schema: CURRENT_CLOUD_SCHEMA_VERSION,
+        }
+    }
+}
+
+impl sheepcote_supervisor::update::UpdateHook for SheepcoteUpdateHook {
+    fn preflight(
+        &self,
+        input: &sheepcote_supervisor::update::PreflightInput<'_>,
+    ) -> sheepcote_supervisor::update::PreflightDecision {
+        use sheepcote_supervisor::update::PreflightDecision;
+
+        if let Some(min_sup) = input.manifest.extra_str("min_supervisor_version") {
+            if compare_version_numeric(input.running_supervisor_version, min_sup)
+                == std::cmp::Ordering::Less
+            {
+                return PreflightDecision::Reject {
+                    reason: format!(
+                        "running Supervisor ({}) is older than min_supervisor_version ({min_sup})",
+                        input.running_supervisor_version
+                    ),
+                };
+            }
+        }
+
+        if let (Some(running_holder), Some(req_holder)) = (
+            self.running_holder_protocol,
+            input.manifest.extra_u32("holder_protocol_version"),
+        ) {
+            if running_holder != req_holder {
+                return PreflightDecision::Defer {
+                    reason: format!(
+                        "running Holder uses protocol v{running_holder}, candidate requires v{req_holder}"
+                    ),
+                };
+            }
+        }
+
+        let candidate_schema = input
+            .manifest
+            .extra_u32("cloud_schema_version")
+            .unwrap_or(self.current_binary_max_schema);
+        let min_rollback_schema = input
+            .manifest
+            .extra_u32("min_rollback_schema_version")
+            .unwrap_or(candidate_schema);
+        if let Some(existing_schema) = self.existing_cloud_schema_version {
+            if candidate_schema > existing_schema
+                && min_rollback_schema > self.current_binary_max_schema
+            {
+                return PreflightDecision::Reject {
+                    reason: format!(
+                        "candidate requires irreversible Cloud schema upgrade (v{existing_schema} -> v{candidate_schema}, rollback requires >= v{min_rollback_schema} > current binary v{})",
+                        self.current_binary_max_schema
+                    ),
+                };
+            }
+        }
+
+        PreflightDecision::Allow {
+            data_rollback_safe: min_rollback_schema <= self.current_binary_max_schema,
+        }
+    }
+}
+
 /// Release artifact entry inside `manifest.json` (§6.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseArtifact {

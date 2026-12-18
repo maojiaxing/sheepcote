@@ -42,13 +42,16 @@ pub use cloud_relay::{
 };
 #[cfg(feature = "worker")]
 pub use harness::manager::HarnessManager;
+#[cfg(feature = "worker")]
+pub use holder::{
+    register_sheepcote_holder_on_embedded, EmbeddedHolderEnsurer, HolderClient, HolderClientEvent,
+    HolderEnsurer,
+};
 #[cfg(feature = "holder")]
 pub use holder::{
     run_holder_daemon, run_holder_daemon_with_options, HolderDaemonOptions,
     DEFAULT_HOLDER_IDLE_TIMEOUT,
 };
-#[cfg(feature = "worker")]
-pub use holder::{HolderClient, HolderClientEvent};
 pub use runtime_record::{
     atomic_write_bytes, is_service_lock_held, verify_record_matches_os, RuntimeRecordGuard,
     ServiceLockGuard, ServiceRuntimeRecord,

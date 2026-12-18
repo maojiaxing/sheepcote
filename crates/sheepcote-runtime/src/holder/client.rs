@@ -7,17 +7,110 @@ use crate::holder::protocol::{
     HolderActiveTerminal, HolderCodec, HolderFrame, HOLDER_PROTOCOL_VERSION,
 };
 use crate::supervisor::client::SupervisorClient;
+use crate::supervisor::HolderEnsureResult;
 use anyhow::{anyhow, Result};
+use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use sheepcote_core::local_transport::{resolve_runtime_dir, LocalEndpointKind, LocalStream};
+use sheepcote_supervisor::embedded::EmbeddedSupervisor;
+use sheepcote_supervisor::service::{ServiceLifecycle, ServiceSpec};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{FramedRead, FramedWrite};
+
+/// Pluggable strategy for ensuring an independent detached PTY Holder process is running (§4.3).
+///
+/// - Mode A (`SupervisorClient`): invokes `holder.ensure` over external `supervisor.sock`.
+/// - Mode B (`EmbeddedHolderEnsurer`): invokes `EmbeddedSupervisor::ensure_on_demand("holder")`
+///   in-process without any external Supervisor daemon.
+#[async_trait]
+pub trait HolderEnsurer: Send + Sync {
+    async fn ensure_holder(&self, worker_generation: Option<String>) -> Result<HolderEnsureResult>;
+}
+
+#[async_trait]
+impl HolderEnsurer for SupervisorClient {
+    async fn ensure_holder(&self, worker_generation: Option<String>) -> Result<HolderEnsureResult> {
+        self.holder_ensure(worker_generation.as_deref()).await
+    }
+}
+
+/// Mode B in-process `HolderEnsurer` backed by `EmbeddedSupervisor::ensure_on_demand` (OQ-3).
+pub struct EmbeddedHolderEnsurer {
+    embedded: Arc<EmbeddedSupervisor>,
+    service_id: String,
+}
+
+impl EmbeddedHolderEnsurer {
+    pub fn new(embedded: Arc<EmbeddedSupervisor>) -> Self {
+        Self {
+            embedded,
+            service_id: "holder".to_string(),
+        }
+    }
+
+    pub fn with_service_id(mut self, service_id: impl Into<String>) -> Self {
+        self.service_id = service_id.into();
+        self
+    }
+}
+
+#[async_trait]
+impl HolderEnsurer for EmbeddedHolderEnsurer {
+    async fn ensure_holder(
+        &self,
+        _worker_generation: Option<String>,
+    ) -> Result<HolderEnsureResult> {
+        let res = self.embedded.ensure_on_demand(&self.service_id).await?;
+        Ok(HolderEnsureResult {
+            ready: res.ready,
+            pid: res.pid,
+            generation: res.generation,
+            version: res.version,
+            endpoint: res.endpoint,
+            degraded: res.degraded,
+        })
+    }
+}
+
+/// Registers a Sheepcote detached PTY Holder (`_run-holder`) as an on-demand service on
+/// an `EmbeddedSupervisor` so embedded `WorkerRuntime` can spawn/adopt PTYs without Mode A daemon.
+pub async fn register_sheepcote_holder_on_embedded(
+    embedded: &EmbeddedSupervisor,
+    runtime_bin: &Path,
+    ring_bytes: Option<usize>,
+    idle_timeout_ms: Option<u64>,
+) -> Result<()> {
+    let mut spec = ServiceSpec::new("holder", "process")?;
+    spec.lifecycle = ServiceLifecycle::OnDemand { idle_timeout_ms };
+    spec.command.program = runtime_bin.to_string_lossy().into_owned();
+    let mut args = vec![
+        "_run-holder".to_string(),
+        "--runtime-dir".to_string(),
+        "${runtime_dir}".to_string(),
+        "--generation".to_string(),
+        "${generation}".to_string(),
+        "--version".to_string(),
+        "${version}".to_string(),
+    ];
+    if let Some(ring) = ring_bytes {
+        args.push("--ring-bytes".to_string());
+        args.push(ring.to_string());
+    }
+    if let Some(idle) = idle_timeout_ms {
+        args.push("--idle-timeout-ms".to_string());
+        args.push(idle.to_string());
+    }
+    spec.command.args = args;
+    embedded
+        .register_on_demand(spec, Some("holder.sock".to_string()))
+        .await
+}
 
 /// Async events pushed from Holder into `TerminalService`.
 #[derive(Debug, Clone)]
@@ -42,7 +135,7 @@ pub enum HolderClientEvent {
 
 struct HolderClientInner {
     runtime_dir: PathBuf,
-    supervisor: Mutex<Option<SupervisorClient>>,
+    ensurer: Mutex<Option<Arc<dyn HolderEnsurer>>>,
     worker_generation: Mutex<Option<String>>,
     out_tx: Mutex<Option<mpsc::UnboundedSender<HolderFrame>>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>,
@@ -68,17 +161,29 @@ impl HolderClient {
         Self::with_runtime_dir(resolve_runtime_dir(&state_dir), supervisor, None)
     }
 
-    /// Creates a `HolderClient` targeting `<runtime_dir>/holder.sock` directly.
+    /// Creates a `HolderClient` targeting `<runtime_dir>/holder.sock` directly with Mode A `SupervisorClient`.
     pub fn with_runtime_dir(
         runtime_dir: PathBuf,
         supervisor: Option<SupervisorClient>,
+        worker_generation: Option<String>,
+    ) -> (Self, mpsc::UnboundedReceiver<HolderClientEvent>) {
+        let ensurer: Option<Arc<dyn HolderEnsurer>> =
+            supervisor.map(|s| Arc::new(s) as Arc<dyn HolderEnsurer>);
+        Self::with_ensurer(runtime_dir, ensurer, worker_generation)
+    }
+
+    /// Creates a `HolderClient` targeting `<runtime_dir>/holder.sock` with any `HolderEnsurer`
+    /// (Mode A `SupervisorClient` or Mode B `EmbeddedHolderEnsurer`).
+    pub fn with_ensurer(
+        runtime_dir: PathBuf,
+        ensurer: Option<Arc<dyn HolderEnsurer>>,
         worker_generation: Option<String>,
     ) -> (Self, mpsc::UnboundedReceiver<HolderClientEvent>) {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let client = Self {
             inner: Arc::new(HolderClientInner {
                 runtime_dir,
-                supervisor: Mutex::new(supervisor),
+                ensurer: Mutex::new(ensurer),
                 worker_generation: Mutex::new(worker_generation),
                 out_tx: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
@@ -92,13 +197,24 @@ impl HolderClient {
         (client, event_rx)
     }
 
-    /// Configures or updates the local Supervisor client used for `holder.ensure`.
+    /// Configures or updates the local Mode A Supervisor client used for `holder.ensure`.
     pub fn set_supervisor(
         &self,
         supervisor: Option<SupervisorClient>,
         worker_generation: Option<String>,
     ) {
-        *self.inner.supervisor.lock().unwrap() = supervisor;
+        let ensurer: Option<Arc<dyn HolderEnsurer>> =
+            supervisor.map(|s| Arc::new(s) as Arc<dyn HolderEnsurer>);
+        self.set_ensurer(ensurer, worker_generation);
+    }
+
+    /// Configures or updates the pluggable `HolderEnsurer` (Mode A or Mode B).
+    pub fn set_ensurer(
+        &self,
+        ensurer: Option<Arc<dyn HolderEnsurer>>,
+        worker_generation: Option<String>,
+    ) {
+        *self.inner.ensurer.lock().unwrap() = ensurer;
         *self.inner.worker_generation.lock().unwrap() = worker_generation;
     }
 
@@ -129,15 +245,15 @@ impl HolderClient {
             }
         }
 
-        // 2. Ask Supervisor to ensure Holder is running (no direct spawn fallback)
-        let sup = self.inner.supervisor.lock().unwrap().clone();
-        let Some(supervisor) = sup else {
+        // 2. Ask configured HolderEnsurer (Mode A SupervisorClient or Mode B EmbeddedHolderEnsurer)
+        let ensurer = self.inner.ensurer.lock().unwrap().clone();
+        let Some(ensurer) = ensurer else {
             return Err(anyhow!(
-                "holder is not running and no Supervisor client is configured for holder.ensure"
+                "holder is not running and no HolderEnsurer is configured"
             ));
         };
         let worker_gen = self.inner.worker_generation.lock().unwrap().clone();
-        supervisor.holder_ensure(worker_gen.as_deref()).await?;
+        ensurer.ensure_holder(worker_gen).await?;
 
         // 3. Connect to ensured Holder endpoint with bounded backoff up to 5s
         let deadline = Instant::now() + Duration::from_secs(5);

@@ -1,6 +1,6 @@
-//! POSIX Unix Domain Socket `local_transport` (`0700` runtime dir + `0600` socket + stale probe).
+//! POSIX Unix Domain Socket local IPC (`0700` runtime dir + `0600` socket + stale probe + `SO_PEERCRED`).
 
-use super::{resolve_runtime_dir, LocalEndpointKind, LocalPeerCred};
+use super::LocalPeerCred;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -9,24 +9,25 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 
-/// POSIX Unix Domain Socket listener bound inside a `0700` runtime directory with `0600` socket mode.
+/// POSIX Unix Domain Socket listener bound inside a `0700` directory with `0600` socket mode.
 pub struct LocalListener {
     listener: UnixListener,
     socket_path: PathBuf,
 }
 
 impl LocalListener {
-    pub fn bind(state_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
-        let runtime_dir = resolve_runtime_dir(state_dir);
-        Self::bind_in_dir(&runtime_dir, kind)
-    }
-
-    pub fn bind_in_dir(runtime_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
+    /// Binds `<runtime_dir>/<filename>` (appending `.sock` if omitted).
+    pub fn bind_in_dir(runtime_dir: &Path, endpoint_name: &str) -> io::Result<Self> {
         ensure_private_dir(runtime_dir)?;
-        let socket_path = runtime_dir.join(kind.unix_filename());
-        Self::bind_path(socket_path)
+        let filename = if endpoint_name.ends_with(".sock") {
+            endpoint_name.to_string()
+        } else {
+            format!("{endpoint_name}.sock")
+        };
+        Self::bind_path(runtime_dir.join(filename))
     }
 
+    /// Binds an exact UDS path with stale-socket liveness probing.
     pub fn bind_path(socket_path: PathBuf) -> io::Result<Self> {
         if let Some(parent) = socket_path.parent() {
             ensure_private_dir(parent)?;
@@ -69,6 +70,10 @@ impl LocalListener {
         &self.socket_path
     }
 
+    pub fn endpoint_string(&self) -> String {
+        self.socket_path.to_string_lossy().into_owned()
+    }
+
     pub async fn accept(&self) -> io::Result<LocalStream> {
         let (stream, _addr) = self.listener.accept().await?;
         Ok(LocalStream { inner: stream })
@@ -87,14 +92,13 @@ pub struct LocalStream {
 }
 
 impl LocalStream {
-    pub async fn connect(state_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
-        let runtime_dir = resolve_runtime_dir(state_dir);
-        Self::connect_in_dir(&runtime_dir, kind).await
-    }
-
-    pub async fn connect_in_dir(runtime_dir: &Path, kind: LocalEndpointKind) -> io::Result<Self> {
-        let socket_path = runtime_dir.join(kind.unix_filename());
-        Self::connect_path(&socket_path).await
+    pub async fn connect_in_dir(runtime_dir: &Path, endpoint_name: &str) -> io::Result<Self> {
+        let filename = if endpoint_name.ends_with(".sock") {
+            endpoint_name.to_string()
+        } else {
+            format!("{endpoint_name}.sock")
+        };
+        Self::connect_path(&runtime_dir.join(filename)).await
     }
 
     pub async fn connect_path(socket_path: &Path) -> io::Result<Self> {

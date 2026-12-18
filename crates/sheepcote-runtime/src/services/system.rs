@@ -113,6 +113,8 @@ pub async fn handle_reload(
     let Some(r) = reloader else {
         return Ok(ReloadResult {
             reloaded_keys: Vec::new(),
+            restart_required: None,
+            immutable_fields: None,
         });
     };
     let keys = r
@@ -121,6 +123,8 @@ pub async fn handle_reload(
         .map_err(|e| RpcError::from_kind(ErrorKind::Internal, format!("reload failed: {e}")))?;
     Ok(ReloadResult {
         reloaded_keys: keys,
+        restart_required: Some(false),
+        immutable_fields: None,
     })
 }
 

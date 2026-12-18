@@ -238,7 +238,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/sheepcote-runtime" "$STAGE/"
           chmod +x "$STAGE/sheepcote" "$STAGE/sheepcote-runtime"
           cp sheepcote.example.toml "$STAGE/"
-          cp scripts/install.sh "$STAGE/"
+          cp deploy/install.sh "$STAGE/"
           for doc in README.md LICENSE LICENSE-MIT LICENSE-APACHE; do
             if [[ -f "$doc" ]]; then cp "$doc" "$STAGE/"; fi
           done
