@@ -7,30 +7,23 @@ use crate::cli::config::{
     default_hostname, load_config, spawn_sighup_reloader, CloudDiskReloader, WorkerDiskReloader,
 };
 use anyhow::{anyhow, Context, Result};
-use bytes::BytesMut;
 use clap::Args;
-use sheepcote_core::local_transport::{LocalEndpointKind, LocalStream, PrefixedStream};
-use sheepcote_core::ports::TransportKind;
-use sheepcote_proto::methods::FeatureFlag;
-use sheepcote_proto::rpc::{RpcId, RpcMessage, RpcRequest};
+use sheepcote_core::local_transport::LocalEndpointKind;
 use sheepcote_runtime::holder::ring::DEFAULT_RING_CAPACITY;
 use sheepcote_runtime::{
-    run_holder_daemon_with_options, CloudRuntime, HolderDaemonOptions, RuntimeRecordGuard,
-    ServiceLockGuard, ServiceRuntimeRecord, SupervisorClient, WorkerRuntime,
-    DEFAULT_HOLDER_IDLE_TIMEOUT,
+    run_holder_daemon_with_options, run_worker_daemon_with_options, CloudRuntime,
+    HolderDaemonOptions, RuntimeRecordGuard, ServiceLockGuard, ServiceRuntimeRecord,
+    WorkerDaemonOptions, DEFAULT_HOLDER_IDLE_TIMEOUT,
 };
 use sheepcote_transport::herdr::{serve_herdr, HerdrConfig};
 use sheepcote_transport::http::server::{build_tls_server_config, serve_http, HttpAppState};
 use sheepcote_transport::ssh::server::{
     host_key_fingerprint, load_or_generate_host_key, serve_ssh,
 };
-use sheepcote_transport::{
-    serve_local_in_dir, DefaultTransportDialer, FramedStreamTransport, NodeTokenFile,
-};
+use sheepcote_transport::{serve_local_in_dir, DefaultTransportDialer, NodeTokenFile};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[derive(Debug, Args)]
@@ -313,8 +306,6 @@ pub async fn run_cloud(config_path: Option<&Path>, args: RunCloudArgs) -> Result
 }
 
 pub async fn run_worker(config_path: Option<&Path>, args: RunWorkerArgs) -> Result<()> {
-    let _lock = ServiceLockGuard::acquire(&args.runtime_dir, "worker")?;
-
     let mut cfg = match load_config(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -345,226 +336,42 @@ pub async fn run_worker(config_path: Option<&Path>, args: RunWorkerArgs) -> Resu
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let sup_client = SupervisorClient::new(args.runtime_dir.clone());
-    let worker = WorkerRuntime::new_managed(
-        machine_id.clone(),
-        cfg.worker.clone(),
-        args.runtime_dir.clone(),
-        args.generation.clone(),
-        args.version.clone(),
-        sup_client,
-        args.supervisor_pid,
-        args.supervisor_generation.clone(),
-        Some(shutdown_tx.clone()),
-    )?;
-
-    let reloader = Arc::new(WorkerDiskReloader::new(
-        config_path.map(Path::to_path_buf),
-        Arc::clone(&worker),
-    ));
-    worker.set_reloader(reloader.clone());
-    spawn_sighup_reloader(reloader);
-
-    // §3.1.4: Proactively reconcile any existing Holder on startup (even offline without Cloud!).
-    // Missing Holder is normal and does not spawn one or block Worker readiness.
-    let _ = worker.reconcile_holder_on_startup().await;
-
-    // 1. Worker LocalTransport OpenRPC endpoint (`worker.sock`)
-    let rdir_local = args.runtime_dir.clone();
-    let w_local = Arc::clone(&worker);
-    let sd_local = shutdown_rx.clone();
-    let local_task = tokio::spawn(async move {
-        if let Err(e) = serve_local_in_dir(
-            &rdir_local,
-            LocalEndpointKind::WorkerRpc,
-            w_local.clone(),
-            w_local,
-            sd_local,
-        )
-        .await
-        {
-            tracing::error!(error = %e, "Worker LocalTransport exited");
-        }
+    let sd_tx = shutdown_tx.clone();
+    let signal_task = tokio::spawn(async move {
+        let (_keep_tx, dummy_rx) = tokio::sync::watch::channel(false);
+        wait_for_termination_signal(dummy_rx).await;
+        let _ = sd_tx.send(true);
     });
 
-    // 2. Standalone local Cloud registration loop over `cloud.sock` (`machine_id = "local"`, §4.2)
-    let local_cloud_task = if args.local_cloud {
-        let w_lc = Arc::clone(&worker);
-        let rdir_lc = args.runtime_dir.clone();
-        let sd_lc = shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            run_local_cloud_registration_loop(w_lc, rdir_lc, sd_lc).await;
-        }))
-    } else {
-        None
+    let cfg_path_owned = config_path.map(Path::to_path_buf);
+    let on_ready = Arc::new(move |worker: &Arc<sheepcote_runtime::WorkerRuntime>| {
+        let reloader = Arc::new(WorkerDiskReloader::new(
+            cfg_path_owned.clone(),
+            Arc::clone(worker),
+        ));
+        worker.set_reloader(reloader.clone());
+        spawn_sighup_reloader(reloader);
+    });
+
+    let opts = WorkerDaemonOptions {
+        machine_id,
+        config: cfg.worker,
+        runtime_dir: args.runtime_dir,
+        generation: args.generation,
+        version: args.version,
+        managed: true,
+        supervisor_pid: args.supervisor_pid,
+        supervisor_generation: args.supervisor_generation,
+        holder_ensurer: None,
+        reloader: None,
+        connect_local_cloud: args.local_cloud,
+        remote_dialer: Some(Arc::new(DefaultTransportDialer)),
+        on_ready: Some(on_ready),
     };
 
-    // 3. Outbound reverse tunnel loop if enrolled with a remote Cloud
-    let tunnel_task = if has_token && !args.local_cloud {
-        let w_tun = Arc::clone(&worker);
-        let sd_tun = shutdown_rx.clone();
-        let dialer: Arc<dyn sheepcote_core::ports::TransportDialer> =
-            Arc::new(DefaultTransportDialer);
-        Some(tokio::spawn(async move {
-            w_tun.run_reverse_tunnel_loop(dialer, sd_tun).await;
-        }))
-    } else {
-        None
-    };
-
-    // Publish atomic `worker.json` once LocalTransport is live
-    let endpoint = args
-        .runtime_dir
-        .join(LocalEndpointKind::WorkerRpc.unix_filename())
-        .to_string_lossy()
-        .into_owned();
-    let rec = ServiceRuntimeRecord::for_current_process(
-        "worker",
-        args.generation,
-        args.version,
-        true,
-        args.supervisor_pid,
-        args.supervisor_generation,
-        Some(endpoint),
-    );
-    let _rec_guard = RuntimeRecordGuard::write(&args.runtime_dir, &rec)?;
-
-    tracing::info!(
-        machine_id = %machine_id,
-        state_dir = %cfg.worker.state_dir.display(),
-        local_cloud = args.local_cloud,
-        "managed sheepcote worker started"
-    );
-
-    wait_for_termination_signal(shutdown_rx).await;
-    let _ = shutdown_tx.send(true);
-    let _ = local_task.await;
-    if let Some(t) = local_cloud_task {
-        let _ = t.await;
-    }
-    if let Some(t) = tunnel_task {
-        let _ = t.await;
-    }
-    // Preserve Holder PTYs on Worker stop (disconnect only, never Kill)
-    worker.terminals.shutdown();
-    Ok(())
-}
-
-/// Connects managed Standalone Worker to local Cloud over `<runtime_dir>/cloud.sock`,
-/// upgrades Plain -> Framed via `system.hello`, and registers `machine_id = "local"` (§4.2).
-///
-/// Cloud absence never kills or blocks Worker; retries smoothly with bounded backoff.
-async fn run_local_cloud_registration_loop(
-    worker: Arc<WorkerRuntime>,
-    runtime_dir: PathBuf,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
-    let backoffs = [250u64, 500, 1000, 2000, 5000];
-    let mut attempt = 0usize;
-
-    loop {
-        if *shutdown.borrow() {
-            break;
-        }
-        match dial_local_cloud_framed(&runtime_dir).await {
-            Ok(transport) => {
-                attempt = 0;
-                match worker
-                    .register_over_framed_transport(transport, Some("local"))
-                    .await
-                {
-                    Ok(sess) => loop {
-                        if sess.is_closed() || *shutdown.borrow() {
-                            worker.stop_inbox_bridges();
-                            sess.close();
-                            break;
-                        }
-                        tokio::select! {
-                            _ = shutdown.changed() => {
-                                if *shutdown.borrow() {
-                                    worker.stop_inbox_bridges();
-                                    sess.close();
-                                    break;
-                                }
-                            }
-                            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                        }
-                    },
-                    Err(e) => {
-                        tracing::debug!(error = %e, "standalone local Cloud registration failed");
-                    }
-                }
-            }
-            Err(_) => {
-                // Cloud offline is normal; Worker keeps serving local clients offline
-            }
-        }
-
-        if *shutdown.borrow() {
-            break;
-        }
-        let delay = backoffs[attempt.min(backoffs.len() - 1)];
-        attempt = attempt.saturating_add(1);
-        tokio::select! {
-            _ = shutdown.changed() => {}
-            _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
-        }
-    }
-}
-
-/// Connects to `<runtime_dir>/cloud.sock`, sends Plain `system.hello { framed_binary }`,
-/// reads the NDJSON reply, and wraps the stream + leftover prefix as `FramedStreamTransport`.
-async fn dial_local_cloud_framed(
-    runtime_dir: &Path,
-) -> Result<Box<dyn sheepcote_core::ports::SessionTransport>> {
-    let mut stream = LocalStream::connect_in_dir(runtime_dir, LocalEndpointKind::CloudRpc).await?;
-    let hello = RpcRequest::new(
-        RpcId::Number(1),
-        "system.hello",
-        serde_json::json!({
-            "client_name": "local-worker",
-            "protocol_generation": 1,
-            "features": [
-                FeatureFlag::FramedBinary,
-                FeatureFlag::AutomaticInput,
-                FeatureFlag::ResizeNotifications,
-                FeatureFlag::ReverseTunnel,
-                FeatureFlag::ExecStderrFrame
-            ]
-        }),
-    );
-    let mut line = serde_json::to_vec(&hello)?;
-    line.push(b'\n');
-    stream.write_all(&line).await?;
-    stream.flush().await?;
-
-    let mut buf = BytesMut::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    loop {
-        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-            let reply = buf.split_to(nl + 1);
-            let msg = RpcMessage::parse_slice(reply.as_ref().trim_ascii())
-                .map_err(|e| anyhow!("invalid local Cloud hello response: {e}"))?;
-            match msg {
-                RpcMessage::Response(resp) if resp.error.is_none() => {
-                    let prefixed = PrefixedStream::new(buf, stream);
-                    return Ok(Box::new(FramedStreamTransport::new(
-                        TransportKind::Local,
-                        prefixed,
-                    )));
-                }
-                RpcMessage::Response(resp) => {
-                    return Err(anyhow!("local Cloud hello rejected: {:?}", resp.error));
-                }
-                _ => return Err(anyhow!("unexpected non-response to local Cloud hello")),
-            }
-        }
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Err(anyhow!("EOF waiting for local Cloud hello response"));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
+    let res = run_worker_daemon_with_options(opts, shutdown_rx).await;
+    signal_task.abort();
+    res
 }
 
 pub async fn run_holder(args: RunHolderArgs) -> Result<()> {

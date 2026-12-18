@@ -32,6 +32,8 @@ pub mod session;
 pub mod supervisor;
 #[cfg(feature = "worker")]
 pub mod vt;
+#[cfg(feature = "worker")]
+pub mod worker_daemon;
 
 #[cfg(any(feature = "cloud", feature = "worker"))]
 pub use audit::AuditLogger;
@@ -81,3 +83,7 @@ pub use supervisor::{
 };
 #[cfg(feature = "worker")]
 pub use vt::{AdvanceOutcome, PtyWriteEvent, SnapshotMode, SnapshotOutput, VtActorHandle, VtError};
+#[cfg(feature = "worker")]
+pub use worker_daemon::{
+    run_worker_daemon, run_worker_daemon_with_options, OnWorkerReadyHook, WorkerDaemonOptions,
+};

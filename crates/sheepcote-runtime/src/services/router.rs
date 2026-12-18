@@ -2870,6 +2870,42 @@ impl WorkerRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_for_daemon(
+        machine_id: String,
+        cfg: WorkerConfig,
+        runtime_dir: PathBuf,
+        ensurer: Option<Arc<dyn HolderEnsurer>>,
+        generation: String,
+        version: String,
+        managed: bool,
+        supervisor_pid: Option<u32>,
+        supervisor_generation: Option<String>,
+        shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    ) -> Result<Arc<Self>> {
+        let worker = Self::new_with_options(
+            machine_id,
+            cfg,
+            Some(runtime_dir.clone()),
+            ensurer,
+            Some(generation.clone()),
+            Some(version.clone()),
+            supervisor_pid,
+            supervisor_generation.clone(),
+            managed,
+        )?;
+        worker.control.configure(
+            runtime_dir,
+            generation,
+            version,
+            managed,
+            supervisor_pid,
+            supervisor_generation,
+            shutdown_tx,
+        );
+        Ok(worker)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn new_with_options(
         machine_id: String,
         cfg: WorkerConfig,
