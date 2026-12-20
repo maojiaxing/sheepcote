@@ -525,6 +525,9 @@ async fn agent_sessions_v1_to_v2_migration_crud_guards_and_retention_purge() {
         active_turn_id: Some("agt_transient".into()),
         active_turn_state: Some(AgentTurnState::Running),
         last_turn_id: Some("agt_prev".into()),
+        last_turn_state: Some(AgentTurnState::Completed),
+        last_turn_seq: Some(42),
+        last_turn_interrupted: true,
     };
 
     // Upsert strips transient turn overlay fields before persisting

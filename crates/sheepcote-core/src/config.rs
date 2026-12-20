@@ -634,6 +634,9 @@ pub struct AgentProfileConfig {
     pub idle_timeout_s: Option<u64>,
     /// Named MCP references allowed to be injected from Cloud `store` (`system:mcp/<name>`).
     pub mcp_refs: Vec<String>,
+    /// Additional MCP server names permitted for session-scoped dynamic injection via
+    /// `agent.session_open.mcp_servers` (default empty; does not trigger Cloud `system:mcp/` lookup).
+    pub allowed_session_mcp_names: Vec<String>,
     /// Worker-local static MCP server definitions (override Cloud `system:mcp/<name>` on same name).
     pub mcp_servers: BTreeMap<String, McpServerSpec>,
     /// Profile-level extra environment variables (filtered by `strip_env_prefixes`).
@@ -660,6 +663,7 @@ impl Default for AgentProfileConfig {
             default_model: None,
             idle_timeout_s: None,
             mcp_refs: Vec::new(),
+            allowed_session_mcp_names: Vec::new(),
             mcp_servers: BTreeMap::new(),
             env: BTreeMap::new(),
             access_args: AgentAccessArgsConfig::default(),
@@ -723,6 +727,13 @@ impl AgentProfileConfig {
             if mcp_ref.trim().is_empty() || mcp_ref.contains('/') || mcp_ref.contains("..") {
                 return Err(ConfigError::Validation(format!(
                     "worker.agent_profiles.{profile_id}.mcp_refs contains invalid name `{mcp_ref}`"
+                )));
+            }
+        }
+        for mcp_name in &self.allowed_session_mcp_names {
+            if mcp_name.trim().is_empty() || mcp_name.contains('/') || mcp_name.contains("..") {
+                return Err(ConfigError::Validation(format!(
+                    "worker.agent_profiles.{profile_id}.allowed_session_mcp_names contains invalid name `{mcp_name}`"
                 )));
             }
         }

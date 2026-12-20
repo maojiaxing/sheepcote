@@ -291,6 +291,8 @@ pub struct WorkerSessionForkParams {
     #[serde(default)]
     pub mcp_servers: Vec<McpServerSpec>,
     #[serde(default)]
+    pub session_mcp_servers: Vec<McpServerSpec>,
+    #[serde(default)]
     pub principal_id: Option<String>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
@@ -329,6 +331,8 @@ pub struct WorkerTurnSteerParams {
     #[serde(default)]
     pub mcp_servers: Vec<McpServerSpec>,
     #[serde(default)]
+    pub session_mcp_servers: Vec<McpServerSpec>,
+    #[serde(default)]
     pub principal_id: Option<String>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
@@ -354,6 +358,7 @@ impl WorkerTurnSteerParams {
             approval_mode: self.approval_mode,
             permission_timeout_ms: self.permission_timeout_ms,
             mcp_servers: self.mcp_servers,
+            session_mcp_servers: self.session_mcp_servers,
             principal_id: self.principal_id,
             idempotency_key: None,
         }
@@ -394,9 +399,17 @@ pub struct WorkerTurnStartParams {
     #[serde(default)]
     pub mcp_servers: Vec<McpServerSpec>,
     #[serde(default)]
+    pub session_mcp_servers: Vec<McpServerSpec>,
+    #[serde(default)]
     pub principal_id: Option<String>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerTurnGetParams {
+    pub session_id: String,
+    pub turn_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -449,6 +449,9 @@ mod cloud_machine {
                     active_turn_id: s.active_turn_id,
                     active_turn_state: s.active_turn_state,
                     last_turn_id: None,
+                    last_turn_state: None,
+                    last_turn_seq: None,
+                    last_turn_interrupted: false,
                 };
                 let _ = storage
                     .execute(StorageCommand::UpsertAgentSession {
@@ -525,12 +528,14 @@ mod cloud_machine {
                 turn_id,
                 state,
                 stop_reason,
+                last_seq,
                 ..
             } => Some(WorkerEvent::AgentTurnStateChanged {
                 session_id,
                 turn_id,
                 state,
                 stop_reason,
+                last_seq,
             }),
             EventPayload::AgentProfilesChanged { profiles, .. } => {
                 Some(WorkerEvent::AgentProfilesChanged { profiles })

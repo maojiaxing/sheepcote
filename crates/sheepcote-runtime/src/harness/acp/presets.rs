@@ -215,6 +215,11 @@ pub struct ResolvedAcpCommand {
     pub model_config_id: String,
 }
 
+/// Returns true when the profile configures non-empty `access_args.read_only` CLI flags.
+pub fn read_only_cli_enforced(profile: &AgentProfileConfig) -> bool {
+    !profile.access_args.read_only.is_empty()
+}
+
 /// Resolves the command, args, and model strategy for an ACP profile.
 ///
 /// Important R3 invariant:
@@ -609,6 +614,7 @@ pub async fn discover_acp_profiles(
                 supports_sessions: true,
                 supports_interactive_permission: true,
                 supports_streaming_delta: true,
+                read_only_cli_enforced: read_only_cli_enforced(&cfg),
                 ..Default::default()
             },
         };

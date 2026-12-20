@@ -18,7 +18,8 @@ use crate::harness::acp::pool::{
 };
 use crate::harness::acp::presets::{
     binary_fingerprint, gui_extra_search_dirs, preset_display_name, probe_preset_auth_status,
-    resolve_acp_command, resolve_binary_in_path_with_extras, ResolvedAcpCommand,
+    read_only_cli_enforced, resolve_acp_command, resolve_binary_in_path_with_extras,
+    ResolvedAcpCommand,
 };
 use crate::harness::{
     ForkSessionRequest, ForkSessionResult, Harness, HarnessError, HarnessKind, HostBridges,
@@ -96,12 +97,14 @@ impl AcpHarness {
     }
 
     fn update_probe_from_initialize(&self, info: &NegotiatedAgentInfo) {
+        let mut caps = info.capabilities.clone();
+        caps.read_only_cli_enforced = read_only_cli_enforced(&self.profile);
         let mut cache = self.probe_cache.lock().unwrap();
         *cache = Some(ProbeCache {
             checked_at: Instant::now(),
             available: true,
             version: info.version.clone(),
-            capabilities: info.capabilities.clone(),
+            capabilities: caps,
         });
     }
 
@@ -172,7 +175,9 @@ impl AcpHarness {
                 requested = 1;
                 continue;
             }
-            let agent_info = parse_initialize_result(&res);
+            let mut agent_info = parse_initialize_result(&res);
+            agent_info.capabilities.read_only_cli_enforced =
+                read_only_cli_enforced(&self.profile);
             let valid = match res.get("protocolVersion") {
                 Some(v) => v == 1 || (requested == 2 && v == 2),
                 None => res["agentCapabilities"].is_object() || res["agentInfo"].is_object(),
@@ -718,7 +723,7 @@ impl Harness for AcpHarness {
             } else {
                 let avail = resolved_bin.is_some();
                 let prev_version = cache.as_ref().and_then(|c| c.version.clone());
-                let prev_caps = cache
+                let mut prev_caps = cache
                     .as_ref()
                     .map(|c| c.capabilities.clone())
                     .unwrap_or_else(|| AgentHarnessCapabilities {
@@ -727,6 +732,7 @@ impl Harness for AcpHarness {
                         supports_streaming_delta: true,
                         ..Default::default()
                     });
+                prev_caps.read_only_cli_enforced = read_only_cli_enforced(&self.profile);
                 *cache = Some(ProbeCache {
                     checked_at: Instant::now(),
                     available: avail,

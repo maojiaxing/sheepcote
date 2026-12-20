@@ -278,7 +278,7 @@ mod cloud_policy {
                 return true;
             }
             match payload {
-                EventPayload::ResyncRequired { .. } => true,
+                EventPayload::ResyncRequired { .. } | EventPayload::SystemDraining { .. } => true,
                 EventPayload::TerminalStatusChanged {
                     machine_id,
                     terminal_id,

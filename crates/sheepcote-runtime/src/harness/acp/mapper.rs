@@ -73,6 +73,7 @@ pub fn parse_initialize_result(val: &Value) -> NegotiatedAgentInfo {
             supports_streaming_delta: true,
             supports_resource_link: v2 || cap_enabled(&prompt["embeddedContext"]),
             supports_image_prompt: cap_enabled(&prompt["image"]),
+            read_only_cli_enforced: false,
         },
         supports_stdio_mcp: !v2 || cap_enabled(&mcp["stdio"]),
         supports_sse_mcp: !v2 && cap_enabled(&mcp["sse"]),

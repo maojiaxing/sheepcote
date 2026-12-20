@@ -167,6 +167,10 @@ pub struct AgentHarnessCapabilities {
     pub supports_resource_link: bool,
     #[serde(default)]
     pub supports_image_prompt: bool,
+    /// True when the profile configures non-empty `access_args.read_only` CLI flags in addition
+    /// to Worker-side permission enforcement.
+    #[serde(default)]
+    pub read_only_cli_enforced: bool,
 }
 
 /// Origin of an Agent profile on a Worker.
@@ -401,6 +405,12 @@ pub struct AgentSessionRecord {
     pub active_turn_state: Option<AgentTurnState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_state: Option<AgentTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_seq: Option<u64>,
+    #[serde(default)]
+    pub last_turn_interrupted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -424,6 +434,11 @@ pub struct AgentSessionOpenParams {
     pub native_session_id: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Optional session-scoped MCP servers supplied by a trusted local caller (or authorized Cloud
+    /// control plane). Strictly validated on the Worker (R6: name allowlist, `validate_exec`, env
+    /// filtering) and kept in memory only (never persisted to `AgentSessionRecord`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServerSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -516,6 +531,30 @@ pub struct AgentTurnStartResult {
     pub turn_id: String,
     pub session_id: String,
     pub state: AgentTurnState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentTurnGetParams {
+    pub session_id: String,
+    pub turn_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentTurnGetResult {
+    pub session_id: String,
+    pub turn_id: String,
+    pub state: AgentTurnState,
+    pub last_seq: u64,
+    /// Earliest event `seq` currently retained in the in-memory ring buffer; `None` when the
+    /// buffer has been evicted, no events have been buffered yet, or the Worker restarted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_buffered_seq: Option<u64>,
+    /// True when the in-memory turn event stream is no longer replayable.
+    pub evicted: bool,
+    /// True when the turn did not reach a normal terminal state (e.g. interrupted by a Worker
+    /// restart); callers must treat side effects as unknown.
+    pub interrupted: bool,
+    pub has_pending_permission: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -153,7 +153,18 @@ pub fn pick_option_for_bool(
     options.iter().find(|o| o.kind.starts_with(prefix))
 }
 
+/// Explicit allowlist of permission `kind` values permitted under `AgentAccessLevel::ReadOnly`.
+/// All mutating / side-effecting / unknown kinds (`edit`, `write`, `delete`, `execute`, `terminal`,
+/// `other`, `None`) are hard-denied by the Worker.
 fn is_readonly_kind(kind: Option<&str>) -> bool {
+    matches!(
+        kind.map(|k| k.to_ascii_lowercase()).as_deref(),
+        Some("read" | "search" | "list" | "fetch_readonly")
+    )
+}
+
+/// Narrow auto-allow kinds for `ApprovalMode::Hybrid` (requires non-empty in-sandbox locations).
+fn is_hybrid_auto_read_kind(kind: Option<&str>) -> bool {
     matches!(
         kind.map(|k| k.to_ascii_lowercase()).as_deref(),
         Some("read" | "search")
@@ -197,23 +208,29 @@ impl CompositePermissionBroker {
     }
 
     /// Layer 1: Deterministic `SandboxGuardBroker` check.
-    /// Returns `Some(reason)` if hard-denied by sandbox or `ReadOnly` access level.
-    fn check_sandbox_guard(&self, prompt: &PermissionPrompt) -> Option<String> {
+    /// Returns `Some((reason, is_readonly_policy_denial))` if hard-denied by sandbox or `ReadOnly` access level.
+    fn check_sandbox_guard(&self, prompt: &PermissionPrompt) -> Option<(String, bool)> {
         {
             let sb = self.sandbox.read().unwrap();
             for loc in &prompt.locations {
                 if let Err(err) = sb.validate_path(&loc.path, true) {
-                    return Some(format!(
-                        "sandbox_denied: location `{}` violates machine_allowed_roots ({})",
-                        loc.path, err.message
+                    return Some((
+                        format!(
+                            "sandbox_denied: location `{}` violates machine_allowed_roots ({})",
+                            loc.path, err.message
+                        ),
+                        false,
                     ));
                 }
             }
         }
         if self.access == AgentAccessLevel::ReadOnly && !is_readonly_kind(prompt.kind.as_deref()) {
-            return Some(format!(
-                "sandbox_denied: kind `{}` not permitted under read_only access",
-                prompt.kind.as_deref().unwrap_or("unknown")
+            return Some((
+                format!(
+                    "sandbox_denied: kind `{}` not permitted under read_only access",
+                    prompt.kind.as_deref().unwrap_or("unknown")
+                ),
+                true,
             ));
         }
         None
@@ -222,7 +239,7 @@ impl CompositePermissionBroker {
     /// Layer 2 (`Hybrid` narrow auto-allow): ONLY `kind ∈ {read, search}` AND non-empty locations
     /// AND all locations pass `validate_path`.
     fn hybrid_can_auto_allow(&self, prompt: &PermissionPrompt) -> bool {
-        if !is_readonly_kind(prompt.kind.as_deref()) || prompt.locations.is_empty() {
+        if !is_hybrid_auto_read_kind(prompt.kind.as_deref()) || prompt.locations.is_empty() {
             return false;
         }
         let sb = self.sandbox.read().unwrap();
@@ -309,8 +326,19 @@ impl PermissionBroker for CompositePermissionBroker {
         // Always emit `permission_requested` to TurnEventLog for full auditability/replay.
         self.sink.emit(req_event.clone()).await;
 
-        // Layer 1: SandboxGuardBroker
-        if let Some(reason) = self.check_sandbox_guard(&prompt) {
+        // Layer 1: SandboxGuardBroker (unconditional path ceiling + ReadOnly hard-deny).
+        // Never enters `pending_permissions`, never waits for a client, and is never bypassed by `Policy`.
+        if let Some((reason, is_readonly_denial)) = self.check_sandbox_guard(&prompt) {
+            if is_readonly_denial {
+                self.sink
+                    .emit(AgentTurnStreamEvent::Warning {
+                        message: format!(
+                            "read_only access policy auto-denied permission request: {}",
+                            prompt.title
+                        ),
+                    })
+                    .await;
+            }
             let decision = self.reject_decision(&prompt, "sandbox_guard", reason);
             self.emit_resolved(&prompt.request_id, &decision).await;
             return decision;
@@ -624,5 +652,134 @@ mod tests {
                 decided_by: "interactive".into(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn read_only_hard_denies_mutating_kinds_with_warning_and_allows_explicit_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let inside = root.join("readme.md");
+        std::fs::write(&inside, "hello").unwrap();
+
+        let sb = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+            vec![root.clone()],
+            vec![],
+            vec![],
+        )));
+        let log = TurnEventLog::new(256 * 1024, 256, None);
+        let sink = TurnEventLogSink::new(log.clone(), None);
+        let pending = PendingPermissionRegistry::new();
+        let refused = Arc::new(Mutex::new(Vec::new()));
+
+        let ro_broker = CompositePermissionBroker::new(
+            sb.clone(),
+            AgentAccessLevel::ReadOnly,
+            ApprovalMode::Policy,
+            5_000,
+            sink.clone(),
+            pending.clone(),
+            refused.clone(),
+            None,
+        );
+
+        // Mutating / unknown kinds must be immediately hard-denied even under Policy with no client.
+        for (i, kind) in [
+            Some("edit"),
+            Some("write"),
+            Some("delete"),
+            Some("execute"),
+            Some("terminal"),
+            Some("other"),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let title = format!("Mutating op {i}");
+            let dec = ro_broker
+                .decide(
+                    PermissionPrompt {
+                        request_id: format!("ro_deny_{i}"),
+                        tool_call_id: Some(format!("tc_{i}")),
+                        title: title.clone(),
+                        kind: kind.map(str::to_string),
+                        locations: vec![AgentToolCallLocation {
+                            path: inside.to_string_lossy().into_owned(),
+                            line: None,
+                        }],
+                        options: sample_options(),
+                    },
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(!dec.is_allowed(), "kind {kind:?} must be denied in ReadOnly");
+            assert!(!pending.has_pending(), "denied request must never enter pending");
+        }
+
+        let (_, events, _) = log.read_after(0);
+        let warnings: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                AgentTurnStreamEvent::Warning { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 7);
+        assert!(warnings
+            .iter()
+            .all(|w| w.starts_with("read_only access policy auto-denied permission request: Mutating op ")));
+
+        // Explicit read-only kinds inside allowed_roots are NOT blocked by ReadOnly guard.
+        for (i, kind) in ["read", "search", "list", "fetch_readonly"]
+            .into_iter()
+            .enumerate()
+        {
+            let dec = ro_broker
+                .decide(
+                    PermissionPrompt {
+                        request_id: format!("ro_allow_{i}"),
+                        tool_call_id: None,
+                        title: format!("RO op {kind}"),
+                        kind: Some(kind.to_string()),
+                        locations: vec![AgentToolCallLocation {
+                            path: inside.to_string_lossy().into_owned(),
+                            line: None,
+                        }],
+                        options: sample_options(),
+                    },
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(dec.is_allowed(), "read-only kind `{kind}` should be allowed");
+        }
+
+        // Workspace + Policy still allows edit/execute as before.
+        let ws_broker = CompositePermissionBroker::new(
+            sb,
+            AgentAccessLevel::Workspace,
+            ApprovalMode::Policy,
+            5_000,
+            sink,
+            pending,
+            refused,
+            None,
+        );
+        let ws_dec = ws_broker
+            .decide(
+                PermissionPrompt {
+                    request_id: "ws_edit".into(),
+                    tool_call_id: None,
+                    title: "Edit file".into(),
+                    kind: Some("edit".into()),
+                    locations: vec![AgentToolCallLocation {
+                        path: inside.to_string_lossy().into_owned(),
+                        line: None,
+                    }],
+                    options: sample_options(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(ws_dec.is_allowed());
     }
 }

@@ -16,6 +16,7 @@ use crate::harness::{
     WorkerSessionCloseParams, WorkerSessionForkParams, WorkerTurnAttachParams,
     WorkerTurnCancelParams, WorkerTurnStartParams, WorkerTurnSteerParams,
 };
+use crate::local_sessions::WeakLocalSessionStore;
 use crate::security::WorkerLocalSandbox;
 use crate::session::SessionHandle;
 use sheepcote_core::config::{AgentProfileConfig, WorkerConfig};
@@ -23,9 +24,9 @@ use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind};
 use sheepcote_proto::methods::{
     AgentAccessLevel, AgentProfileInfo, AgentProfileListResult, AgentPromptBlock,
     AgentSessionCloseResult, AgentTurnAttachResult, AgentTurnCancelResult, AgentTurnClientFrame,
-    AgentTurnDelivery, AgentTurnStartResult, AgentTurnState, AgentTurnSteerMode,
-    AgentTurnSteerResult, AgentTurnStreamEnvelope, AgentTurnStreamEvent, ApprovalMode,
-    McpServerSpec, WorkerEvent,
+    AgentTurnDelivery, AgentTurnGetResult, AgentTurnStartResult, AgentTurnState,
+    AgentTurnSteerMode, AgentTurnSteerResult, AgentTurnStreamEnvelope, AgentTurnStreamEvent,
+    ApprovalMode, McpServerSpec, WorkerEvent,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -154,6 +155,9 @@ struct ManagerInner {
     total_buffer_bytes: Arc<AtomicUsize>,
     next_attach_id: AtomicU64,
     event_cb: RwLock<Option<WorkerEventCallback>>,
+    local_sessions: RwLock<Option<WeakLocalSessionStore>>,
+    /// In-memory session-scoped MCP servers bound on `agent.session_open` (never persisted to disk).
+    session_mcp_servers: Mutex<HashMap<String, Vec<McpServerSpec>>>,
 }
 
 /// Worker-side Agent Harness governance & lifecycle manager.
@@ -190,6 +194,8 @@ impl HarnessManager {
                 total_buffer_bytes: Arc::new(AtomicUsize::new(0)),
                 next_attach_id: AtomicU64::new(1),
                 event_cb: RwLock::new(None),
+                local_sessions: RwLock::new(None),
+                session_mcp_servers: Mutex::new(HashMap::new()),
             }),
         };
 
@@ -213,6 +219,54 @@ impl HarnessManager {
 
     pub fn set_event_callback(&self, cb: WorkerEventCallback) {
         *self.inner.event_cb.write().unwrap() = Some(cb);
+    }
+
+    pub(crate) fn set_local_sessions(&self, store: &crate::local_sessions::LocalSessionStore) {
+        *self.inner.local_sessions.write().unwrap() = Some(store.downgrade());
+    }
+
+    /// Validates and binds ephemeral session-scoped MCP servers in Worker memory (never persisted).
+    /// Enforces R6 allowlist (`mcp_refs` / `allowed_session_mcp_names`), `validate_exec`, and
+    /// rejects stripped env vars and static profile MCP overrides with `Forbidden`.
+    pub fn bind_session_mcp_servers(
+        &self,
+        profile_id: &str,
+        session_id: &str,
+        servers: Vec<McpServerSpec>,
+    ) -> Result<(), RpcError> {
+        if servers.is_empty() {
+            return Ok(());
+        }
+        let (profile, _) = self.get_profile(profile_id)?;
+        let sb = self.inner.sandbox.read().unwrap();
+        validate_session_mcp_specs(&profile, &sb, &servers)?;
+        drop(sb);
+        self.inner
+            .session_mcp_servers
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), servers);
+        Ok(())
+    }
+
+    /// Returns any in-memory session-scoped MCP servers bound to `session_id`.
+    pub fn get_session_mcp_servers(&self, session_id: &str) -> Vec<McpServerSpec> {
+        self.inner
+            .session_mcp_servers
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Removes any in-memory session-scoped MCP servers bound to `session_id`.
+    pub fn clear_session_mcp_servers(&self, session_id: &str) {
+        self.inner
+            .session_mcp_servers
+            .lock()
+            .unwrap()
+            .remove(session_id);
     }
 
     fn emit_worker_event(&self, ev: WorkerEvent) {
@@ -278,8 +332,9 @@ impl HarnessManager {
         for t in turns {
             t.cancel.cancel();
         }
-        // Shutdown never resumes queued `turn_steer` prompts.
+        // Shutdown never resumes queued `turn_steer` prompts or retains ephemeral session MCPs.
         self.inner.steer_queue.lock().unwrap().clear();
+        self.inner.session_mcp_servers.lock().unwrap().clear();
         // Force-kill all active & retired ACP process groups immediately
         for p in self.inner.profiles.read().unwrap().values() {
             p.harness.force_kill_all_sync();
@@ -302,6 +357,7 @@ impl HarnessManager {
             t.cancel.cancel();
         }
         self.inner.steer_queue.lock().unwrap().clear();
+        self.inner.session_mcp_servers.lock().unwrap().clear();
         let harnesses: Vec<Arc<AcpHarness>> = self
             .inner
             .profiles
@@ -484,7 +540,8 @@ impl HarnessManager {
         )
     }
 
-    /// Validates cwd, extra_dirs, prompt LocalFile paths, effective env, and Cloud + local MCP specs.
+    /// Validates cwd, extra_dirs, prompt LocalFile paths, effective env, and Cloud + session + local MCP specs.
+    #[allow(clippy::too_many_arguments)]
     fn validate_and_resolve_context(
         &self,
         profile: &AgentProfileConfig,
@@ -493,6 +550,7 @@ impl HarnessManager {
         raw_prompt: &[AgentPromptBlock],
         requested_access: AgentAccessLevel,
         cloud_mcp_servers: &[McpServerSpec],
+        session_mcp_servers: &[McpServerSpec],
     ) -> Result<ResolvedTurnContext, RpcError> {
         let sb = self.inner.sandbox.read().unwrap();
 
@@ -594,6 +652,24 @@ impl HarnessManager {
             }
         }
 
+        // R6 hard defense for session-scoped dynamic MCPs:
+        // must pass allowlist + validate_exec + no stripped env + no static/Cloud name conflict.
+        if !session_mcp_servers.is_empty() {
+            validate_session_mcp_specs(profile, &sb, session_mcp_servers)?;
+            for spec in session_mcp_servers {
+                let name = spec.name();
+                if mcp_by_name.contains_key(name) {
+                    return Err(RpcError::from_kind(
+                        ErrorKind::Conflict,
+                        format!(
+                            "session-scoped MCP `{name}` conflicts with an existing MCP server"
+                        ),
+                    ));
+                }
+                mcp_by_name.insert(name.to_string(), spec.clone());
+            }
+        }
+
         // Local profile static MCP definitions override/augment Cloud MCPs (still strip_env_prefixes).
         for (local_key, spec) in &profile.mcp_servers {
             let sanitized = match spec {
@@ -656,6 +732,8 @@ impl HarnessManager {
         }
 
         let (profile, harness) = self.get_profile(&params.profile_id)?;
+        let mut session_mcps = self.get_session_mcp_servers(&params.from_session_id);
+        session_mcps.extend(params.session_mcp_servers.iter().cloned());
         let (cwd, extra_dirs, _, effective_access, env, mcp_servers) = self
             .validate_and_resolve_context(
                 &profile,
@@ -664,6 +742,7 @@ impl HarnessManager {
                 &[],
                 params.access,
                 &params.mcp_servers,
+                &session_mcps,
             )?;
 
         // Serialize against active turns on the source session
@@ -739,6 +818,8 @@ impl HarnessManager {
 
         // 2) Validate profile, sandbox paths, env, and MCP allowlist/exec
         let (profile, harness) = self.get_profile(&params.profile_id)?;
+        let mut session_mcps = self.get_session_mcp_servers(&params.session_id);
+        session_mcps.extend(params.session_mcp_servers.iter().cloned());
         let (cwd, extra_dirs, prompt, effective_access, env, mcp_servers) = self
             .validate_and_resolve_context(
                 &profile,
@@ -747,6 +828,7 @@ impl HarnessManager {
                 &params.prompt,
                 params.access,
                 &params.mcp_servers,
+                &session_mcps,
             )?;
 
         // 3) Acquire per-session exclusive lock & global concurrency permit (non-blocking Busy)
@@ -825,6 +907,7 @@ impl HarnessManager {
             turn_id: params.turn_id.clone(),
             state: AgentTurnState::Running,
             stop_reason: None,
+            last_seq: None,
         });
 
         // 4) Spawn background execution task
@@ -869,6 +952,7 @@ impl HarnessManager {
                         turn_id: turn_for_perm_state.turn_id.clone(),
                         state: next_state,
                         stop_reason: None,
+                        last_seq: None,
                     });
                 }
             })),
@@ -973,6 +1057,7 @@ impl HarnessManager {
                         turn_id: turn.turn_id.clone(),
                         state: final_state,
                         stop_reason: Some(outcome.stop_reason),
+                        last_seq: Some(turn.log.latest_seq()),
                     });
                 }
                 Err(HarnessError::Cancelled(_)) => {
@@ -992,6 +1077,7 @@ impl HarnessManager {
                         turn_id: turn.turn_id.clone(),
                         state: AgentTurnState::Cancelled,
                         stop_reason: Some(cancelled_reason.to_string()),
+                        last_seq: Some(turn.log.latest_seq()),
                     });
                 }
                 Err(err) => {
@@ -1015,6 +1101,7 @@ impl HarnessManager {
                         turn_id: turn.turn_id.clone(),
                         state: AgentTurnState::Failed,
                         stop_reason: Some(msg),
+                        last_seq: Some(turn.log.latest_seq()),
                     });
                 }
             }
@@ -1026,6 +1113,65 @@ impl HarnessManager {
         });
 
         Ok(start_result)
+    }
+
+    /// Queries authoritative state and buffer bounds for a live, completed, evicted, or
+    /// restart-interrupted turn (`agent.turn_get` / `agent._worker_turn_get`).
+    pub fn turn_get(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<AgentTurnGetResult, RpcError> {
+        let live_turn = self.inner.turns.lock().unwrap().get(turn_id).cloned();
+        if let Some(turn) = live_turn {
+            if turn.session_id != session_id {
+                return Err(RpcError::from_kind(
+                    ErrorKind::NotFound,
+                    format!("turn `{turn_id}` does not belong to session `{session_id}`"),
+                ));
+            }
+            let (last_seq, earliest_buffered_seq) = turn.log.bounds();
+            let evicted = turn.log.is_evicted();
+            return Ok(AgentTurnGetResult {
+                session_id: turn.session_id.clone(),
+                turn_id: turn.turn_id.clone(),
+                state: turn.current_state(),
+                last_seq,
+                earliest_buffered_seq: if evicted { None } else { earliest_buffered_seq },
+                evicted,
+                interrupted: false,
+                has_pending_permission: turn.pending_perms.has_pending(),
+            });
+        }
+
+        let store = self
+            .inner
+            .local_sessions
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.upgrade());
+        if let Some(store) = store {
+            if let Some(rec) = store.get(session_id) {
+                if rec.last_turn_id.as_deref() == Some(turn_id) {
+                    return Ok(AgentTurnGetResult {
+                        session_id: rec.session_id,
+                        turn_id: turn_id.to_string(),
+                        state: rec.last_turn_state.unwrap_or(AgentTurnState::Failed),
+                        last_seq: rec.last_turn_seq.unwrap_or(0),
+                        earliest_buffered_seq: None,
+                        evicted: true,
+                        interrupted: rec.last_turn_interrupted,
+                        has_pending_permission: false,
+                    });
+                }
+            }
+        }
+
+        Err(RpcError::from_kind(
+            ErrorKind::NotFound,
+            format!("turn `{turn_id}` not found for session `{session_id}`"),
+        ))
     }
 
     /// Attaches a reconnectable bidirectional `Ch >= 1` stream to a running or recently completed turn
@@ -1055,6 +1201,16 @@ impl HarnessManager {
                 format!(
                     "turn `{}` does not belong to session `{}`",
                     params.turn_id, params.session_id
+                ),
+            ));
+        }
+
+        if turn.log.is_evicted() {
+            return Err(RpcError::from_kind(
+                ErrorKind::NotFound,
+                format!(
+                    "turn `{}` event buffer has been evicted on worker",
+                    params.turn_id
                 ),
             ));
         }
@@ -1454,12 +1610,13 @@ impl HarnessManager {
         for t in matching_turns {
             t.cancel.cancel();
         }
-        // Drop prompts still queued for this session; the session is going away.
+        // Drop prompts still queued and ephemeral MCPs bound for this session; the session is going away.
         self.inner
             .steer_queue
             .lock()
             .unwrap()
             .remove(&params.session_id);
+        self.clear_session_mcp_servers(&params.session_id);
         if let Ok((_, harness)) = self.get_profile(&params.profile_id) {
             harness.close_session(&params.session_id).await;
         }
@@ -1480,7 +1637,15 @@ impl HarnessManager {
     ) -> Result<TurnOutcome, RpcError> {
         let (profile, harness) = self.get_profile(profile_id)?;
         let (resolved_cwd, extra_dirs, resolved_prompt, effective_access, env, mcp_servers) = self
-            .validate_and_resolve_context(&profile, cwd, &[], &prompt, profile.max_access, &[])?;
+            .validate_and_resolve_context(
+                &profile,
+                cwd,
+                &[],
+                &prompt,
+                profile.max_access,
+                &[],
+                &[],
+            )?;
 
         let sess_lock = self.session_lock(&session_id);
         let _sess_guard = sess_lock.lock_owned().await;
@@ -1697,4 +1862,80 @@ fn slow_consumer_close() -> ClosePayload {
         signal: None,
         sha256: None,
     }
+}
+
+/// R6 defense-in-depth validation for session-scoped dynamic MCP server specs.
+fn validate_session_mcp_specs(
+    profile: &AgentProfileConfig,
+    sb: &WorkerLocalSandbox,
+    servers: &[McpServerSpec],
+) -> Result<(), RpcError> {
+    let mut seen = std::collections::HashSet::new();
+    for spec in servers {
+        let name = spec.name();
+        if name.trim().is_empty() {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                "session-scoped MCP server name must not be empty",
+            ));
+        }
+        if !seen.insert(name) {
+            return Err(RpcError::from_kind(
+                ErrorKind::Conflict,
+                format!("duplicate session-scoped MCP server name `{name}`"),
+            ));
+        }
+        // Static profile MCP servers cannot be overridden by dynamic session MCPs.
+        if profile.mcp_servers.contains_key(name)
+            || profile.mcp_servers.values().any(|s| s.name() == name)
+        {
+            return Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                format!("session-scoped MCP `{name}` cannot override static profile MCP server"),
+            ));
+        }
+        let allowlisted = profile.mcp_refs.iter().any(|r| r == name)
+            || profile.allowed_session_mcp_names.iter().any(|r| r == name);
+        if !allowlisted {
+            return Err(RpcError::from_kind(
+                ErrorKind::Forbidden,
+                format!(
+                    "session-scoped MCP `{name}` is not declared in worker profile `{}` mcp_refs or allowed_session_mcp_names",
+                    profile.preset.as_deref().unwrap_or("custom")
+                ),
+            ));
+        }
+        match spec {
+            McpServerSpec::Stdio {
+                name,
+                command,
+                args,
+                env: mcp_env,
+            } => {
+                let mut argv = Vec::with_capacity(1 + args.len());
+                argv.push(command.clone());
+                argv.extend(args.iter().cloned());
+                sb.validate_exec(&argv)?;
+                for key in mcp_env.keys() {
+                    if sb.is_env_stripped(key) {
+                        return Err(RpcError::from_kind(
+                            ErrorKind::Forbidden,
+                            format!(
+                                "session-scoped MCP `{name}` specifies stripped environment variable `{key}`"
+                            ),
+                        ));
+                    }
+                }
+            }
+            McpServerSpec::Http { name, url, .. } | McpServerSpec::Sse { name, url, .. } => {
+                if url.trim().is_empty() {
+                    return Err(RpcError::from_kind(
+                        ErrorKind::InvalidParams,
+                        format!("session-scoped MCP `{name}` url must not be empty"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }

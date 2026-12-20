@@ -98,6 +98,8 @@ pub enum WorkerEvent {
         state: AgentTurnState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_seq: Option<u64>,
     },
     AgentProfilesChanged {
         profiles: Vec<AgentProfileInfo>,
@@ -151,6 +153,8 @@ pub enum EventPayload {
         state: AgentTurnState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_seq: Option<u64>,
     },
     AgentProfilesChanged {
         machine_id: String,
@@ -190,10 +194,15 @@ pub enum EventPayload {
         dropped_count: u64,
         affected_scopes: Vec<EventScope>,
     },
+    SystemDraining {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        draining: bool,
+    },
 }
 
 impl EventPayload {
-    /// Returns the scope of this payload (`None` for `ResyncRequired` which applies globally).
+    /// Returns the scope of this payload (`None` for global lifecycle sentinels).
     pub fn scope(&self) -> Option<EventScope> {
         match self {
             EventPayload::TerminalStatusChanged { .. }
@@ -210,7 +219,7 @@ impl EventPayload {
                 Some(EventScope::Store)
             }
             EventPayload::MachineConnectionChanged { .. } => Some(EventScope::Machine),
-            EventPayload::ResyncRequired { .. } => None,
+            EventPayload::ResyncRequired { .. } | EventPayload::SystemDraining { .. } => None,
         }
     }
 }

@@ -14,7 +14,8 @@ use crate::harness::manager::HarnessManager;
 #[cfg(feature = "cloud")]
 use crate::harness::{
     ForkSessionResult, WorkerProfileListParams, WorkerSessionCloseParams, WorkerSessionForkParams,
-    WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnStartParams, WorkerTurnSteerParams,
+    WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnGetParams, WorkerTurnStartParams,
+    WorkerTurnSteerParams,
 };
 #[cfg(feature = "worker")]
 use crate::holder::{HolderClient, HolderEnsurer};
@@ -112,6 +113,7 @@ pub(crate) struct RuntimeControlState {
     pub supervisor_pid: RwLock<Option<u32>>,
     pub supervisor_generation: RwLock<Option<String>>,
     pub draining: AtomicBool,
+    pub drain_reason: RwLock<Option<String>>,
     pub in_flight: AtomicU32,
     pub shutdown_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     #[cfg(feature = "cloud")]
@@ -130,6 +132,7 @@ impl RuntimeControlState {
             supervisor_pid: RwLock::new(None),
             supervisor_generation: RwLock::new(None),
             draining: AtomicBool::new(false),
+            drain_reason: RwLock::new(None),
             in_flight: AtomicU32::new(0),
             shutdown_tx: Mutex::new(None),
             #[cfg(feature = "cloud")]
@@ -245,6 +248,24 @@ impl RuntimeControlState {
             let _ = tx.send(true);
         }
     }
+
+    pub fn close_reason_for_shutdown(&self, shutdown_reason: Option<&str>) -> &'static str {
+        let drain_reason = self.drain_reason.read().unwrap().clone();
+        normalize_close_reason(drain_reason.as_deref(), shutdown_reason)
+    }
+}
+
+fn normalize_close_reason(
+    drain_reason: Option<&str>,
+    shutdown_reason: Option<&str>,
+) -> &'static str {
+    let raw = drain_reason.or(shutdown_reason).unwrap_or("");
+    match raw {
+        "upgrade" | "draining_for_upgrade" | "update" => "draining_for_upgrade",
+        "user_stopped" | "shutdown" | "stop" | "supervisor_stop" => "user_stopped",
+        _ if drain_reason.is_some() => "draining_for_upgrade",
+        _ => "user_stopped",
+    }
 }
 
 struct InFlightGuard<'a>(&'a AtomicU32);
@@ -312,6 +333,7 @@ fn worker_turn_steer_params(
         approval_mode: p.approval_mode,
         permission_timeout_ms: p.permission_timeout_ms,
         mcp_servers: Vec::new(),
+        session_mcp_servers: Vec::new(),
         principal_id: Some(ctx.principal.id.clone()),
         idempotency_key: None,
     }
@@ -944,6 +966,14 @@ impl CloudRuntime {
                 {
                     Ok(()) => {
                         self.control.draining.store(true, AtomicOrdering::Release);
+                        *self.control.drain_reason.write().unwrap() = p.reason.clone();
+                        self.events.publish(
+                            EventPayload::SystemDraining {
+                                reason: p.reason.clone(),
+                                draining: true,
+                            },
+                            Some(trace_id.clone()),
+                        );
                         let active_reqs = self.control.in_flight.load(AtomicOrdering::Acquire);
                         let blocking = if active_reqs > 0 {
                             vec![format!("{active_reqs} in-flight cloud requests")]
@@ -974,6 +1004,14 @@ impl CloudRuntime {
                 {
                     Ok(()) => {
                         self.control.draining.store(false, AtomicOrdering::Release);
+                        *self.control.drain_reason.write().unwrap() = None;
+                        self.events.publish(
+                            EventPayload::SystemDraining {
+                                reason: None,
+                                draining: false,
+                            },
+                            Some(trace_id.clone()),
+                        );
                         ok_json(
                             req.id,
                             ResumeResult {
@@ -995,6 +1033,10 @@ impl CloudRuntime {
                         self.control.draining.store(true, AtomicOrdering::Release);
                         let reason = p.reason.as_deref().unwrap_or("maintenance");
                         self.registry.broadcast_maintenance(reason);
+                        let close_reason =
+                            self.control.close_reason_for_shutdown(p.reason.as_deref());
+                        self.registry
+                            .close_all_with_reason(close_reason, Some(ctx.conn_id));
                         self.control.trigger_shutdown();
                         ok_json(req.id, ShutdownResult { accepted: true })
                     }
@@ -1201,6 +1243,18 @@ impl CloudRuntime {
             },
             "agent.session_open" => match parse_params::<AgentSessionOpenParams>(&req.params) {
                 Ok(p) => {
+                    if !p.mcp_servers.is_empty()
+                        && ctx.transport_kind != TransportKind::Local
+                        && !ctx.principal.is_admin()
+                    {
+                        return RpcResponse::err(
+                            Some(req.id),
+                            RpcError::from_kind(
+                                ErrorKind::Forbidden,
+                                "session-scoped mcp_servers are restricted to trusted local IPC or admin callers",
+                            ),
+                        );
+                    }
                     if let Err(e) = self
                         .policy
                         .check_agent_profile_allowed(&ctx.principal, &p.profile_id)
@@ -1271,6 +1325,10 @@ impl CloudRuntime {
                     self.handle_agent_turn_start(ctx, req.id, p, idem_commit)
                         .await
                 }
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.turn_get" => match parse_params::<AgentTurnGetParams>(&req.params) {
+                Ok(p) => self.handle_agent_turn_get(ctx, req.id, p).await,
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
             "agent.turn_attach" => {
@@ -1984,6 +2042,7 @@ impl CloudRuntime {
             model: model.clone(),
             access,
             mcp_servers,
+            session_mcp_servers: self.agents.get_session_mcp_servers(&src.session_id),
             principal_id: Some(ctx.principal.id.clone()),
             idempotency_key: idem_commit.as_ref().map(|i| i.key.clone()),
         };
@@ -2033,6 +2092,9 @@ impl CloudRuntime {
             active_turn_id: None,
             active_turn_state: None,
             last_turn_id: None,
+            last_turn_state: None,
+            last_turn_seq: None,
+            last_turn_interrupted: false,
         };
         let idem_val = serde_json::to_value(&new_rec).ok();
 
@@ -2185,6 +2247,7 @@ impl CloudRuntime {
             approval_mode: params.approval_mode,
             permission_timeout_ms: params.permission_timeout_ms,
             mcp_servers,
+            session_mcp_servers: self.agents.get_session_mcp_servers(&sess_rec.session_id),
             principal_id: Some(ctx.principal.id.clone()),
             idempotency_key: idem_commit.as_ref().map(|i| i.key.clone()),
         };
@@ -2231,6 +2294,72 @@ impl CloudRuntime {
         }
 
         RpcResponse::ok(req_id, res_val)
+    }
+
+    async fn handle_agent_turn_get(
+        &self,
+        ctx: &CallContext,
+        req_id: sheepcote_proto::rpc::RpcId,
+        params: AgentTurnGetParams,
+    ) -> RpcResponse {
+        let sess_rec = match self.storage.get_agent_session(&params.session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        format!("agent session `{}` not found", params.session_id),
+                    ),
+                );
+            }
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+        if let Err(e) = self.policy.check_agent_session_owner_with_user(
+            &ctx.principal,
+            &sess_rec.owner_principal_id,
+            sess_rec.owner_user_id.as_deref(),
+        ) {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_machine_allowed(&ctx.principal, &sess_rec.machine_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_agent_profile_allowed(&ctx.principal, &sess_rec.profile_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+
+        let worker_payload = WorkerTurnGetParams {
+            session_id: params.session_id.clone(),
+            turn_id: params.turn_id.clone(),
+        };
+        let worker_req = RpcRequest::new(
+            req_id.clone(),
+            "agent._worker_turn_get",
+            serde_json::to_value(&worker_payload).unwrap_or(Value::Null),
+        );
+        let (resp, dur) = self
+            .relay
+            .forward_rpc(None, &sess_rec.machine_id, worker_req)
+            .await;
+        self.record_forward_latency(dur);
+        if resp.error.is_none() {
+            return resp;
+        }
+        if let Some(ref err) = resp.error {
+            if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::Unavailable) {
+                if let Some(fallback) = self.agents.fallback_turn_get(&sess_rec, &params.turn_id) {
+                    return ok_json(req_id, fallback);
+                }
+            }
+        }
+        resp
     }
 
     async fn handle_agent_turn_attach(
@@ -2413,6 +2542,7 @@ impl CloudRuntime {
             approval_mode: params.approval_mode,
             permission_timeout_ms: params.permission_timeout_ms,
             mcp_servers,
+            session_mcp_servers: self.agents.get_session_mcp_servers(&sess_rec.session_id),
             principal_id: Some(ctx.principal.id.clone()),
             idempotency_key: None,
         };
@@ -2953,6 +3083,7 @@ impl WorkerRuntime {
         let harness = HarnessManager::new(machine_id.clone(), &cfg, Arc::clone(&sandbox));
         let local_sessions =
             LocalSessionStore::open_with_lock_policy(&cfg.state_dir, strict_session_db_lock)?;
+        harness.set_local_sessions(&local_sessions);
         let audit = AuditLogger::spawn(&cfg.state_dir, "worker");
         let (local_event_tx, _) = tokio::sync::broadcast::channel(512);
         let epoch_id = format!("wep_{}", ulid::Ulid::new());
@@ -3024,11 +3155,7 @@ impl WorkerRuntime {
                         }),
                     );
                 }
-                // 2) Publish locally for `--via` subscribers
-                let seq = w
-                    .local_event_seq
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1;
+                // 2) Publish locally for `--via` and local IPC subscribers
                 let payload = match ev {
                     WorkerEvent::TerminalStatusChanged {
                         terminal_id,
@@ -3088,6 +3215,7 @@ impl WorkerRuntime {
                         turn_id,
                         state,
                         stop_reason,
+                        last_seq,
                     } => {
                         w.local_sessions.update(&session_id, |rec| {
                             rec.updated_at_ms = crate::harness::now_unix_ms();
@@ -3097,6 +3225,11 @@ impl WorkerRuntime {
                                     rec.active_turn_state = None;
                                 }
                                 rec.last_turn_id = Some(turn_id.clone());
+                                rec.last_turn_state = Some(state);
+                                if last_seq.is_some() {
+                                    rec.last_turn_seq = last_seq;
+                                }
+                                rec.last_turn_interrupted = false;
                             } else {
                                 rec.active_turn_id = Some(turn_id.clone());
                                 rec.active_turn_state = Some(state);
@@ -3108,6 +3241,7 @@ impl WorkerRuntime {
                             turn_id,
                             state,
                             stop_reason,
+                            last_seq,
                         }
                     }
                     WorkerEvent::AgentProfilesChanged { profiles } => {
@@ -3117,24 +3251,7 @@ impl WorkerRuntime {
                         }
                     }
                 };
-                let env = EventEnvelope {
-                    epoch_id: w.epoch_id.clone(),
-                    seq,
-                    timestamp_ms: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0),
-                    trace_id: None,
-                    payload,
-                };
-                {
-                    let mut ring = w.local_event_ring.lock().unwrap();
-                    ring.push_back(env.clone());
-                    while ring.len() > LOCAL_EVENT_RING_CAP {
-                        ring.pop_front();
-                    }
-                }
-                let _ = w.local_event_tx.send(env);
+                w.publish_local_event(payload);
             });
         worker
             .terminals
@@ -3187,6 +3304,34 @@ impl WorkerRuntime {
             .into_iter()
             .filter(|s| s.state == AgentSessionState::Active)
             .collect()
+    }
+
+    /// Publishes an event into the Worker's in-memory `LocalEventRing` and broadcasts it to all
+    /// live local `events.subscribe` subscribers.
+    pub fn publish_local_event(&self, payload: EventPayload) -> EventEnvelope {
+        let seq = self
+            .local_event_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let env = EventEnvelope {
+            epoch_id: self.epoch_id.clone(),
+            seq,
+            timestamp_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            trace_id: None,
+            payload,
+        };
+        {
+            let mut ring = self.local_event_ring.lock().unwrap();
+            ring.push_back(env.clone());
+            while ring.len() > LOCAL_EVENT_RING_CAP {
+                ring.pop_front();
+            }
+        }
+        let _ = self.local_event_tx.send(env.clone());
+        env
     }
 
     /// Polls the in-memory `LocalEventRing` with Cloud-compatible `(epoch_id, seq)` cursor
@@ -3700,6 +3845,11 @@ impl WorkerRuntime {
                 {
                     Ok(()) => {
                         self.control.draining.store(true, AtomicOrdering::Release);
+                        *self.control.drain_reason.write().unwrap() = p.reason.clone();
+                        self.publish_local_event(EventPayload::SystemDraining {
+                            reason: p.reason.clone(),
+                            draining: true,
+                        });
                         let active_turns = self.harness.active_turn_ids().len() as u32;
                         let active_reqs = self.control.in_flight.load(AtomicOrdering::Acquire);
                         let mut blocking = Vec::new();
@@ -3733,6 +3883,11 @@ impl WorkerRuntime {
                 {
                     Ok(()) => {
                         self.control.draining.store(false, AtomicOrdering::Release);
+                        *self.control.drain_reason.write().unwrap() = None;
+                        self.publish_local_event(EventPayload::SystemDraining {
+                            reason: None,
+                            draining: false,
+                        });
                         ok_json(
                             req.id,
                             ResumeResult {
@@ -3752,6 +3907,10 @@ impl WorkerRuntime {
                 {
                     Ok(()) => {
                         self.control.draining.store(true, AtomicOrdering::Release);
+                        let close_reason =
+                            self.control.close_reason_for_shutdown(p.reason.as_deref());
+                        self.registry
+                            .close_all_with_reason(close_reason, Some(ctx.conn_id));
                         // Disconnect Holder WITHOUT sending Kill (PTYs stay alive, §7.2)
                         self.terminals.shutdown();
                         self.stop_inbox_bridges();
@@ -3970,6 +4129,24 @@ impl WorkerRuntime {
                 Ok(p) => {
                     let now = crate::harness::now_unix_ms();
                     let session_id = format!("as_{}", ulid::Ulid::new());
+                    if !p.mcp_servers.is_empty() {
+                        if ctx.transport_kind != TransportKind::Local {
+                            return RpcResponse::err(
+                                Some(req.id),
+                                RpcError::from_kind(
+                                    ErrorKind::Forbidden,
+                                    "session-scoped mcp_servers are restricted to trusted local IPC callers",
+                                ),
+                            );
+                        }
+                        if let Err(e) = self.harness.bind_session_mcp_servers(
+                            &p.profile_id,
+                            &session_id,
+                            p.mcp_servers,
+                        ) {
+                            return RpcResponse::err(Some(req.id), e);
+                        }
+                    }
                     let record = AgentSessionRecord {
                         session_id: session_id.clone(),
                         owner_principal_id: ctx.principal.id.clone(),
@@ -3990,16 +4167,22 @@ impl WorkerRuntime {
                         active_turn_id: None,
                         active_turn_state: None,
                         last_turn_id: None,
+                        last_turn_state: None,
+                        last_turn_seq: None,
+                        last_turn_interrupted: false,
                     };
                     match self.local_sessions.upsert(record.clone()) {
                         Ok(()) => ok_json(req.id, record),
-                        Err(e) => RpcResponse::err(
-                            Some(req.id),
-                            RpcError::from_kind(
-                                ErrorKind::Internal,
-                                format!("failed to persist agent session: {e}"),
-                            ),
-                        ),
+                        Err(e) => {
+                            self.harness.clear_session_mcp_servers(&session_id);
+                            RpcResponse::err(
+                                Some(req.id),
+                                RpcError::from_kind(
+                                    ErrorKind::Internal,
+                                    format!("failed to persist agent session: {e}"),
+                                ),
+                            )
+                        }
                     }
                 }
                 Err(e) => RpcResponse::err(Some(req.id), e),
@@ -4117,6 +4300,7 @@ impl WorkerRuntime {
                                         model: eff_model.clone(),
                                         access: eff_access,
                                         mcp_servers: Vec::new(),
+                                        session_mcp_servers: Vec::new(),
                                         principal_id: Some(ctx.principal.id.clone()),
                                         idempotency_key: None,
                                     })
@@ -4144,6 +4328,9 @@ impl WorkerRuntime {
                                             active_turn_id: None,
                                             active_turn_state: None,
                                             last_turn_id: None,
+                                            last_turn_state: None,
+                                            last_turn_seq: None,
+                                            last_turn_interrupted: false,
                                         };
                                         match self.local_sessions.upsert(rec.clone()) {
                                             Ok(()) => ok_json(req.id, rec),
@@ -4195,6 +4382,7 @@ impl WorkerRuntime {
                                     approval_mode: p.approval_mode,
                                     permission_timeout_ms: p.permission_timeout_ms,
                                     mcp_servers: Vec::new(),
+                                    session_mcp_servers: Vec::new(),
                                     principal_id: Some(ctx.principal.id.clone()),
                                     idempotency_key: None,
                                 })
@@ -4204,6 +4392,26 @@ impl WorkerRuntime {
                                 Err(e) => RpcResponse::err(Some(req.id), e),
                             }
                         }
+                    }
+                }
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.turn_get" => match parse_params::<AgentTurnGetParams>(&req.params) {
+                Ok(p) => {
+                    if let Some(rec) = self.local_sessions.get(&p.session_id) {
+                        if !local_session_owned_by(&ctx.principal, &rec) {
+                            return RpcResponse::err(
+                                Some(req.id),
+                                RpcError::from_kind(
+                                    ErrorKind::Forbidden,
+                                    "agent session belongs to another principal",
+                                ),
+                            );
+                        }
+                    }
+                    match self.harness.turn_get(&p.session_id, &p.turn_id) {
+                        Ok(r) => ok_json(req.id, r),
+                        Err(e) => RpcResponse::err(Some(req.id), e),
                     }
                 }
                 Err(e) => RpcResponse::err(Some(req.id), e),
@@ -4304,6 +4512,15 @@ impl WorkerRuntime {
                 },
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
+            "agent._worker_turn_get" => {
+                match parse_params::<crate::harness::WorkerTurnGetParams>(&req.params) {
+                    Ok(p) => match self.harness.turn_get(&p.session_id, &p.turn_id) {
+                        Ok(r) => ok_json(req.id, r),
+                        Err(e) => RpcResponse::err(Some(req.id), e),
+                    },
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                }
+            }
             "agent._worker_turn_steer" => match parse_params(&req.params) {
                 Ok(p) => match self.harness.turn_steer(p).await {
                     Ok(r) => ok_json(req.id, r),
@@ -4398,6 +4615,22 @@ impl WorkerRuntime {
         );
         resp
     }
+}
+
+#[cfg(feature = "worker")]
+fn local_session_owned_by(principal: &PrincipalRecord, rec: &AgentSessionRecord) -> bool {
+    if principal.is_admin() || principal.id == rec.owner_principal_id {
+        return true;
+    }
+    if let (Some(p_uid), Some(r_uid)) = (
+        principal.owner_user_id.as_deref(),
+        rec.owner_user_id.as_deref(),
+    ) {
+        if p_uid == r_uid {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(feature = "worker")]

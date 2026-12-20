@@ -477,6 +477,44 @@
           "$ref": "./components.json#/errors/not_found"
         },
         {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "agent.turn_get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentTurnGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentTurnGetResult"
+        }
+      },
+      "summary": "Query authoritative terminal/live state and buffer bounds for an agent turn",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
           "$ref": "./components.json#/errors/unsupported_mode"
         },
         {

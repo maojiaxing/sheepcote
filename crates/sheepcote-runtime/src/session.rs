@@ -179,6 +179,26 @@ impl SessionHandle {
             .contains(flag)
     }
 
+    /// Sends `FrameKind::Close` carrying a stable `ClosePayload.reason` on all open `Ch >= 1`
+    /// channels and Channel 0, then closes the session (draining queued Close frames before EOF).
+    pub fn close_with_reason(&self, reason: &str) {
+        if self.is_closed() {
+            return;
+        }
+        let payload = ClosePayload {
+            code: Some(0),
+            reason: Some(reason.to_string()),
+            exit_code: None,
+            signal: None,
+            sha256: None,
+        };
+        for ch in self.inner.scheduler.open_channel_ids() {
+            self.send_close(ch, Some(&payload));
+        }
+        self.send_close(0, Some(&payload));
+        self.close();
+    }
+
     /// Triggers graceful/forced session shutdown (e.g. `system.principal_revoke` eviction).
     pub fn close(&self) {
         if !self.inner.closed.swap(true, Ordering::AcqRel) {
@@ -532,6 +552,21 @@ impl SessionRegistry {
         };
         for s in targets {
             s.close();
+        }
+    }
+
+    /// Closes all active sessions (optionally excluding `exclude_conn_id`, e.g. the calling
+    /// Supervisor connection) after enqueueing `ClosePayload { reason }` on open channels.
+    pub fn close_all_with_reason(&self, reason: &str, exclude_conn_id: Option<u64>) {
+        let targets: Vec<SessionHandle> = {
+            let map = self.sessions.lock().unwrap();
+            map.values()
+                .filter(|s| exclude_conn_id.is_none_or(|ex| s.conn_id() != ex))
+                .cloned()
+                .collect()
+        };
+        for s in targets {
+            s.close_with_reason(reason);
         }
     }
 }

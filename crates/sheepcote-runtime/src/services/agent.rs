@@ -8,8 +8,8 @@ use sheepcote_proto::methods::{
     AgentAccessLevel, AgentGetParams, AgentHeartbeatParams, AgentHeartbeatResult, AgentListParams,
     AgentListResult, AgentPresence, AgentProfileInfo, AgentRecord, AgentRegisterParams,
     AgentSessionCloseParams, AgentSessionGetParams, AgentSessionListParams, AgentSessionListResult,
-    AgentSessionOpenParams, AgentSessionRecord, AgentSessionState, AgentTurnState,
-    AgentUnregisterParams, AgentUnregisterResult, EventPayload,
+    AgentSessionOpenParams, AgentSessionRecord, AgentSessionState, AgentTurnGetResult,
+    AgentTurnState, AgentUnregisterParams, AgentUnregisterResult, EventPayload, McpServerSpec,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use sheepcote_storage::{
@@ -32,6 +32,9 @@ struct SessionTurnOverlay {
     active_turn_id: Option<String>,
     active_turn_state: Option<AgentTurnState>,
     last_turn_id: Option<String>,
+    last_turn_state: Option<AgentTurnState>,
+    last_turn_seq: Option<u64>,
+    last_turn_interrupted: bool,
 }
 
 /// Cloud-authoritative logical agent registry, managed agent session metadata service,
@@ -45,6 +48,8 @@ pub struct AgentService {
     heartbeat_timeout_ms: Arc<AtomicU64>,
     session_turns: Arc<Mutex<HashMap<String, SessionTurnOverlay>>>,
     profile_cache: Arc<Mutex<HashMap<String, Vec<AgentProfileInfo>>>>,
+    /// Ephemeral session-scoped MCP servers bound via `agent.session_open` (never persisted to redb).
+    session_mcp_servers: Arc<Mutex<HashMap<String, Vec<McpServerSpec>>>>,
 }
 
 impl AgentService {
@@ -57,6 +62,7 @@ impl AgentService {
             heartbeat_timeout_ms: Arc::new(AtomicU64::new(heartbeat_timeout_s * 1000)),
             session_turns: Arc::new(Mutex::new(HashMap::new())),
             profile_cache: Arc::new(Mutex::new(HashMap::new())),
+            session_mcp_servers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -418,13 +424,78 @@ impl AgentService {
             .cloned()
     }
 
+    pub fn bind_session_mcp_servers(&self, session_id: &str, servers: Vec<McpServerSpec>) {
+        if !servers.is_empty() {
+            self.session_mcp_servers
+                .lock()
+                .unwrap()
+                .insert(session_id.to_string(), servers);
+        }
+    }
+
+    pub fn get_session_mcp_servers(&self, session_id: &str) -> Vec<McpServerSpec> {
+        self.session_mcp_servers
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn clear_session_mcp_servers(&self, session_id: &str) {
+        self.session_mcp_servers.lock().unwrap().remove(session_id);
+    }
+
     pub fn overlay_session(&self, mut rec: AgentSessionRecord) -> AgentSessionRecord {
         if let Some(ov) = self.session_turns.lock().unwrap().get(&rec.session_id) {
             rec.active_turn_id = ov.active_turn_id.clone();
             rec.active_turn_state = ov.active_turn_state;
-            rec.last_turn_id = ov.last_turn_id.clone();
+            if ov.last_turn_id.is_some() {
+                rec.last_turn_id = ov.last_turn_id.clone();
+                rec.last_turn_state = ov.last_turn_state;
+                rec.last_turn_seq = ov.last_turn_seq;
+                rec.last_turn_interrupted = ov.last_turn_interrupted;
+            }
         }
         rec
+    }
+
+    /// Cloud-side fallback for `agent.turn_get` when Worker no longer holds the turn in memory
+    /// or is currently unreachable.
+    pub fn fallback_turn_get(
+        &self,
+        sess_rec: &AgentSessionRecord,
+        turn_id: &str,
+    ) -> Option<AgentTurnGetResult> {
+        let overlaid = self.overlay_session(sess_rec.clone());
+        if overlaid.active_turn_id.as_deref() == Some(turn_id) {
+            return Some(AgentTurnGetResult {
+                session_id: overlaid.session_id,
+                turn_id: turn_id.to_string(),
+                state: overlaid
+                    .active_turn_state
+                    .unwrap_or(AgentTurnState::Running),
+                last_seq: 0,
+                earliest_buffered_seq: None,
+                evicted: true,
+                interrupted: false,
+                has_pending_permission: overlaid.active_turn_state
+                    == Some(AgentTurnState::WaitingPermission),
+            });
+        }
+        if overlaid.last_turn_id.as_deref() == Some(turn_id) {
+            return Some(AgentTurnGetResult {
+                session_id: overlaid.session_id,
+                turn_id: turn_id.to_string(),
+                state: overlaid.last_turn_state.unwrap_or(AgentTurnState::Failed),
+                last_seq: overlaid.last_turn_seq.unwrap_or(0),
+                earliest_buffered_seq: None,
+                evicted: true,
+                interrupted: overlaid.last_turn_interrupted,
+                has_pending_permission: false,
+            });
+        }
+        None
     }
 
     /// `agent.session_open`: pure Cloud validation + persistence (does not require Worker online).
@@ -461,6 +532,7 @@ impl AgentService {
             }
         }
 
+        let session_mcps = params.mcp_servers;
         let now = self.storage.now_ms();
         let record = AgentSessionRecord {
             session_id: format!("ags_{}", ulid::Ulid::new()),
@@ -482,6 +554,9 @@ impl AgentService {
             active_turn_id: None,
             active_turn_state: None,
             last_turn_id: None,
+            last_turn_state: None,
+            last_turn_seq: None,
+            last_turn_interrupted: false,
         };
         let idem_val = serde_json::to_value(&record).ok();
 
@@ -506,6 +581,7 @@ impl AgentService {
                 )
             }),
             CommandResult::AgentSession(saved) => {
+                self.bind_session_mcp_servers(&saved.session_id, session_mcps);
                 self.events.publish(
                     EventPayload::AgentSessionChanged {
                         machine_id: saved.machine_id.clone(),
@@ -636,6 +712,7 @@ impl AgentService {
             ov.active_turn_id = None;
             ov.active_turn_state = None;
         }
+        self.clear_session_mcp_servers(&closed.session_id);
 
         self.events.publish(
             EventPayload::AgentSessionChanged {
@@ -661,6 +738,9 @@ impl AgentService {
                 active_turn_id: None,
                 active_turn_state: None,
                 last_turn_id: None,
+                last_turn_state: None,
+                last_turn_seq: None,
+                last_turn_interrupted: false,
             });
         entry.machine_id = machine_id.to_string();
         entry.active_turn_id = Some(turn_id.to_string());
@@ -705,6 +785,7 @@ impl AgentService {
     }
 
     /// Applies `WorkerEvent::AgentTurnStateChanged` after validating `record.machine_id == machine_id`.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_turn_state_changed(
         &self,
         machine_id: &str,
@@ -712,6 +793,7 @@ impl AgentService {
         turn_id: String,
         state: AgentTurnState,
         stop_reason: Option<String>,
+        last_seq: Option<u64>,
         trace_id: Option<String>,
     ) {
         let Ok(Some(rec)) = self.storage.get_agent_session(session_id) else {
@@ -730,6 +812,9 @@ impl AgentService {
                     active_turn_id: None,
                     active_turn_state: None,
                     last_turn_id: None,
+                    last_turn_state: None,
+                    last_turn_seq: None,
+                    last_turn_interrupted: false,
                 });
             entry.last_turn_id = Some(turn_id.clone());
             if state.is_terminal() {
@@ -737,10 +822,36 @@ impl AgentService {
                     entry.active_turn_id = None;
                     entry.active_turn_state = None;
                 }
+                entry.last_turn_state = Some(state);
+                if last_seq.is_some() {
+                    entry.last_turn_seq = last_seq;
+                }
+                entry.last_turn_interrupted = false;
             } else {
                 entry.active_turn_id = Some(turn_id.clone());
                 entry.active_turn_state = Some(state);
             }
+        }
+
+        if state.is_terminal() {
+            let storage = self.storage.clone();
+            let sid = session_id.to_string();
+            let mid = machine_id.to_string();
+            let tid = turn_id.clone();
+            let now = storage.now_ms();
+            tokio::spawn(async move {
+                let _ = storage
+                    .execute(StorageCommand::UpdateAgentSessionLastTurn {
+                        session_id: sid,
+                        machine_id: mid,
+                        last_turn_id: tid,
+                        last_turn_state: state,
+                        last_turn_seq: last_seq,
+                        last_turn_interrupted: false,
+                        updated_at_ms: now,
+                    })
+                    .await;
+            });
         }
 
         self.events.publish(
@@ -750,6 +861,7 @@ impl AgentService {
                 turn_id,
                 state,
                 stop_reason,
+                last_seq,
             },
             trace_id,
         );
@@ -769,6 +881,9 @@ impl AgentService {
                 if let Some(ref tid) = ov.active_turn_id {
                     if !live_turn_ids.iter().any(|live| live == tid) {
                         stale_events.push((sid.clone(), tid.clone()));
+                        ov.last_turn_id = Some(tid.clone());
+                        ov.last_turn_state = Some(AgentTurnState::Failed);
+                        ov.last_turn_interrupted = true;
                         ov.active_turn_id = None;
                         ov.active_turn_state = None;
                     }
@@ -776,6 +891,24 @@ impl AgentService {
             }
         }
         for (sid, tid) in stale_events {
+            let storage = self.storage.clone();
+            let mid = machine_id.to_string();
+            let sid_persist = sid.clone();
+            let tid_persist = tid.clone();
+            let now = storage.now_ms();
+            tokio::spawn(async move {
+                let _ = storage
+                    .execute(StorageCommand::UpdateAgentSessionLastTurn {
+                        session_id: sid_persist,
+                        machine_id: mid,
+                        last_turn_id: tid_persist,
+                        last_turn_state: AgentTurnState::Failed,
+                        last_turn_seq: None,
+                        last_turn_interrupted: true,
+                        updated_at_ms: now,
+                    })
+                    .await;
+            });
             self.events.publish(
                 EventPayload::AgentTurnStateChanged {
                     machine_id: machine_id.to_string(),
@@ -783,6 +916,7 @@ impl AgentService {
                     turn_id: tid,
                     state: AgentTurnState::Failed,
                     stop_reason: Some("worker_restarted".to_string()),
+                    last_seq: None,
                 },
                 None,
             );

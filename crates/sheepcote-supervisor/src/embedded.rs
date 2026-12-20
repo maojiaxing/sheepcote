@@ -8,7 +8,7 @@
 use crate::client::ServiceEnsureResult;
 use crate::driver::{AdoptionOutcome, DriverContext, DriverRegistry, SpawnPlan};
 use crate::ipc::LocalStream;
-use crate::layout::{AppLayout, BootGuard, BootRollbackRecord, VersionState};
+use crate::layout::{atomic_write_bytes_io, AppLayout, BootGuard, BootRollbackRecord, VersionState};
 use crate::process::{
     is_service_lock_held, now_unix_ms, sync_dir, LiveProcess, ServiceRuntimeRecord,
 };
@@ -21,7 +21,47 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use thiserror::Error;
 use tokio::sync::{broadcast, Mutex};
+
+/// Persisted user lifecycle intent for an embedded on-demand service
+/// (`<runtime_dir>/<service_id>.intent.json`). Defaults to `desired_running = true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceIntent {
+    #[serde(default = "default_desired_running")]
+    pub desired_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+fn default_desired_running() -> bool {
+    true
+}
+
+impl Default for ServiceIntent {
+    fn default() -> Self {
+        Self {
+            desired_running: true,
+            reason: None,
+            updated_at_ms: 0,
+        }
+    }
+}
+
+/// Structured lifecycle errors returned by `EmbeddedSupervisor` / `OnDemandManager`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum EmbeddedServiceError {
+    #[error("service `{service_id}` is stopped by user intent (desired_running = false)")]
+    UserStopped { service_id: String },
+}
+
+/// Returns true if `err` represents `EmbeddedServiceError::UserStopped`.
+pub fn is_user_stopped_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<EmbeddedServiceError>()
+        .is_some_and(|e| matches!(e, EmbeddedServiceError::UserStopped { .. }))
+}
 
 /// Event emitted when `EmbeddedSupervisor` detects a newer signed release under `UpdateMode::Notify`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,40 +178,46 @@ impl OnDemandManager {
         Ok(())
     }
 
-    /// Ensures the named on-demand helper is alive and ready (single-flight coalesced).
-    ///
-    /// 1. Reuses live tracked process if lock & OS identity match.
-    /// 2. Adopts any surviving detached helper from a previous host run via lock + `<service>.json` + OS identity.
-    /// 3. Spawns detached helper and waits for lock + `<service>.json` + optional socket readiness.
-    pub async fn ensure(&self, service_id: &str) -> Result<ServiceEnsureResult> {
+    fn intent_path(&self, id: &ServiceId) -> PathBuf {
+        self.layout
+            .runtime_dir
+            .join(format!("{}.intent.json", id.as_str()))
+    }
+
+    pub fn read_intent(&self, service_id: &str) -> Result<ServiceIntent> {
         let id = ServiceId::new(service_id)?;
-        let _guard = self.ensure_lock.lock().await;
+        let path = self.intent_path(&id);
+        if !path.exists() {
+            return Ok(ServiceIntent::default());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed reading service intent {}", path.display()))?;
+        let intent: ServiceIntent = serde_json::from_str(&raw)
+            .with_context(|| format!("failed parsing service intent {}", path.display()))?;
+        Ok(intent)
+    }
 
-        let (spec, driver, wait_socket) = {
-            let mut map = self.entries.lock().await;
-            let entry = map.get_mut(&id).ok_or_else(|| {
-                anyhow!("no on-demand service `{id}` registered in EmbeddedSupervisor")
-            })?;
-            if let Some(ref mut live) = entry.process {
-                if live.try_poll_exit().is_none()
-                    && is_service_lock_held(&self.layout.runtime_dir, id.as_str())
-                {
-                    return Ok(ServiceEnsureResult {
-                        ready: true,
-                        pid: live.pid,
-                        generation: live.generation.clone(),
-                        version: live.version.clone(),
-                        endpoint: live.record.endpoint.clone().unwrap_or_default(),
-                        degraded: false,
-                    });
-                }
-                entry.process = None;
-            }
-            let drv = self.drivers.get(&entry.spec.driver_kind)?;
-            (entry.spec.clone(), drv, entry.wait_socket.clone())
+    fn write_intent(
+        &self,
+        id: &ServiceId,
+        desired_running: bool,
+        reason: Option<String>,
+    ) -> Result<ServiceIntent> {
+        std::fs::create_dir_all(&self.layout.runtime_dir)?;
+        let intent = ServiceIntent {
+            desired_running,
+            reason,
+            updated_at_ms: now_unix_ms(),
         };
+        let bytes = serde_json::to_vec_pretty(&intent)?;
+        let path = self.intent_path(id);
+        atomic_write_bytes_io(&path, &bytes)
+            .with_context(|| format!("failed writing service intent {}", path.display()))?;
+        Ok(intent)
+    }
 
-        let ctx = DriverContext {
+    fn driver_context(&self) -> DriverContext {
+        DriverContext {
             layout: self.layout.clone(),
             runtime_dir: self.layout.runtime_dir.clone(),
             config_path: if self.layout.config_file.exists() {
@@ -182,43 +228,180 @@ impl OnDemandManager {
             supervisor_pid: std::process::id(),
             supervisor_generation: self.host_generation.clone(),
             startup_grace: Duration::from_secs(2),
+        }
+    }
+
+    pub fn desired_running(&self, service_id: &str) -> Result<bool> {
+        Ok(self.read_intent(service_id)?.desired_running)
+    }
+
+    /// Ensures the named on-demand helper is alive and ready (single-flight coalesced).
+    ///
+    /// Respects persisted `<runtime_dir>/<service_id>.intent.json`: when `desired_running == false`,
+    /// returns `EmbeddedServiceError::UserStopped` without adopting or spawning the service.
+    pub async fn ensure(&self, service_id: &str) -> Result<ServiceEnsureResult> {
+        self.ensure_with_options(service_id, false).await
+    }
+
+    /// Like `ensure`, with optional `force_start = true` that clears a persisted stop intent
+    /// (`desired_running = true`) before adopting or spawning the service.
+    pub async fn ensure_with_options(
+        &self,
+        service_id: &str,
+        force_start: bool,
+    ) -> Result<ServiceEnsureResult> {
+        let id = ServiceId::new(service_id)?;
+        let _guard = self.ensure_lock.lock().await;
+        if force_start {
+            self.write_intent(&id, true, None)?;
+        } else {
+            let intent = self.read_intent(id.as_str())?;
+            if !intent.desired_running {
+                return Err(EmbeddedServiceError::UserStopped {
+                    service_id: id.to_string(),
+                }
+                .into());
+            }
+        }
+        self.ensure_locked(&id, true).await
+    }
+
+    /// Persists `desired_running = false` and gracefully stops the named service (if running or
+    /// surviving from a previous host run).
+    pub async fn stop_service(&self, service_id: &str, timeout: Duration) -> Result<()> {
+        let id = ServiceId::new(service_id)?;
+        let _guard = self.ensure_lock.lock().await;
+        self.write_intent(&id, false, Some("user_stopped".to_string()))?;
+        self.stop_locked(&id, timeout).await
+    }
+
+    /// Clears any persisted stop intent (`desired_running = true`) and starts/adopts the service.
+    pub async fn start_service(&self, service_id: &str) -> Result<ServiceEnsureResult> {
+        self.ensure_with_options(service_id, true).await
+    }
+
+    /// Clears any persisted stop intent (`desired_running = true`), gracefully stops any running
+    /// instance, and spawns a fresh instance.
+    pub async fn restart_service(
+        &self,
+        service_id: &str,
+        timeout: Duration,
+    ) -> Result<ServiceEnsureResult> {
+        let id = ServiceId::new(service_id)?;
+        let _guard = self.ensure_lock.lock().await;
+        self.stop_locked(&id, timeout).await?;
+        self.write_intent(&id, true, None)?;
+        self.ensure_locked(&id, false).await
+    }
+
+    async fn stop_locked(&self, id: &ServiceId, timeout: Duration) -> Result<()> {
+        let (spec, driver, tracked) = {
+            let mut map = self.entries.lock().await;
+            let Some(entry) = map.get_mut(id) else {
+                return Ok(());
+            };
+            let drv = self.drivers.get(&entry.spec.driver_kind)?;
+            (entry.spec.clone(), drv, entry.process.take())
         };
 
-        // Try adopting surviving detached process first (preserves PTYs across host restarts!)
-        match driver.adopt(&ctx, &spec).await {
-            AdoptionOutcome::Adopted {
+        let ctx = self.driver_context();
+        if let Some(mut live) = tracked {
+            if live.try_poll_exit().is_none()
+                || is_service_lock_held(&self.layout.runtime_dir, id.as_str())
+            {
+                driver.stop(&ctx, &spec, &mut live, timeout).await?;
+            }
+            return Ok(());
+        }
+
+        if let AdoptionOutcome::Adopted { record, .. } = driver.adopt(&ctx, &spec).await {
+            let record = *record;
+            let mut live = LiveProcess {
+                pid: record.pid,
+                generation: record.generation.clone(),
+                version: record.version.clone(),
                 record,
-                ready,
-                degraded,
-                ..
-            } => {
-                let record = *record;
-                let res = ServiceEnsureResult {
+                child: None,
+                control_token: None,
+                slot: None,
+            };
+            driver.stop(&ctx, &spec, &mut live, timeout).await?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_locked(
+        &self,
+        id: &ServiceId,
+        allow_adopt_or_reuse: bool,
+    ) -> Result<ServiceEnsureResult> {
+        let (spec, driver, wait_socket) = {
+            let mut map = self.entries.lock().await;
+            let entry = map.get_mut(id).ok_or_else(|| {
+                anyhow!("no on-demand service `{id}` registered in EmbeddedSupervisor")
+            })?;
+            if allow_adopt_or_reuse {
+                if let Some(ref mut live) = entry.process {
+                    if live.try_poll_exit().is_none()
+                        && is_service_lock_held(&self.layout.runtime_dir, id.as_str())
+                    {
+                        return Ok(ServiceEnsureResult {
+                            ready: true,
+                            pid: live.pid,
+                            generation: live.generation.clone(),
+                            version: live.version.clone(),
+                            endpoint: live.record.endpoint.clone().unwrap_or_default(),
+                            degraded: false,
+                        });
+                    }
+                    entry.process = None;
+                }
+            } else {
+                entry.process = None;
+            }
+            let drv = self.drivers.get(&entry.spec.driver_kind)?;
+            (entry.spec.clone(), drv, entry.wait_socket.clone())
+        };
+
+        let ctx = self.driver_context();
+
+        // Try adopting surviving detached process first (preserves PTYs across host restarts!)
+        if allow_adopt_or_reuse {
+            match driver.adopt(&ctx, &spec).await {
+                AdoptionOutcome::Adopted {
+                    record,
                     ready,
-                    pid: record.pid,
-                    generation: record.generation.clone(),
-                    version: record.version.clone(),
-                    endpoint: record.endpoint.clone().unwrap_or_default(),
                     degraded,
-                };
-                let mut map = self.entries.lock().await;
-                if let Some(entry) = map.get_mut(&id) {
-                    entry.process = Some(LiveProcess {
+                    ..
+                } => {
+                    let record = *record;
+                    let res = ServiceEnsureResult {
+                        ready,
                         pid: record.pid,
                         generation: record.generation.clone(),
                         version: record.version.clone(),
-                        record,
-                        child: None,
-                        control_token: None,
-                        slot: None,
-                    });
+                        endpoint: record.endpoint.clone().unwrap_or_default(),
+                        degraded,
+                    };
+                    let mut map = self.entries.lock().await;
+                    if let Some(entry) = map.get_mut(id) {
+                        entry.process = Some(LiveProcess {
+                            pid: record.pid,
+                            generation: record.generation.clone(),
+                            version: record.version.clone(),
+                            record,
+                            child: None,
+                            control_token: None,
+                            slot: None,
+                        });
+                    }
+                    return Ok(res);
                 }
-                return Ok(res);
+                AdoptionOutcome::OwnershipConflict { reason } => {
+                    return Err(anyhow!("ownership_conflict: {reason}"));
+                }
+                AdoptionOutcome::Absent => {}
             }
-            AdoptionOutcome::OwnershipConflict { reason } => {
-                return Err(anyhow!("ownership_conflict: {reason}"));
-            }
-            AdoptionOutcome::Absent => {}
         }
 
         // Spawn fresh detached helper process
@@ -286,7 +469,7 @@ impl OnDemandManager {
             degraded: false,
         };
         let mut map = self.entries.lock().await;
-        if let Some(entry) = map.get_mut(&id) {
+        if let Some(entry) = map.get_mut(id) {
             entry.process = Some(live);
         }
         Ok(res)
@@ -376,9 +559,46 @@ impl EmbeddedSupervisor {
         self.on_demand.register(spec, wait_socket).await
     }
 
+    /// Returns the persisted `desired_running` intent for `service_id` (defaults to `true`).
+    pub fn desired_running(&self, service_id: &str) -> Result<bool> {
+        self.on_demand.desired_running(service_id)
+    }
+
     /// Ensures the named on-demand helper is running and ready.
+    /// Returns `EmbeddedServiceError::UserStopped` if `stop_service` persisted `desired_running = false`.
     pub async fn ensure_on_demand(&self, service_id: &str) -> Result<ServiceEnsureResult> {
         self.on_demand.ensure(service_id).await
+    }
+
+    /// Like `ensure_on_demand`, optionally overriding a persisted stop intent when `force_start` is true.
+    pub async fn ensure_on_demand_with_options(
+        &self,
+        service_id: &str,
+        force_start: bool,
+    ) -> Result<ServiceEnsureResult> {
+        self.on_demand
+            .ensure_with_options(service_id, force_start)
+            .await
+    }
+
+    /// Persists `desired_running = false` and gracefully stops the named service.
+    pub async fn stop_service(&self, service_id: &str, timeout: Duration) -> Result<()> {
+        self.on_demand.stop_service(service_id, timeout).await
+    }
+
+    /// Clears any persisted stop intent (`desired_running = true`) and starts/adopts the service.
+    pub async fn start_service(&self, service_id: &str) -> Result<ServiceEnsureResult> {
+        self.on_demand.start_service(service_id).await
+    }
+
+    /// Clears any persisted stop intent (`desired_running = true`), gracefully stops any running
+    /// instance, and starts a fresh instance.
+    pub async fn restart_service(
+        &self,
+        service_id: &str,
+        timeout: Duration,
+    ) -> Result<ServiceEnsureResult> {
+        self.on_demand.restart_service(service_id, timeout).await
     }
 
     /// Prepares a user-confirmed manual desktop update with Launcher `boot_guard.json` protection (OQ-2 + ID-9):
@@ -554,5 +774,108 @@ mod tests {
         assert!(emb.confirm_boot_health().unwrap());
         assert!(!layout.boot_guard_path().exists());
         assert!(!emb.confirm_boot_health().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn embedded_stop_intent_persists_across_recreation_and_clears_on_start_or_restart() {
+        use crate::process::process_is_alive;
+        use crate::service::{CommandSpec, ServiceLifecycle};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let runtime_dir = dir.path().join("run");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        // Simple detached helper script that holds a lockfile? ProcessDriver only needs an
+        // executable that stays alive; ProcessDriver writes/adopts via lock+record or PID!
+        // Let's write a helper script that writes a valid worker-style runtime record & sleeps.
+        let helper = dir.path().join("fake-worker.sh");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let make_spec = || {
+            let mut spec = ServiceSpec::new("worker", "process").unwrap();
+            spec.lifecycle = ServiceLifecycle::OnDemand {
+                idle_timeout_ms: None,
+            };
+            spec.command = CommandSpec {
+                program: helper.to_string_lossy().into_owned(),
+                args: vec![],
+                env: BTreeMap::new(),
+                cwd: None,
+            };
+            spec
+        };
+
+        let layout = AppLayout::for_embedded(
+            AppIdentity::new("ewe", "Ewe"),
+            dir.path().to_path_buf(),
+            runtime_dir.clone(),
+            dir.path().join("ewe.toml"),
+        );
+
+        let emb1 = EmbeddedSupervisor::new(EmbeddedSupervisorConfig::new(layout.clone(), "1.0.0"));
+        emb1.register_on_demand(make_spec(), None).await.unwrap();
+        assert!(emb1.desired_running("worker").unwrap());
+
+        // First ensure spawns the helper process.
+        let started1 = emb1.ensure_on_demand("worker").await.unwrap();
+        assert!(started1.pid > 0 && process_is_alive(started1.pid));
+
+        // stop_service persists desired_running=false and stops the process.
+        emb1.stop_service("worker", Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(!emb1.desired_running("worker").unwrap());
+        assert!(runtime_dir.join("worker.intent.json").exists());
+        // Wait briefly for OS reap
+        for _ in 0..20 {
+            if !process_is_alive(started1.pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !process_is_alive(started1.pid),
+            "stopped process must exit"
+        );
+        drop(emb1);
+
+        // Recreate a brand-new EmbeddedSupervisor instance against the same runtime_dir.
+        let emb2 = EmbeddedSupervisor::new(EmbeddedSupervisorConfig::new(layout.clone(), "1.0.0"));
+        emb2.register_on_demand(make_spec(), None).await.unwrap();
+        assert!(!emb2.desired_running("worker").unwrap());
+
+        // ensure_on_demand MUST NOT start the stopped service and MUST return UserStopped!
+        let err = emb2.ensure_on_demand("worker").await.unwrap_err();
+        assert!(
+            is_user_stopped_error(&err),
+            "expected EmbeddedServiceError::UserStopped, got: {err:?}"
+        );
+
+        // start_service clears desired_running=false and starts a fresh process.
+        let started2 = emb2.start_service("worker").await.unwrap();
+        assert!(emb2.desired_running("worker").unwrap());
+        assert!(started2.pid > 0 && process_is_alive(started2.pid));
+        assert_ne!(started2.pid, started1.pid);
+
+        // restart_service stops started2 and spawns a fresh PID while keeping desired_running=true.
+        let restarted = emb2
+            .restart_service("worker", Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(emb2.desired_running("worker").unwrap());
+        assert!(restarted.pid > 0 && process_is_alive(restarted.pid));
+        assert_ne!(restarted.pid, started2.pid);
+
+        // Clean up child process
+        emb2.stop_service("worker", Duration::from_secs(3))
+            .await
+            .unwrap();
     }
 }

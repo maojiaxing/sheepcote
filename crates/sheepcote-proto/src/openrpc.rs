@@ -443,6 +443,12 @@ fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) 
                 Internal,
             ],
         ),
+        desc::<AgentTurnGetParams, AgentTurnGetResult>(
+            &mut gen,
+            "agent.turn_get",
+            "Query authoritative terminal/live state and buffer bounds for an agent turn",
+            vec![InvalidParams, Unauthorized, Forbidden, NotFound, Unavailable],
+        ),
         desc::<AgentTurnAttachParams, AgentTurnAttachResult>(
             &mut gen,
             "agent.turn_attach",

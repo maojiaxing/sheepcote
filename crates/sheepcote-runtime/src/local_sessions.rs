@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use redb::{Database, DatabaseError, ReadableTable, TableDefinition};
-use sheepcote_proto::methods::AgentSessionRecord;
+use sheepcote_proto::methods::{AgentSessionRecord, AgentTurnState};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -23,7 +23,25 @@ pub(crate) struct LocalSessionStore {
     inner: Arc<Mutex<LocalSessionStoreInner>>,
 }
 
+/// Non-owning handle so long-lived background tasks never keep `worker_sessions.redb` locked.
+#[derive(Clone)]
+pub(crate) struct WeakLocalSessionStore {
+    inner: std::sync::Weak<Mutex<LocalSessionStoreInner>>,
+}
+
+impl WeakLocalSessionStore {
+    pub(crate) fn upgrade(&self) -> Option<LocalSessionStore> {
+        self.inner.upgrade().map(|inner| LocalSessionStore { inner })
+    }
+}
+
 impl LocalSessionStore {
+    pub(crate) fn downgrade(&self) -> WeakLocalSessionStore {
+        WeakLocalSessionStore {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
     /// Opens `worker_sessions.redb`. When `strict_lock` is true (managed Worker, §7.2),
     /// database lock conflicts fail readiness instead of falling back to ephemeral memory.
     pub(crate) fn open_with_lock_policy(state_dir: &Path, strict_lock: bool) -> Result<Self> {
@@ -63,9 +81,14 @@ impl LocalSessionStore {
                     let (k, v) = entry?;
                     match serde_json::from_slice::<AgentSessionRecord>(v.value()) {
                         Ok(mut rec) => {
-                            // Clear stale in-flight turn state from before worker restart.
+                            // Clear stale in-flight turn state from before worker restart and mark
+                            // the interrupted turn so reconnecting clients know side effects are unknown.
                             if rec.active_turn_id.is_some() || rec.active_turn_state.is_some() {
-                                rec.active_turn_id = None;
+                                if let Some(tid) = rec.active_turn_id.take() {
+                                    rec.last_turn_id = Some(tid);
+                                    rec.last_turn_state = Some(AgentTurnState::Failed);
+                                    rec.last_turn_interrupted = true;
+                                }
                                 rec.active_turn_state = None;
                                 stale_ids.push(rec.session_id.clone());
                             }
@@ -157,4 +180,64 @@ fn persist_record(db: &Database, record: &AgentSessionRecord) -> Result<()> {
     }
     write_txn.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheepcote_proto::methods::{AgentAccessLevel, AgentSessionState};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn reopen_marks_stale_active_turn_as_interrupted_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+
+        {
+            let store = LocalSessionStore::open_with_lock_policy(dir.path(), true).unwrap();
+            let rec = AgentSessionRecord {
+                session_id: "as_crash_1".into(),
+                owner_principal_id: "local-admin".into(),
+                owner_user_id: Some("default".into()),
+                machine_id: "local".into(),
+                profile_id: "pi".into(),
+                bound_agent_id: None,
+                forked_from_session_id: None,
+                native_session_id: Some("nat_1".into()),
+                cwd: Some("/tmp".into()),
+                extra_dirs: vec![],
+                model: None,
+                access: AgentAccessLevel::Workspace,
+                state: AgentSessionState::Active,
+                labels: BTreeMap::new(),
+                created_at_ms: 1000,
+                updated_at_ms: 1000,
+                active_turn_id: Some("at_inflight".into()),
+                active_turn_state: Some(AgentTurnState::Running),
+                last_turn_id: None,
+                last_turn_state: None,
+                last_turn_seq: Some(5),
+                last_turn_interrupted: false,
+            };
+            store.upsert(rec).unwrap();
+        }
+
+        // Simulate Worker restart: reopening redb must transition active_turn -> interrupted last_turn.
+        {
+            let reopened = LocalSessionStore::open_with_lock_policy(dir.path(), true).unwrap();
+            let rec = reopened.get("as_crash_1").unwrap();
+            assert_eq!(rec.active_turn_id, None);
+            assert_eq!(rec.active_turn_state, None);
+            assert_eq!(rec.last_turn_id.as_deref(), Some("at_inflight"));
+            assert_eq!(rec.last_turn_state, Some(AgentTurnState::Failed));
+            assert_eq!(rec.last_turn_seq, Some(5));
+            assert!(rec.last_turn_interrupted);
+        }
+
+        // Reopening again must keep the persisted interrupted state intact.
+        let reopened2 = LocalSessionStore::open_with_lock_policy(dir.path(), true).unwrap();
+        let rec2 = reopened2.get("as_crash_1").unwrap();
+        assert_eq!(rec2.last_turn_id.as_deref(), Some("at_inflight"));
+        assert_eq!(rec2.last_turn_state, Some(AgentTurnState::Failed));
+        assert!(rec2.last_turn_interrupted);
+    }
 }

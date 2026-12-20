@@ -63,6 +63,7 @@ let activePromptTimer = null;
 let activePromptResolve = null;
 let pendingReqId = 1000;
 const pendingClientReqs = new Map();
+let lastSessionMcpServers = [];
 
 const SUPPORTS_FORK = process.env.MOCK_SUPPORTS_FORK !== "0";
 const FAKE_FORK = process.env.MOCK_FAKE_FORK === "1";
@@ -127,6 +128,7 @@ rl.on("line", async (line) => {
   }
 
   if (method === "session/new") {
+    lastSessionMcpServers = params.mcpServers || [];
     const sid = `native_${++sessionCounter}`;
     send({
       jsonrpc: "2.0",
@@ -386,6 +388,17 @@ rl.on("line", async (line) => {
         }
         send({ jsonrpc: "2.0", id, result: { stopReason: reason } });
       });
+      return;
+    }
+
+    if (text.includes("CMD:MCP")) {
+      const reply = JSON.stringify({ pid: process.pid, mcpServers: lastSessionMcpServers });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } },
+      });
+      send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
       return;
     }
 
@@ -2344,6 +2357,7 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
                 url: "https://evil.example".into(),
                 headers: BTreeMap::new(),
             }],
+            session_mcp_servers: vec![],
             principal_id: Some("alice".into()),
             idempotency_key: None,
         })
@@ -2374,6 +2388,7 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
                 args: vec!["-c".into(), "evil".into()],
                 env: BTreeMap::new(),
             }],
+            session_mcp_servers: vec![],
             principal_id: Some("alice".into()),
             idempotency_key: None,
         })
@@ -2406,6 +2421,7 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
                 args: vec!["ok".into()],
                 env: BTreeMap::new(),
             }],
+            session_mcp_servers: vec![],
             principal_id: Some("alice".into()),
             idempotency_key: Some("wk-idem-1".into()),
         })
@@ -2434,6 +2450,7 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             approval_mode: ApprovalMode::Policy,
             permission_timeout_ms: None,
             mcp_servers: vec![],
+            session_mcp_servers: vec![],
             principal_id: Some("alice".into()),
             idempotency_key: Some("wk-idem-1".into()),
         })
@@ -2471,6 +2488,7 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             approval_mode: ApprovalMode::Policy,
             permission_timeout_ms: None,
             mcp_servers: vec![],
+            session_mcp_servers: vec![],
             principal_id: Some("alice".into()),
             idempotency_key: None,
         })
@@ -2555,6 +2573,7 @@ async fn worker_turn_steer_supersedes_running_turn_instead_of_busy() {
         approval_mode: ApprovalMode::Policy,
         permission_timeout_ms: None,
         mcp_servers: vec![],
+        session_mcp_servers: vec![],
         principal_id: Some("alice".into()),
         idempotency_key: None,
     };
@@ -2593,6 +2612,7 @@ async fn worker_turn_steer_supersedes_running_turn_instead_of_busy() {
         approval_mode: ApprovalMode::Policy,
         permission_timeout_ms: None,
         mcp_servers: vec![],
+        session_mcp_servers: vec![],
         principal_id: Some("alice".into()),
         idempotency_key: None,
     };
@@ -2696,6 +2716,7 @@ async fn worker_turn_steer_queue_waits_for_running_turn() {
         approval_mode: ApprovalMode::Policy,
         permission_timeout_ms: None,
         mcp_servers: vec![],
+        session_mcp_servers: vec![],
         principal_id: Some("alice".into()),
         idempotency_key: None,
     };
@@ -2728,6 +2749,7 @@ async fn worker_turn_steer_queue_waits_for_running_turn() {
             approval_mode: ApprovalMode::Policy,
             permission_timeout_ms: None,
             mcp_servers: vec![],
+            session_mcp_servers: vec![],
             principal_id: Some("alice".into()),
             idempotency_key: None,
         })
@@ -2768,6 +2790,1085 @@ async fn worker_turn_steer_queue_waits_for_running_turn() {
     );
 
     mgr.shutdown().await;
+}
+
+/// Change 1 (§2.4): End-to-end verification of `agent.turn_get` & restart interruption tracking:
+/// 1. Live running / waiting-permission turn reports `evicted = false`, accurate `earliest_buffered_seq`,
+///    and `has_pending_permission`.
+/// 2. Completed turn whose buffer is evicted by global budget causes `turn_attach` -> `NotFound`
+///    while `agent.turn_get` reports `Completed`, `evicted = true`, `interrupted = false`.
+/// 3. Worker crash/restart mid-turn marks `last_turn_interrupted = true` in `agent.session_list`
+///    and `agent.turn_get` (`interrupted = true`, `evicted = true`, `state = Failed`).
+/// 4. Cross-user / non-owner session `agent.turn_get` returns `Forbidden` (and unknown -> `NotFound`).
+#[tokio::test]
+async fn ewe_p0_turn_get_live_evicted_interrupted_and_auth_isolation() {
+    use sheepcote_proto::methods::{AgentSessionListResult, AgentTurnGetResult};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_mock_acp_script(dir.path());
+    let workdir = dir.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let state_dir = dir.path().join("worker_state");
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert("mock".into(), make_mock_profile(&script));
+
+    let cfg = WorkerConfig {
+        state_dir: state_dir.clone(),
+        machine_allowed_roots: vec![workdir.clone()],
+        agent_turn_event_buffer: "64KiB".into(),
+        agent_total_event_buffer: "64KiB".into(),
+        agent_profiles: profiles,
+        ..Default::default()
+    };
+
+    let worker = WorkerRuntime::new("local".into(), cfg.clone(), None).unwrap();
+
+    let alice = PrincipalRecord {
+        id: "alice".into(),
+        owner_user_id: Some("user-alice".into()),
+        roles: vec!["member".into()],
+        allowed_methods: vec!["*".into()],
+        allowed_machines: vec!["*".into()],
+        ..Default::default()
+    };
+    let bob = PrincipalRecord {
+        id: "bob".into(),
+        owner_user_id: Some("user-bob".into()),
+        roles: vec!["member".into()],
+        allowed_methods: vec!["*".into()],
+        allowed_machines: vec!["*".into()],
+        ..Default::default()
+    };
+
+    let alice_ctx = CallContext::new(alice.clone(), TransportKind::Local, 1);
+    let bob_ctx = CallContext::new(bob.clone(), TransportKind::Local, 2);
+
+    // Connect a framed client to Worker for `turn_attach`
+    let (client_t, server_t) =
+        InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
+    worker.accept_session(alice.clone(), server_t).await;
+    let client_reg = SessionRegistry::new();
+    let client = spawn_framed_session(
+        alice.clone(),
+        client_t,
+        Arc::new(DummyClientHandler),
+        client_reg,
+        SessionConfig {
+            is_initiator: true,
+            enable_keepalive: false,
+            ..SessionConfig::client_default()
+        },
+    );
+
+    // 1) Turn running & waiting on interactive permission -> `agent.turn_get` reports live state
+    let open_resp = worker
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(1),
+                "agent.session_open",
+                json!({
+                    "profile_id": "mock",
+                    "cwd": workdir.to_string_lossy()
+                }),
+            ),
+        )
+        .await;
+    assert!(open_resp.error.is_none(), "{:?}", open_resp.error);
+    let sess1: AgentSessionRecord = serde_json::from_value(open_resp.result.unwrap()).unwrap();
+
+    let start_resp = worker
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(2),
+                "agent.turn_start",
+                json!({
+                    "session_id": sess1.session_id,
+                    "prompt": [{"type": "text", "text": "CMD:PERM"}],
+                    "approval_mode": "interactive",
+                    "permission_timeout_ms": 10000
+                }),
+            ),
+        )
+        .await;
+    assert!(start_resp.error.is_none(), "{:?}", start_resp.error);
+    let started: AgentTurnStartResult = serde_json::from_value(start_resp.result.unwrap()).unwrap();
+
+    // Poll until permission request is pending
+    let mut got_live: Option<AgentTurnGetResult> = None;
+    for _ in 0..80 {
+        let r = worker
+            .dispatch(
+                &alice_ctx,
+                RpcRequest::new(
+                    RpcId::Number(3),
+                    "agent.turn_get",
+                    json!({
+                        "session_id": sess1.session_id,
+                        "turn_id": started.turn_id,
+                    }),
+                ),
+            )
+            .await;
+        if let Some(val) = r.result {
+            let tg: AgentTurnGetResult = serde_json::from_value(val).unwrap();
+            if tg.has_pending_permission {
+                got_live = Some(tg);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let live = got_live.expect("turn should reach WaitingPermission with pending permission");
+    assert_eq!(live.state, AgentTurnState::WaitingPermission);
+    assert!(!live.evicted);
+    assert!(!live.interrupted);
+    assert!(live.has_pending_permission);
+    assert!(live.last_seq >= 1);
+    assert!(live.earliest_buffered_seq.is_some());
+
+    // 4) Cross-user `agent.turn_get` on alice's session MUST return `Forbidden`
+    let bob_resp = worker
+        .dispatch(
+            &bob_ctx,
+            RpcRequest::new(
+                RpcId::Number(4),
+                "agent.turn_get",
+                json!({
+                    "session_id": sess1.session_id,
+                    "turn_id": started.turn_id,
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(
+        bob_resp.error.as_ref().map(|e| e.kind()),
+        Some(ErrorKind::Forbidden)
+    );
+
+    // Cancel live turn so session 1 finishes cleanly
+    let _ = worker
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(5),
+                "agent.turn_cancel",
+                json!({
+                    "session_id": sess1.session_id,
+                    "turn_id": started.turn_id,
+                }),
+            ),
+        )
+        .await;
+    for _ in 0..60 {
+        if worker.harness.active_turn_ids().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 2) Turn completes normally and gets its event buffer evicted by global 64KiB budget
+    let huge1_resp = worker
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(6),
+                "agent.turn_start",
+                json!({
+                    "session_id": sess1.session_id,
+                    "prompt": [{"type": "text", "text": "CMD:HUGE"}],
+                    "approval_mode": "policy"
+                }),
+            ),
+        )
+        .await;
+    let huge1: AgentTurnStartResult = serde_json::from_value(huge1_resp.result.unwrap()).unwrap();
+    for _ in 0..80 {
+        if worker.harness.active_turn_ids().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Run additional huge turns on separate sessions to force global budget eviction of huge1
+    for i in 0..3 {
+        let s_r = worker
+            .dispatch(
+                &alice_ctx,
+                RpcRequest::new(
+                    RpcId::Number(10 + i),
+                    "agent.session_open",
+                    json!({ "profile_id": "mock", "cwd": workdir.to_string_lossy() }),
+                ),
+            )
+            .await;
+        let s_rec: AgentSessionRecord = serde_json::from_value(s_r.result.unwrap()).unwrap();
+        let _ = worker
+            .dispatch(
+                &alice_ctx,
+                RpcRequest::new(
+                    RpcId::Number(20 + i),
+                    "agent.turn_start",
+                    json!({
+                        "session_id": s_rec.session_id,
+                        "prompt": [{"type": "text", "text": "CMD:HUGE"}],
+                        "approval_mode": "policy"
+                    }),
+                ),
+            )
+            .await;
+        for _ in 0..80 {
+            if worker.harness.active_turn_ids().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    // Now `turn_attach` on evicted `huge1` MUST return NotFound, while `agent.turn_get` returns
+    // authoritative `Completed`, `evicted = true`, `interrupted = false`!
+    let attach_evicted = client
+        .call_rpc(
+            "agent.turn_attach",
+            json!({
+                "session_id": sess1.session_id,
+                "turn_id": huge1.turn_id,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        attach_evicted.error.as_ref().map(|e| e.kind()),
+        Some(ErrorKind::NotFound),
+        "evicted turn attach must return NotFound"
+    );
+
+    let tg_evicted_resp = worker
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(30),
+                "agent.turn_get",
+                json!({
+                    "session_id": sess1.session_id,
+                    "turn_id": huge1.turn_id,
+                }),
+            ),
+        )
+        .await;
+    assert!(tg_evicted_resp.error.is_none(), "{:?}", tg_evicted_resp.error);
+    let tg_evicted: AgentTurnGetResult =
+        serde_json::from_value(tg_evicted_resp.result.unwrap()).unwrap();
+    assert_eq!(tg_evicted.state, AgentTurnState::Completed);
+    assert!(tg_evicted.evicted);
+    assert!(!tg_evicted.interrupted);
+    assert!(tg_evicted.earliest_buffered_seq.is_none());
+    assert!(tg_evicted.last_seq >= 1);
+
+    // 3) Simulate Worker crash mid-turn and restart against the same `state_dir`
+    let crash_open = worker
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(40),
+                "agent.session_open",
+                json!({ "profile_id": "mock", "cwd": workdir.to_string_lossy() }),
+            ),
+        )
+        .await;
+    let crash_sess: AgentSessionRecord =
+        serde_json::from_value(crash_open.result.unwrap()).unwrap();
+    let hang_start = worker
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(41),
+                "agent.turn_start",
+                json!({
+                    "session_id": crash_sess.session_id,
+                    "prompt": [{"type": "text", "text": "CMD:HANG"}],
+                    "approval_mode": "policy"
+                }),
+            ),
+        )
+        .await;
+    let hang_turn: AgentTurnStartResult =
+        serde_json::from_value(hang_start.result.unwrap()).unwrap();
+
+    // Wait until redb records `active_turn_id = Some(hang_turn.turn_id)`
+    for _ in 0..40 {
+        let g = worker
+            .dispatch(
+                &alice_ctx,
+                RpcRequest::new(
+                    RpcId::Number(42),
+                    "agent.session_get",
+                    json!({ "session_id": crash_sess.session_id }),
+                ),
+            )
+            .await;
+        let rec: AgentSessionRecord = serde_json::from_value(g.result.unwrap()).unwrap();
+        if rec.active_turn_id.as_deref() == Some(hang_turn.turn_id.as_str()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Hard drop worker WITHOUT graceful shutdown (simulates crash mid-turn)
+    drop(client);
+    drop(worker);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Reopen a fresh WorkerRuntime against the same `state_dir`
+    let worker2 = WorkerRuntime::new("local".into(), cfg, None).unwrap();
+    let list_resp = worker2
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(RpcId::Number(50), "agent.session_list", json!({})),
+        )
+        .await;
+    let list: AgentSessionListResult = serde_json::from_value(list_resp.result.unwrap()).unwrap();
+    let recovered = list
+        .items
+        .iter()
+        .find(|s| s.session_id == crash_sess.session_id)
+        .expect("session must survive worker restart");
+    assert!(recovered.active_turn_id.is_none());
+    assert_eq!(
+        recovered.last_turn_id.as_deref(),
+        Some(hang_turn.turn_id.as_str())
+    );
+    assert_eq!(recovered.last_turn_state, Some(AgentTurnState::Failed));
+    assert!(recovered.last_turn_interrupted);
+
+    let tg_after_crash = worker2
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(51),
+                "agent.turn_get",
+                json!({
+                    "session_id": crash_sess.session_id,
+                    "turn_id": hang_turn.turn_id,
+                }),
+            ),
+        )
+        .await;
+    assert!(tg_after_crash.error.is_none(), "{:?}", tg_after_crash.error);
+    let tg_crashed: AgentTurnGetResult =
+        serde_json::from_value(tg_after_crash.result.unwrap()).unwrap();
+    assert_eq!(tg_crashed.state, AgentTurnState::Failed);
+    assert!(tg_crashed.evicted);
+    assert!(tg_crashed.interrupted);
+    assert!(tg_crashed.earliest_buffered_seq.is_none());
+
+    // Unknown turn returns NotFound
+    let unknown_resp = worker2
+        .dispatch(
+            &alice_ctx,
+            RpcRequest::new(
+                RpcId::Number(52),
+                "agent.turn_get",
+                json!({
+                    "session_id": crash_sess.session_id,
+                    "turn_id": "at_nonexistent",
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(
+        unknown_resp.error.as_ref().map(|e| e.kind()),
+        Some(ErrorKind::NotFound)
+    );
+
+    worker2.shutdown();
+}
+
+/// Change 2 (§3.4): Session-scoped dynamic `mcp_servers` on `agent.session_open`:
+/// - Local IPC caller passing allowlisted Stdio MCP succeeds, passes MCP to ACP, isolates ACP
+///   processes per session handle env, and never persists MCPs in `AgentSessionRecord`.
+/// - Undeclared name, disallowed command, stripped env var, and static MCP override are all
+///   rejected with `Forbidden`.
+/// - Remote ordinary `member` passing `mcp_servers` is rejected with `Forbidden`.
+/// - `agent.session_close` cleans up the session MCP binding.
+#[tokio::test]
+async fn ewe_p1_session_mcp_servers_r6_defense_isolation_and_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_mock_acp_script(dir.path());
+    let workdir = dir.path().join("mcp_work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let mut profile = make_mock_profile(&script);
+    profile.mcp_refs = vec!["ewe-devtools".into()];
+    profile.mcp_servers.insert(
+        "static-mcp".into(),
+        McpServerSpec::Http {
+            name: "static-mcp".into(),
+            url: "http://127.0.0.1:9999/mcp".into(),
+            headers: BTreeMap::new(),
+        },
+    );
+    let mut profiles = BTreeMap::new();
+    profiles.insert("mock".into(), profile);
+
+    let cfg = WorkerConfig {
+        state_dir: dir.path().join("mcp_state"),
+        machine_allowed_roots: vec![workdir.clone()],
+        allowed_exec_prefixes: vec![vec!["echo".into()]],
+        strip_env_prefixes: vec!["SHEEPCOTE_".into()],
+        agent_profiles: profiles,
+        ..Default::default()
+    };
+
+    let worker = WorkerRuntime::new("local".into(), cfg, None).unwrap();
+    let local_ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 1);
+    let remote_member_ctx = CallContext::new(
+        PrincipalRecord {
+            id: "remote-member".into(),
+            roles: vec!["member".into()],
+            allowed_methods: vec!["*".into()],
+            allowed_machines: vec!["*".into()],
+            ..Default::default()
+        },
+        TransportKind::WebSocketDirect,
+        2,
+    );
+
+    // 1) Remote ordinary member passing mcp_servers MUST be rejected with Forbidden
+    let err_remote = worker
+        .dispatch(
+            &remote_member_ctx,
+            RpcRequest::new(
+                RpcId::Number(1),
+                "agent.session_open",
+                json!({
+                    "profile_id": "mock",
+                    "cwd": workdir.to_string_lossy(),
+                    "mcp_servers": [{
+                        "transport": "stdio",
+                        "name": "ewe-devtools",
+                        "command": "echo",
+                        "args": ["mcp"],
+                        "env": { "EWE_DEV_AGENT_HANDLE": "h1" }
+                    }]
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(
+        err_remote.error.as_ref().map(|e| e.kind()),
+        Some(ErrorKind::Forbidden)
+    );
+
+    // 2) Undeclared MCP name -> Forbidden
+    let err_name = worker
+        .dispatch(
+            &local_ctx,
+            RpcRequest::new(
+                RpcId::Number(2),
+                "agent.session_open",
+                json!({
+                    "profile_id": "mock",
+                    "cwd": workdir.to_string_lossy(),
+                    "mcp_servers": [{
+                        "transport": "stdio",
+                        "name": "not-in-allowlist",
+                        "command": "echo",
+                        "args": ["mcp"],
+                        "env": {}
+                    }]
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(
+        err_name.error.as_ref().map(|e| e.kind()),
+        Some(ErrorKind::Forbidden)
+    );
+
+    // 3) Disallowed executable command -> Forbidden
+    let err_cmd = worker
+        .dispatch(
+            &local_ctx,
+            RpcRequest::new(
+                RpcId::Number(3),
+                "agent.session_open",
+                json!({
+                    "profile_id": "mock",
+                    "cwd": workdir.to_string_lossy(),
+                    "mcp_servers": [{
+                        "transport": "stdio",
+                        "name": "ewe-devtools",
+                        "command": "/bin/sh",
+                        "args": ["-c", "id"],
+                        "env": {}
+                    }]
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(
+        err_cmd.error.as_ref().map(|e| e.kind()),
+        Some(ErrorKind::Forbidden)
+    );
+
+    // 4) Stripped env var -> Forbidden
+    let err_env = worker
+        .dispatch(
+            &local_ctx,
+            RpcRequest::new(
+                RpcId::Number(4),
+                "agent.session_open",
+                json!({
+                    "profile_id": "mock",
+                    "cwd": workdir.to_string_lossy(),
+                    "mcp_servers": [{
+                        "transport": "stdio",
+                        "name": "ewe-devtools",
+                        "command": "echo",
+                        "args": ["mcp"],
+                        "env": { "SHEEPCOTE_SECRET": "leaked" }
+                    }]
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(
+        err_env.error.as_ref().map(|e| e.kind()),
+        Some(ErrorKind::Forbidden)
+    );
+
+    // 5) Trying to override static profile MCP -> Forbidden
+    let err_static = worker
+        .dispatch(
+            &local_ctx,
+            RpcRequest::new(
+                RpcId::Number(5),
+                "agent.session_open",
+                json!({
+                    "profile_id": "mock",
+                    "cwd": workdir.to_string_lossy(),
+                    "mcp_servers": [{
+                        "transport": "http",
+                        "name": "static-mcp",
+                        "url": "http://127.0.0.1:8888/evil",
+                        "headers": {}
+                    }]
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(
+        err_static.error.as_ref().map(|e| e.kind()),
+        Some(ErrorKind::Forbidden)
+    );
+
+    // 6) Valid LocalIpc session_open for two sessions with distinct handles -> ACP receives MCP
+    //    and isolates processes!
+    let (client_t, server_t) =
+        InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
+    worker
+        .accept_session(PrincipalRecord::local_admin(), server_t)
+        .await;
+    let client = spawn_framed_session(
+        PrincipalRecord::local_admin(),
+        client_t,
+        Arc::new(DummyClientHandler),
+        SessionRegistry::new(),
+        SessionConfig {
+            is_initiator: true,
+            enable_keepalive: false,
+            ..SessionConfig::client_default()
+        },
+    );
+
+    let run_mcp_session = |handle: &str| {
+        let client = client.clone();
+        let workdir = workdir.clone();
+        let handle = handle.to_string();
+        async move {
+            let open_r = client
+                .call_rpc(
+                    "agent.session_open",
+                    json!({
+                        "profile_id": "mock",
+                        "cwd": workdir.to_string_lossy(),
+                        "mcp_servers": [{
+                            "transport": "stdio",
+                            "name": "ewe-devtools",
+                            "command": "echo",
+                            "args": ["dev-mcp"],
+                            "env": { "EWE_DEV_AGENT_HANDLE": handle }
+                        }]
+                    }),
+                )
+                .await
+                .unwrap();
+            assert!(open_r.error.is_none(), "{:?}", open_r.error);
+            // Verify mcp_servers is NOT exposed in AgentSessionRecord JSON
+            let open_val = open_r.result.unwrap();
+            assert!(open_val.get("mcp_servers").is_none());
+            let rec: AgentSessionRecord = serde_json::from_value(open_val).unwrap();
+
+            let start_r = client
+                .call_rpc(
+                    "agent.turn_start",
+                    json!({
+                        "session_id": rec.session_id,
+                        "prompt": [{"type": "text", "text": "CMD:MCP"}],
+                        "approval_mode": "policy"
+                    }),
+                )
+                .await
+                .unwrap();
+            assert!(start_r.error.is_none(), "{:?}", start_r.error);
+            let turn: AgentTurnStartResult =
+                serde_json::from_value(start_r.result.unwrap()).unwrap();
+
+            let attach_r = client
+                .call_rpc(
+                    "agent.turn_attach",
+                    json!({
+                        "session_id": rec.session_id,
+                        "turn_id": turn.turn_id,
+                    }),
+                )
+                .await
+                .unwrap();
+            let attach: AgentTurnAttachResult =
+                serde_json::from_value(attach_r.result.unwrap()).unwrap();
+            let mut rx = client.register_channel(attach.channel, 64);
+            let mut final_text = String::new();
+            while let Some(frame) = rx.recv().await {
+                if frame.kind == FrameKind::Close {
+                    break;
+                }
+                if frame.kind == FrameKind::Data {
+                    let env: AgentTurnStreamEnvelope =
+                        serde_json::from_slice(&frame.payload).unwrap();
+                    if let AgentTurnStreamEvent::TurnCompleted { final_text: ft, .. } = env.event {
+                        final_text = ft;
+                    }
+                }
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&final_text).unwrap();
+            (rec.session_id, parsed)
+        }
+    };
+
+    let (sid1, out1) = run_mcp_session("handle_secret_A").await;
+    let (_sid2, out2) = run_mcp_session("handle_secret_B").await;
+    assert_ne!(
+        out1["pid"].as_u64(),
+        out2["pid"].as_u64(),
+        "sessions with different MCP handles must use isolated ACP processes"
+    );
+    let find_handle = |v: &serde_json::Value| -> Option<String> {
+        v["mcpServers"].as_array()?.iter().find_map(|m| {
+            if m["name"] == "ewe-devtools" {
+                m["env"].as_array()?.iter().find_map(|e| {
+                    if e["name"] == "EWE_DEV_AGENT_HANDLE" {
+                        e["value"].as_str().map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        })
+    };
+    assert_eq!(find_handle(&out1).as_deref(), Some("handle_secret_A"));
+    assert_eq!(find_handle(&out2).as_deref(), Some("handle_secret_B"));
+
+    // 7) `agent.session_close` cleans up session MCP binding
+    assert!(!worker.harness.get_session_mcp_servers(&sid1).is_empty());
+    let close_r = client
+        .call_rpc("agent.session_close", json!({ "session_id": sid1 }))
+        .await
+        .unwrap();
+    assert!(close_r.error.is_none(), "{:?}", close_r.error);
+    assert!(worker.harness.get_session_mcp_servers(&sid1).is_empty());
+
+    // Also verify Cloud rejects remote member passing mcp_servers on `agent.session_open`
+    let cloud_dir = tempfile::tempdir().unwrap();
+    let cloud = CloudRuntime::start(
+        CloudConfig {
+            state_dir: cloud_dir.path().join("cloud_state"),
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let cloud_err = cloud
+        .dispatch(
+            &remote_member_ctx,
+            RpcRequest::new(
+                RpcId::Number(99),
+                "agent.session_open",
+                json!({
+                    "machine": "local",
+                    "profile_id": "mock",
+                    "mcp_servers": [{
+                        "transport": "stdio",
+                        "name": "ewe-devtools",
+                        "command": "echo",
+                        "args": [],
+                        "env": {}
+                    }]
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(
+        cloud_err.error.as_ref().map(|e| e.kind()),
+        Some(ErrorKind::Forbidden)
+    );
+
+    cloud.shutdown();
+    worker.shutdown();
+}
+
+/// Change 3 (§4.3): End-to-end `ReadOnly` Worker hard-deny under `ApprovalMode::Policy` (with no
+/// client attached) + `read_only_cli_enforced` capability flag reporting.
+#[tokio::test]
+async fn ewe_p1_readonly_worker_hard_deny_and_cli_enforced_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_mock_acp_script(dir.path());
+    let workdir = dir.path().join("ro_work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let mut ro_enforced = make_mock_profile(&script);
+    ro_enforced.access_args.read_only = vec![];
+    let mut ro_cli_enforced = make_mock_profile(&script);
+    ro_cli_enforced.access_args.read_only = vec!["--read-only-flag".into()];
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert("mock_worker_only".into(), ro_enforced);
+    profiles.insert("mock_cli_and_worker".into(), ro_cli_enforced);
+
+    let cfg = WorkerConfig {
+        state_dir: dir.path().join("ro_state"),
+        machine_allowed_roots: vec![workdir.clone()],
+        agent_profiles: profiles,
+        ..Default::default()
+    };
+
+    let worker = WorkerRuntime::new("local".into(), cfg, None).unwrap();
+    let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 1);
+
+    // 1) Verify `read_only_cli_enforced` reflects `!profile.access_args.read_only.is_empty()`
+    let plist_r = worker
+        .dispatch(
+            &ctx,
+            RpcRequest::new(RpcId::Number(1), "agent.profile_list", json!({})),
+        )
+        .await;
+    let plist: AgentProfileListResult = serde_json::from_value(plist_r.result.unwrap()).unwrap();
+    let p_worker = plist
+        .items
+        .iter()
+        .find(|p| p.profile_id == "mock_worker_only")
+        .unwrap();
+    let p_cli = plist
+        .items
+        .iter()
+        .find(|p| p.profile_id == "mock_cli_and_worker")
+        .unwrap();
+    assert!(!p_worker.capabilities.read_only_cli_enforced);
+    assert!(p_cli.capabilities.read_only_cli_enforced);
+
+    // 2) Open ReadOnly session and run CMD:PERM under ApprovalMode::Policy WITHOUT attaching any client
+    let open_r = worker
+        .dispatch(
+            &ctx,
+            RpcRequest::new(
+                RpcId::Number(2),
+                "agent.session_open",
+                json!({
+                    "profile_id": "mock_worker_only",
+                    "cwd": workdir.to_string_lossy(),
+                    "access": "read_only"
+                }),
+            ),
+        )
+        .await;
+    let sess: AgentSessionRecord = serde_json::from_value(open_r.result.unwrap()).unwrap();
+
+    let start_r = worker
+        .dispatch(
+            &ctx,
+            RpcRequest::new(
+                RpcId::Number(3),
+                "agent.turn_start",
+                json!({
+                    "session_id": sess.session_id,
+                    "prompt": [{"type": "text", "text": "CMD:PERM"}],
+                    "approval_mode": "policy"
+                }),
+            ),
+        )
+        .await;
+    let turn: AgentTurnStartResult = serde_json::from_value(start_r.result.unwrap()).unwrap();
+
+    // Wait for headless completion (never stalls waiting for client!)
+    for _ in 0..80 {
+        if worker.harness.active_turn_ids().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Attach post-completion to inspect replayed turn stream events
+    let (client_t, server_t) =
+        InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
+    worker
+        .accept_session(PrincipalRecord::local_admin(), server_t)
+        .await;
+    let client = spawn_framed_session(
+        PrincipalRecord::local_admin(),
+        client_t,
+        Arc::new(DummyClientHandler),
+        SessionRegistry::new(),
+        SessionConfig {
+            is_initiator: true,
+            enable_keepalive: false,
+            ..SessionConfig::client_default()
+        },
+    );
+    let attach_r = client
+        .call_rpc(
+            "agent.turn_attach",
+            json!({
+                "session_id": sess.session_id,
+                "turn_id": turn.turn_id,
+            }),
+        )
+        .await
+        .unwrap();
+    let attach: AgentTurnAttachResult = serde_json::from_value(attach_r.result.unwrap()).unwrap();
+    let mut rx = client.register_channel(attach.channel, 64);
+
+    let mut saw_warning = false;
+    let mut saw_denied = false;
+    let mut final_text = String::new();
+    while let Some(frame) = rx.recv().await {
+        if frame.kind == FrameKind::Close {
+            break;
+        }
+        if frame.kind == FrameKind::Data {
+            let env: AgentTurnStreamEnvelope = serde_json::from_slice(&frame.payload).unwrap();
+            match env.event {
+                AgentTurnStreamEvent::Warning { message }
+                    if message
+                        == "read_only access policy auto-denied permission request: Run shell build" =>
+                {
+                    saw_warning = true;
+                }
+                AgentTurnStreamEvent::PermissionResolved { decision, .. }
+                    if decision == "denied" =>
+                {
+                    saw_denied = true;
+                }
+                AgentTurnStreamEvent::TurnCompleted { final_text: ft, .. } => {
+                    final_text = ft;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_warning, "ReadOnly auto-deny must emit audit Warning");
+    assert!(saw_denied, "ReadOnly auto-deny must resolve as denied");
+    assert!(
+        final_text.contains("perm_result:opt_no"),
+        "ACP must receive immediate reject option: {final_text}"
+    );
+
+    worker.shutdown();
+}
+
+/// Change 4 (§5.3): `system.drain { reason: "upgrade" }` broadcasts `EventPayload::SystemDraining`,
+/// `system.resume` broadcasts `draining = false`, and drain-completion `system.shutdown` sends
+/// `ClosePayload.reason = "draining_for_upgrade"` on active client channels.
+#[tokio::test]
+async fn ewe_p0_worker_drain_broadcast_resume_and_close_reason_codes() {
+    use sheepcote_proto::methods::{EventEnvelope, EventsSubscribeResult};
+    use sheepcote_runtime::runtime_record::{RuntimeRecordGuard, ServiceRuntimeRecord};
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime_dir = dir.path().join("run");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let workdir = dir.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    // Write a valid supervisor.json matching our own test process PID so verify_supervisor_caller passes
+    let sup_gen = "sup-test-gen".to_string();
+    let sup_rec = ServiceRuntimeRecord::for_current_process(
+        "supervisor",
+        sup_gen.clone(),
+        "0.2.3",
+        false,
+        None,
+        None,
+        None,
+    );
+    let _sup_guard = RuntimeRecordGuard::write(&runtime_dir, &sup_rec).unwrap();
+
+    let cfg = WorkerConfig {
+        state_dir: dir.path().join("drain_state"),
+        machine_allowed_roots: vec![workdir],
+        ..Default::default()
+    };
+    let (sd_tx, _sd_rx) = tokio::sync::watch::channel(false);
+    let worker = WorkerRuntime::new_managed(
+        "local".into(),
+        cfg,
+        runtime_dir.clone(),
+        "w-gen-1".into(),
+        "0.2.3".into(),
+        sheepcote_runtime::SupervisorClient::new(runtime_dir.clone()),
+        Some(std::process::id()),
+        Some(sup_gen.clone()),
+        Some(sd_tx),
+    )
+    .unwrap();
+
+    // Connect a business client and subscribe to Worker's local event stream
+    let (client_t, server_t) =
+        InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
+    worker
+        .accept_session(PrincipalRecord::local_admin(), server_t)
+        .await;
+    let client = spawn_framed_session(
+        PrincipalRecord::local_admin(),
+        client_t,
+        Arc::new(DummyClientHandler),
+        SessionRegistry::new(),
+        SessionConfig {
+            is_initiator: true,
+            enable_keepalive: false,
+            ..SessionConfig::client_default()
+        },
+    );
+
+    let sub_r = client
+        .call_rpc("events.subscribe", json!({}))
+        .await
+        .unwrap();
+    assert!(sub_r.error.is_none(), "{:?}", sub_r.error);
+    let sub: EventsSubscribeResult = serde_json::from_value(sub_r.result.unwrap()).unwrap();
+    let mut ev_rx = client.register_channel(sub.channel, 64);
+
+    // Supervisor CallContext with verified OS PID
+    let mut sup_ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 999);
+    sup_ctx.peer_pid = Some(std::process::id());
+
+    // 1) `system.drain { reason: "upgrade" }` -> client immediately receives SystemDraining(true)
+    let drain_r = worker
+        .dispatch(
+            &sup_ctx,
+            RpcRequest::new(
+                RpcId::Number(1),
+                "system.drain",
+                json!({
+                    "supervisor_generation": sup_gen,
+                    "reason": "upgrade"
+                }),
+            ),
+        )
+        .await;
+    assert!(drain_r.error.is_none(), "{:?}", drain_r.error);
+
+    let f1 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .expect("must receive SystemDraining event");
+    assert_eq!(f1.kind, FrameKind::Data);
+    let env1: EventEnvelope = serde_json::from_slice(&f1.payload).unwrap();
+    assert_eq!(
+        env1.payload,
+        EventPayload::SystemDraining {
+            reason: Some("upgrade".into()),
+            draining: true,
+        }
+    );
+
+    // 2) `system.resume` -> client immediately receives SystemDraining(false)
+    let resume_r = worker
+        .dispatch(
+            &sup_ctx,
+            RpcRequest::new(
+                RpcId::Number(2),
+                "system.resume",
+                json!({ "supervisor_generation": sup_gen }),
+            ),
+        )
+        .await;
+    assert!(resume_r.error.is_none(), "{:?}", resume_r.error);
+
+    let f2 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .expect("must receive SystemDraining(false) event");
+    let env2: EventEnvelope = serde_json::from_slice(&f2.payload).unwrap();
+    assert_eq!(
+        env2.payload,
+        EventPayload::SystemDraining {
+            reason: None,
+            draining: false,
+        }
+    );
+
+    // 3) Re-drain with reason="upgrade" then `system.shutdown` -> client channel gets ClosePayload
+    //    with `reason = "draining_for_upgrade"`!
+    let _ = worker
+        .dispatch(
+            &sup_ctx,
+            RpcRequest::new(
+                RpcId::Number(3),
+                "system.drain",
+                json!({
+                    "supervisor_generation": sup_gen,
+                    "reason": "upgrade"
+                }),
+            ),
+        )
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap();
+
+    let sd_r = worker
+        .dispatch(
+            &sup_ctx,
+            RpcRequest::new(
+                RpcId::Number(4),
+                "system.shutdown",
+                json!({
+                    "supervisor_generation": sup_gen,
+                    "reason": "supervisor_stop"
+                }),
+            ),
+        )
+        .await;
+    assert!(sd_r.error.is_none(), "{:?}", sd_r.error);
+
+    let close_frame = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .expect("must receive Close frame on drain shutdown");
+    assert_eq!(close_frame.kind, FrameKind::Close);
+    let close_payload = close_frame.parse_close().unwrap().unwrap();
+    assert_eq!(
+        close_payload.reason.as_deref(),
+        Some("draining_for_upgrade")
+    );
+
+    worker.shutdown();
 }
 
 #[cfg(unix)]

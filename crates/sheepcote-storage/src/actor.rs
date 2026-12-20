@@ -6,7 +6,8 @@ use anyhow::{Context, Result};
 use redb::{Database, ReadableTable, ReadableTableMetadata, Table};
 use serde::{Deserialize, Serialize};
 use sheepcote_proto::methods::{
-    AgentSessionRecord, AgentSessionState, InboxMessage, InboxState, PrincipalRecord, StoreRef,
+    AgentSessionRecord, AgentSessionState, AgentTurnState, InboxMessage, InboxState,
+    PrincipalRecord, StoreRef,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -168,6 +169,15 @@ pub enum StorageCommand {
         machine_id: String,
         native_session_id: Option<String>,
         resolved_cwd: Option<String>,
+        updated_at_ms: u64,
+    },
+    UpdateAgentSessionLastTurn {
+        session_id: String,
+        machine_id: String,
+        last_turn_id: String,
+        last_turn_state: AgentTurnState,
+        last_turn_seq: Option<u64>,
+        last_turn_interrupted: bool,
         updated_at_ms: u64,
     },
     CloseAgentSession {
@@ -1479,10 +1489,13 @@ fn execute_single_in_tx(
             caller_principal_id,
             caller_is_admin,
         } => {
-            // Never persist transient in-memory turn overlay fields into redb.
+            // Never persist transient in-memory turn overlay fields into redb on initial upsert.
             record.active_turn_id = None;
             record.active_turn_state = None;
             record.last_turn_id = None;
+            record.last_turn_state = None;
+            record.last_turn_seq = None;
+            record.last_turn_interrupted = false;
             // Phase 1: ownership check if session already exists
             {
                 let table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
@@ -1558,7 +1571,52 @@ fn execute_single_in_tx(
             rec.updated_at_ms = updated_at_ms;
             rec.active_turn_id = None;
             rec.active_turn_state = None;
-            rec.last_turn_id = None;
+
+            let bytes = serde_json::to_vec(&rec).map_err(map_json)?;
+            let mut table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
+            table
+                .insert(session_id.as_str(), bytes.as_slice())
+                .map_err(map_redb)?;
+            CommandResult::AgentSession(rec)
+        }
+
+        StorageCommand::UpdateAgentSessionLastTurn {
+            session_id,
+            machine_id,
+            last_turn_id,
+            last_turn_state,
+            last_turn_seq,
+            last_turn_interrupted,
+            updated_at_ms,
+        } => {
+            let mut rec: AgentSessionRecord = {
+                let table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
+                let Some(v) = table.get(session_id.as_str()).map_err(map_redb)? else {
+                    return Err(RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        format!("agent session `{session_id}` not found"),
+                    ));
+                };
+                serde_json::from_slice(v.value()).map_err(map_json)?
+            };
+            if rec.machine_id != machine_id {
+                return Err(RpcError::from_kind(
+                    ErrorKind::Forbidden,
+                    format!(
+                        "machine `{machine_id}` cannot update session `{session_id}` belonging to `{}`",
+                        rec.machine_id
+                    ),
+                ));
+            }
+            rec.active_turn_id = None;
+            rec.active_turn_state = None;
+            rec.last_turn_id = Some(last_turn_id);
+            rec.last_turn_state = Some(last_turn_state);
+            if last_turn_seq.is_some() {
+                rec.last_turn_seq = last_turn_seq;
+            }
+            rec.last_turn_interrupted = last_turn_interrupted;
+            rec.updated_at_ms = updated_at_ms;
 
             let bytes = serde_json::to_vec(&rec).map_err(map_json)?;
             let mut table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
@@ -1595,7 +1653,6 @@ fn execute_single_in_tx(
                 rec.updated_at_ms = updated_at_ms;
                 rec.active_turn_id = None;
                 rec.active_turn_state = None;
-                rec.last_turn_id = None;
                 let bytes = serde_json::to_vec(&rec).map_err(map_json)?;
                 let mut table = tx.open_table(AGENT_SESSIONS).map_err(map_redb)?;
                 table

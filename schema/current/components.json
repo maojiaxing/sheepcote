@@ -201,6 +201,11 @@
     "AgentHarnessCapabilities": {
       "description": "Capabilities reported by a Harness backend / ACP agent.",
       "properties": {
+        "read_only_cli_enforced": {
+          "default": false,
+          "description": "True when the profile configures non-empty `access_args.read_only` CLI flags in addition to Worker-side permission enforcement.",
+          "type": "boolean"
+        },
         "supports_fork": {
           "default": false,
           "type": "boolean"
@@ -955,6 +960,13 @@
             }
           ]
         },
+        "mcp_servers": {
+          "description": "Optional session-scoped MCP servers supplied by a trusted local caller (or authorized Cloud control plane). Strictly validated on the Worker (R6: name allowlist, `validate_exec`, env filtering) and kept in memory only (never persisted to `AgentSessionRecord`).",
+          "items": {
+            "$ref": "#/schemas/McpServerSpec"
+          },
+          "type": "array"
+        },
         "model": {
           "type": [
             "string",
@@ -1040,6 +1052,28 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "last_turn_interrupted": {
+          "default": false,
+          "type": "boolean"
+        },
+        "last_turn_seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_turn_state": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/AgentTurnState"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "machine_id": {
@@ -1352,6 +1386,69 @@
           "type": "string"
         }
       ]
+    },
+    "AgentTurnGetParams": {
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "turn_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "turn_id"
+      ],
+      "type": "object"
+    },
+    "AgentTurnGetResult": {
+      "properties": {
+        "earliest_buffered_seq": {
+          "description": "Earliest event `seq` currently retained in the in-memory ring buffer; `None` when the buffer has been evicted, no events have been buffered yet, or the Worker restarted.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "evicted": {
+          "description": "True when the in-memory turn event stream is no longer replayable.",
+          "type": "boolean"
+        },
+        "has_pending_permission": {
+          "type": "boolean"
+        },
+        "interrupted": {
+          "description": "True when the turn did not reach a normal terminal state (e.g. interrupted by a Worker restart); callers must treat side effects as unknown.",
+          "type": "boolean"
+        },
+        "last_seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/schemas/AgentTurnState"
+        },
+        "turn_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "evicted",
+        "has_pending_permission",
+        "interrupted",
+        "last_seq",
+        "session_id",
+        "state",
+        "turn_id"
+      ],
+      "type": "object"
     },
     "AgentTurnPhase": {
       "enum": [
@@ -2865,6 +2962,14 @@
               ],
               "type": "string"
             },
+            "last_seq": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "machine_id": {
               "type": "string"
             },
@@ -3094,6 +3199,30 @@
             "dropped_count",
             "kind",
             "new_epoch_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "draining": {
+              "type": "boolean"
+            },
+            "kind": {
+              "enum": [
+                "system_draining"
+              ],
+              "type": "string"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "draining",
+            "kind"
           ],
           "type": "object"
         }
@@ -4610,6 +4739,105 @@
         }
       },
       "type": "object"
+    },
+    "McpServerSpec": {
+      "description": "Named MCP server specification stored in Cloud `store` (`system:mcp/<name>`) or Worker profile config.",
+      "oneOf": [
+        {
+          "properties": {
+            "args": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "command": {
+              "type": "string"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "name": {
+              "type": "string"
+            },
+            "transport": {
+              "enum": [
+                "stdio"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "command",
+            "name",
+            "transport"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "name": {
+              "type": "string"
+            },
+            "transport": {
+              "enum": [
+                "http"
+              ],
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "transport",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "name": {
+              "type": "string"
+            },
+            "transport": {
+              "enum": [
+                "sse"
+              ],
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "transport",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "NamespaceAccess": {
       "description": "Namespace access level for `store.*`.",
@@ -6347,6 +6575,14 @@
                 "agent_turn_state_changed"
               ],
               "type": "string"
+            },
+            "last_seq": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "session_id": {
               "type": "string"

@@ -263,6 +263,7 @@ struct LogState {
     max_bytes: usize,
     max_entries: usize,
     finished: bool,
+    cleared: bool,
 }
 
 /// Callback invoked when `TurnEventLog` byte size changes (for global Worker budget tracking).
@@ -290,6 +291,7 @@ impl TurnEventLog {
                 max_bytes: max_bytes.max(64 * 1024),
                 max_entries: max_entries.max(32),
                 finished: false,
+                cleared: false,
             }),
             notify: Notify::new(),
             on_bytes_delta,
@@ -302,6 +304,22 @@ impl TurnEventLog {
 
     pub fn latest_seq(&self) -> u64 {
         self.state.lock().unwrap().next_seq.saturating_sub(1)
+    }
+
+    /// Returns `(last_seq, earliest_buffered_seq)` where `earliest_buffered_seq` is `None`
+    /// when the ring buffer currently holds no events (empty or evicted).
+    pub fn bounds(&self) -> (u64, Option<u64>) {
+        let st = self.state.lock().unwrap();
+        let last_seq = st.next_seq.saturating_sub(1);
+        let earliest = st.entries.front().map(|e| e.envelope.seq);
+        (last_seq, earliest)
+    }
+
+    /// Returns true if the ring buffer has been explicitly evicted (`clear()`) or all previously
+    /// emitted events have been dropped.
+    pub fn is_evicted(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.cleared || (st.next_seq > 1 && st.entries.is_empty())
     }
 
     pub fn is_finished(&self) -> bool {
@@ -411,6 +429,7 @@ impl TurnEventLog {
             st.entries.clear();
             st.used_bytes = 0;
             st.earliest_seq = st.next_seq;
+            st.cleared = true;
             freed
         };
         if freed > 0 {
@@ -626,5 +645,26 @@ mod tests {
             }
             _ => panic!("expected TurnCompleted"),
         }
+    }
+
+    #[test]
+    fn event_log_bounds_and_eviction_tracking() {
+        let log = TurnEventLog::new(64 * 1024, 64, None);
+        assert_eq!(log.bounds(), (0, None));
+        assert!(!log.is_evicted());
+
+        log.push(AgentTurnStreamEvent::TextDelta {
+            text: "hello".into(),
+        });
+        log.push(AgentTurnStreamEvent::TextDelta {
+            text: " world".into(),
+        });
+        assert_eq!(log.bounds(), (2, Some(1)));
+        assert!(!log.is_evicted());
+
+        let freed = log.clear();
+        assert!(freed > 0);
+        assert_eq!(log.bounds(), (2, None));
+        assert!(log.is_evicted());
     }
 }

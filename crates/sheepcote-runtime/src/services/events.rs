@@ -477,6 +477,7 @@ impl EventBus {
                 turn_id,
                 state,
                 stop_reason,
+                last_seq,
             } => {
                 agents.apply_turn_state_changed(
                     &machine_id,
@@ -484,6 +485,7 @@ impl EventBus {
                     turn_id,
                     state,
                     stop_reason,
+                    last_seq,
                     trace_id,
                 );
             }
