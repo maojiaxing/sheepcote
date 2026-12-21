@@ -867,6 +867,12 @@
             "null"
           ]
         },
+        "parent_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "profile_id": {
           "type": [
             "string",
@@ -979,8 +985,32 @@
             "null"
           ]
         },
+        "parent_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_tool_call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_turn_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "profile_id": {
           "type": "string"
+        },
+        "role_label": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1100,8 +1130,32 @@
             "null"
           ]
         },
+        "parent_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_tool_call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_turn_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "profile_id": {
           "type": "string"
+        },
+        "role_label": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "session_id": {
           "type": "string"
@@ -1701,6 +1755,12 @@
         "event": {
           "$ref": "#/schemas/AgentTurnStreamEvent"
         },
+        "scope_tool_call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "seq": {
           "format": "uint64",
           "minimum": 0.0,
@@ -1921,6 +1981,41 @@
           "required": [
             "status",
             "title",
+            "tool_call_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Links a parent `tool_call_id` to a first-class Sheepcote child `session_id`.",
+          "properties": {
+            "child_session_id": {
+              "type": "string"
+            },
+            "child_turn_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "role_label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tool_call_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "subagent_linked"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "child_session_id",
             "tool_call_id",
             "type"
           ],
@@ -2929,10 +3024,28 @@
                 "null"
               ]
             },
+            "parent_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "parent_tool_call_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "profile_id": {
               "type": "string"
             },
             "resolved_cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "role_label": {
               "type": [
                 "string",
                 "null"
@@ -2972,6 +3085,12 @@
             },
             "machine_id": {
               "type": "string"
+            },
+            "parent_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "session_id": {
               "type": "string"

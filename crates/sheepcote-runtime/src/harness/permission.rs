@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 pub const DEFAULT_PERMISSION_TIMEOUT_MS: u64 = 120_000;
 
 struct PendingEntry {
+    scope_tool_call_id: Option<String>,
     prompt_event: AgentTurnStreamEvent,
     options: Vec<AgentPermissionOption>,
     tx: oneshot::Sender<ClientPermissionResolution>,
@@ -45,6 +46,7 @@ impl PendingPermissionRegistry {
     pub fn register(
         &self,
         request_id: String,
+        scope_tool_call_id: Option<String>,
         prompt_event: AgentTurnStreamEvent,
         options: Vec<AgentPermissionOption>,
     ) -> oneshot::Receiver<ClientPermissionResolution> {
@@ -52,6 +54,7 @@ impl PendingPermissionRegistry {
         self.pending.lock().unwrap().insert(
             request_id,
             PendingEntry {
+                scope_tool_call_id,
                 prompt_event,
                 options,
                 tx,
@@ -64,14 +67,14 @@ impl PendingPermissionRegistry {
         self.pending.lock().unwrap().remove(request_id);
     }
 
-    /// Returns clones of all currently unresolved `PermissionRequested` events
+    /// Returns clones of all currently unresolved `(scope_tool_call_id, PermissionRequested)` events
     /// (used to re-push pending prompts to a newly attached takeover subscriber).
-    pub fn pending_events(&self) -> Vec<AgentTurnStreamEvent> {
+    pub fn pending_events(&self) -> Vec<(Option<String>, AgentTurnStreamEvent)> {
         self.pending
             .lock()
             .unwrap()
             .values()
-            .map(|e| e.prompt_event.clone())
+            .map(|e| (e.scope_tool_call_id.clone(), e.prompt_event.clone()))
             .collect()
     }
 
@@ -324,23 +327,29 @@ impl PermissionBroker for CompositePermissionBroker {
         };
 
         // Always emit `permission_requested` to TurnEventLog for full auditability/replay.
-        self.sink.emit(req_event.clone()).await;
+        self.sink
+            .emit_scoped(prompt.scope_tool_call_id.clone(), req_event.clone())
+            .await;
 
         // Layer 1: SandboxGuardBroker (unconditional path ceiling + ReadOnly hard-deny).
         // Never enters `pending_permissions`, never waits for a client, and is never bypassed by `Policy`.
         if let Some((reason, is_readonly_denial)) = self.check_sandbox_guard(&prompt) {
             if is_readonly_denial {
                 self.sink
-                    .emit(AgentTurnStreamEvent::Warning {
-                        message: format!(
-                            "read_only access policy auto-denied permission request: {}",
-                            prompt.title
-                        ),
-                    })
+                    .emit_scoped(
+                        prompt.scope_tool_call_id.clone(),
+                        AgentTurnStreamEvent::Warning {
+                            message: format!(
+                                "read_only access policy auto-denied permission request: {}",
+                                prompt.title
+                            ),
+                        },
+                    )
                     .await;
             }
             let decision = self.reject_decision(&prompt, "sandbox_guard", reason);
-            self.emit_resolved(&prompt.request_id, &decision).await;
+            self.emit_resolved(&prompt.request_id, prompt.scope_tool_call_id.clone(), &decision)
+                .await;
             return decision;
         }
 
@@ -361,7 +370,8 @@ impl PermissionBroker for CompositePermissionBroker {
             }
         };
 
-        self.emit_resolved(&prompt.request_id, &decision).await;
+        self.emit_resolved(&prompt.request_id, prompt.scope_tool_call_id.clone(), &decision)
+            .await;
         decision
     }
 }
@@ -373,9 +383,12 @@ impl CompositePermissionBroker {
         req_event: AgentTurnStreamEvent,
         cancel: CancellationToken,
     ) -> PermissionDecision {
-        let rx =
-            self.pending
-                .register(prompt.request_id.clone(), req_event, prompt.options.clone());
+        let rx = self.pending.register(
+            prompt.request_id.clone(),
+            prompt.scope_tool_call_id.clone(),
+            req_event,
+            prompt.options.clone(),
+        );
         if let Some(ref cb) = self.on_state_change {
             cb(true);
         }
@@ -421,7 +434,12 @@ impl CompositePermissionBroker {
         decision
     }
 
-    async fn emit_resolved(&self, request_id: &str, decision: &PermissionDecision) {
+    async fn emit_resolved(
+        &self,
+        request_id: &str,
+        scope_tool_call_id: Option<String>,
+        decision: &PermissionDecision,
+    ) {
         let (dec_str, decided_by, option_id) = match decision {
             PermissionDecision::Selected {
                 option_id,
@@ -437,12 +455,15 @@ impl CompositePermissionBroker {
             }
         };
         self.sink
-            .emit(AgentTurnStreamEvent::PermissionResolved {
-                request_id: request_id.to_string(),
-                decision: dec_str,
-                decided_by,
-                option_id,
-            })
+            .emit_scoped(
+                scope_tool_call_id,
+                AgentTurnStreamEvent::PermissionResolved {
+                    request_id: request_id.to_string(),
+                    decision: dec_str,
+                    decided_by,
+                    option_id,
+                },
+            )
             .await;
     }
 }
@@ -509,6 +530,7 @@ mod tests {
                 PermissionPrompt {
                     request_id: "r1".into(),
                     tool_call_id: Some("tc1".into()),
+                    scope_tool_call_id: None,
                     title: "Read /etc/passwd".into(),
                     kind: Some("read".into()),
                     locations: vec![AgentToolCallLocation {
@@ -540,6 +562,7 @@ mod tests {
                 PermissionPrompt {
                     request_id: "r2".into(),
                     tool_call_id: Some("tc2".into()),
+                    scope_tool_call_id: None,
                     title: "Edit file".into(),
                     kind: Some("edit".into()),
                     locations: vec![AgentToolCallLocation {
@@ -590,6 +613,7 @@ mod tests {
                 PermissionPrompt {
                     request_id: "r_read".into(),
                     tool_call_id: None,
+                    scope_tool_call_id: None,
                     title: "Read hello.rs".into(),
                     kind: Some("read".into()),
                     locations: vec![AgentToolCallLocation {
@@ -635,6 +659,7 @@ mod tests {
                 PermissionPrompt {
                     request_id: "r_empty".into(),
                     tool_call_id: None,
+                    scope_tool_call_id: None,
                     title: "Read unknown path".into(),
                     kind: Some("read".into()),
                     locations: vec![],
@@ -701,6 +726,7 @@ mod tests {
                     PermissionPrompt {
                         request_id: format!("ro_deny_{i}"),
                         tool_call_id: Some(format!("tc_{i}")),
+                        scope_tool_call_id: None,
                         title: title.clone(),
                         kind: kind.map(str::to_string),
                         locations: vec![AgentToolCallLocation {
@@ -739,6 +765,7 @@ mod tests {
                     PermissionPrompt {
                         request_id: format!("ro_allow_{i}"),
                         tool_call_id: None,
+                        scope_tool_call_id: None,
                         title: format!("RO op {kind}"),
                         kind: Some(kind.to_string()),
                         locations: vec![AgentToolCallLocation {
@@ -769,6 +796,7 @@ mod tests {
                 PermissionPrompt {
                     request_id: "ws_edit".into(),
                     tool_call_id: None,
+                    scope_tool_call_id: None,
                     title: "Edit file".into(),
                     kind: Some("edit".into()),
                     locations: vec![AgentToolCallLocation {

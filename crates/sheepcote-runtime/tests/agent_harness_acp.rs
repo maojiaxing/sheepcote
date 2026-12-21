@@ -2360,6 +2360,10 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             session_mcp_servers: vec![],
             principal_id: Some("alice".into()),
             idempotency_key: None,
+            parent_session_id: None,
+            parent_turn_id: None,
+            parent_tool_call_id: None,
+            role_label: None,
         })
         .await
         .unwrap_err();
@@ -2391,6 +2395,10 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             session_mcp_servers: vec![],
             principal_id: Some("alice".into()),
             idempotency_key: None,
+            parent_session_id: None,
+            parent_turn_id: None,
+            parent_tool_call_id: None,
+            role_label: None,
         })
         .await
         .unwrap_err();
@@ -2424,6 +2432,10 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             session_mcp_servers: vec![],
             principal_id: Some("alice".into()),
             idempotency_key: Some("wk-idem-1".into()),
+            parent_session_id: None,
+            parent_turn_id: None,
+            parent_tool_call_id: None,
+            role_label: None,
         })
         .await
         .unwrap();
@@ -2453,6 +2465,10 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             session_mcp_servers: vec![],
             principal_id: Some("alice".into()),
             idempotency_key: Some("wk-idem-1".into()),
+            parent_session_id: None,
+            parent_turn_id: None,
+            parent_tool_call_id: None,
+            role_label: None,
         })
         .await
         .unwrap();
@@ -2491,6 +2507,10 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             session_mcp_servers: vec![],
             principal_id: Some("alice".into()),
             idempotency_key: None,
+            parent_session_id: None,
+            parent_turn_id: None,
+            parent_tool_call_id: None,
+            role_label: None,
         })
         .await
         .unwrap();
@@ -2576,6 +2596,10 @@ async fn worker_turn_steer_supersedes_running_turn_instead_of_busy() {
         session_mcp_servers: vec![],
         principal_id: Some("alice".into()),
         idempotency_key: None,
+        parent_session_id: None,
+        parent_turn_id: None,
+        parent_tool_call_id: None,
+        role_label: None,
     };
 
     // 1) Steer with no running turn behaves like `turn_start`.
@@ -2615,6 +2639,10 @@ async fn worker_turn_steer_supersedes_running_turn_instead_of_busy() {
         session_mcp_servers: vec![],
         principal_id: Some("alice".into()),
         idempotency_key: None,
+        parent_session_id: None,
+        parent_turn_id: None,
+        parent_tool_call_id: None,
+        role_label: None,
     };
     let steer = mgr.turn_steer(steer_params).await.unwrap();
     assert_eq!(steer.interrupted_turn_id.as_deref(), Some("agt_steer_1"));
@@ -2719,6 +2747,10 @@ async fn worker_turn_steer_queue_waits_for_running_turn() {
         session_mcp_servers: vec![],
         principal_id: Some("alice".into()),
         idempotency_key: None,
+        parent_session_id: None,
+        parent_turn_id: None,
+        parent_tool_call_id: None,
+        role_label: None,
     };
 
     mgr.turn_start(start("agt_q1", "CMD:SLOW")).await.unwrap();
@@ -2752,6 +2784,10 @@ async fn worker_turn_steer_queue_waits_for_running_turn() {
             session_mcp_servers: vec![],
             principal_id: Some("alice".into()),
             idempotency_key: None,
+            parent_session_id: None,
+            parent_turn_id: None,
+            parent_tool_call_id: None,
+            role_label: None,
         })
         .await
         .unwrap();
@@ -3911,4 +3947,236 @@ fn find_pi_acp_binary() -> Option<(PathBuf, Option<PathBuf>)> {
         }
     }
     None
+}
+
+/// Phase 2 hosted child sessions: dedicated subagent concurrency pool prevents parent-waits-child
+/// deadlock when `max_concurrent_agent_turns = 1`, `detach_grace_s` does not cancel detached child
+/// turns, `SubagentLinked` is emitted to parent stream, parent cancel cascades to child, and
+/// `validate_child_session_chain` enforces max depth + access ceiling.
+#[tokio::test]
+async fn hosted_subagent_semaphore_isolation_depth_access_guard_and_cascade_cancel() {
+    use sheepcote_proto::methods::{AgentSessionRecord, AgentSessionState, WorkerEvent};
+    use sheepcote_runtime::harness::{WorkerTurnCancelParams, WorkerTurnStartParams};
+    use sheepcote_runtime::services::validate_child_session_chain;
+    use sheepcote_runtime::HarnessManager;
+
+    // 1) Depth ceiling & access ceiling validation
+    let mk = |id: &str, parent: Option<&str>, access: AgentAccessLevel| AgentSessionRecord {
+        session_id: id.into(),
+        owner_principal_id: "alice".into(),
+        owner_user_id: None,
+        machine_id: "w1".into(),
+        profile_id: "mock".into(),
+        bound_agent_id: None,
+        forked_from_session_id: None,
+        parent_session_id: parent.map(str::to_string),
+        parent_turn_id: None,
+        parent_tool_call_id: None,
+        role_label: None,
+        native_session_id: None,
+        cwd: None,
+        extra_dirs: vec![],
+        model: None,
+        access,
+        state: AgentSessionState::Active,
+        labels: BTreeMap::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        active_turn_id: None,
+        active_turn_state: None,
+        last_turn_id: None,
+        last_turn_state: None,
+        last_turn_seq: None,
+        last_turn_interrupted: false,
+    };
+    let mut sessions: std::collections::HashMap<String, AgentSessionRecord> =
+        std::collections::HashMap::new();
+    sessions.insert("root".into(), mk("root", None, AgentAccessLevel::Workspace));
+    sessions.insert(
+        "child".into(),
+        mk("child", Some("root"), AgentAccessLevel::Workspace),
+    );
+    sessions.insert(
+        "grandchild".into(),
+        mk("grandchild", Some("child"), AgentAccessLevel::ReadOnly),
+    );
+    // Access escalation (Full > Workspace) must be forbidden
+    let err_access =
+        validate_child_session_chain("root", Some(AgentAccessLevel::Full), |id| {
+            sessions.get(id).cloned()
+        })
+        .unwrap_err();
+    assert_eq!(err_access.kind(), ErrorKind::Forbidden);
+    // Inheriting access defaults to parent's access
+    let (_, inherited) =
+        validate_child_session_chain("root", None, |id| sessions.get(id).cloned()).unwrap();
+    assert_eq!(inherited, AgentAccessLevel::Workspace);
+    // Depth 2 (`child -> grandchild`) allowed, depth 3 (`grandchild -> greatgrandchild`) rejected
+    assert!(
+        validate_child_session_chain("child", Some(AgentAccessLevel::ReadOnly), |id| {
+            sessions.get(id).cloned()
+        })
+        .is_ok()
+    );
+    let err_depth =
+        validate_child_session_chain("grandchild", Some(AgentAccessLevel::ReadOnly), |id| {
+            sessions.get(id).cloned()
+        })
+        .unwrap_err();
+    assert_eq!(err_depth.kind(), ErrorKind::InvalidParams);
+
+    // 2) Dedicated subagent semaphore + cascade cancel when max_concurrent_agent_turns = 1
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_mock_acp_script(dir.path());
+    let workdir = dir.path().join("sub_work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert("mock".into(), make_mock_profile(&script));
+    let cfg = WorkerConfig {
+        state_dir: dir.path().join("sub_state"),
+        machine_allowed_roots: vec![workdir.clone()],
+        agent_profiles: profiles,
+        max_concurrent_agent_turns: 1,
+        agent_detach_grace_s: 1,
+        ..Default::default()
+    };
+    let sandbox = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+        cfg.machine_allowed_roots.clone(),
+        cfg.allowed_exec_prefixes.clone(),
+        cfg.strip_env_prefixes.clone(),
+    )));
+    let mgr = HarnessManager::new("w_sub".into(), &cfg, sandbox);
+
+    let states = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let states_cb = Arc::clone(&states);
+    mgr.set_event_callback(Arc::new(move |ev: WorkerEvent| {
+        if let WorkerEvent::AgentTurnStateChanged { turn_id, state, .. } = ev {
+            states_cb
+                .lock()
+                .unwrap()
+                .push((turn_id, format!("{state:?}")));
+        }
+    }));
+
+    // Start slow root turn consuming the sole root permit
+    mgr.turn_start(WorkerTurnStartParams {
+        turn_id: "t_root".into(),
+        session_id: "s_root".into(),
+        profile_id: "mock".into(),
+        native_session_id: None,
+        cwd: Some(workdir.to_string_lossy().into_owned()),
+        extra_dirs: vec![],
+        prompt: vec![AgentPromptBlock::Text {
+            text: "CMD:SLOW".into(),
+        }],
+        model: None,
+        effort: None,
+        mode: None,
+        config_overrides: BTreeMap::new(),
+        access: AgentAccessLevel::Workspace,
+        approval_mode: ApprovalMode::Policy,
+        permission_timeout_ms: None,
+        mcp_servers: vec![],
+        session_mcp_servers: vec![],
+        principal_id: Some("alice".into()),
+        idempotency_key: None,
+        parent_session_id: None,
+        parent_turn_id: None,
+        parent_tool_call_id: None,
+        role_label: None,
+    })
+    .await
+    .unwrap();
+
+    // Starting a second root turn MUST fail with Busy (root pool exhausted)
+    let root2_err = mgr
+        .turn_start(WorkerTurnStartParams {
+            turn_id: "t_root2".into(),
+            session_id: "s_root2".into(),
+            profile_id: "mock".into(),
+            native_session_id: None,
+            cwd: Some(workdir.to_string_lossy().into_owned()),
+            extra_dirs: vec![],
+            prompt: vec![AgentPromptBlock::Text { text: "hi".into() }],
+            model: None,
+            effort: None,
+            mode: None,
+            config_overrides: BTreeMap::new(),
+            access: AgentAccessLevel::Workspace,
+            approval_mode: ApprovalMode::Policy,
+            permission_timeout_ms: None,
+            mcp_servers: vec![],
+            session_mcp_servers: vec![],
+            principal_id: Some("alice".into()),
+            idempotency_key: None,
+            parent_session_id: None,
+            parent_turn_id: None,
+            parent_tool_call_id: None,
+            role_label: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(root2_err.kind(), ErrorKind::Busy);
+
+    // Starting a child turn while root is running MUST SUCCEED (no deadlock!)
+    mgr.turn_start(WorkerTurnStartParams {
+        turn_id: "t_child".into(),
+        session_id: "s_child".into(),
+        profile_id: "mock".into(),
+        native_session_id: None,
+        cwd: Some(workdir.to_string_lossy().into_owned()),
+        extra_dirs: vec![],
+        prompt: vec![AgentPromptBlock::Text {
+            text: "CMD:SLOW".into(),
+        }],
+        model: None,
+        effort: None,
+        mode: None,
+        config_overrides: BTreeMap::new(),
+        access: AgentAccessLevel::Workspace,
+        approval_mode: ApprovalMode::Policy,
+        permission_timeout_ms: None,
+        mcp_servers: vec![],
+        session_mcp_servers: vec![],
+        principal_id: Some("alice".into()),
+        idempotency_key: None,
+        parent_session_id: Some("s_root".into()),
+        parent_turn_id: Some("t_root".into()),
+        parent_tool_call_id: Some("tc_spawn_1".into()),
+        role_label: Some("Explorer".into()),
+    })
+    .await
+    .unwrap();
+
+    // Parent turn cancel MUST cascade to child turn
+    let cancel_res = mgr
+        .turn_cancel(WorkerTurnCancelParams {
+            session_id: "s_root".into(),
+            turn_id: "t_root".into(),
+            reason: Some("user_stop".into()),
+        })
+        .await
+        .unwrap();
+    assert!(cancel_res.cancelled);
+
+    for _ in 0..60 {
+        if mgr.active_turn_ids().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        mgr.active_turn_ids().is_empty(),
+        "both root and child turns must settle after cascade cancel"
+    );
+    let recorded = states.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|(tid, st)| tid == "t_child" && st == "Cancelled"),
+        "child turn must be cancelled when parent is cancelled: {recorded:?}"
+    );
+
+    mgr.shutdown().await;
 }

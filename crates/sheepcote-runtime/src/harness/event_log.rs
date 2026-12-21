@@ -238,6 +238,7 @@ fn is_critical_event(ev: &AgentTurnStreamEvent) -> bool {
     matches!(
         ev,
         AgentTurnStreamEvent::SessionBound { .. }
+            | AgentTurnStreamEvent::SubagentLinked { .. }
             | AgentTurnStreamEvent::PermissionRequested { .. }
             | AgentTurnStreamEvent::PermissionResolved { .. }
             | AgentTurnStreamEvent::TurnCompleted { .. }
@@ -329,14 +330,20 @@ impl TurnEventLog {
     /// Appends an event (applying `48 KiB` budget slicing/truncation, coalescing, and bounded eviction).
     /// Pure in-memory, never blocks on network I/O.
     pub fn push(&self, event: AgentTurnStreamEvent) {
+        self.push_scoped(None, event);
+    }
+
+    /// Appends an event optionally attributed to an embedded subagent `scope_tool_call_id`.
+    pub fn push_scoped(&self, scope_tool_call_id: Option<String>, event: AgentTurnStreamEvent) {
         let prepared = prepare_events_for_stream(event);
+        let scope_bytes = scope_tool_call_id.as_ref().map_or(0, |s| s.len() + 24);
         let total_delta: isize = {
             let mut st = self.state.lock().unwrap();
             let before_bytes = st.used_bytes;
 
             for ev in prepared {
                 let ts = now_unix_ms();
-                let approx = estimate_event_bytes(&ev);
+                let approx = estimate_event_bytes(&ev).saturating_add(scope_bytes);
 
                 // Under buffer pressure (> 75% bytes or > 75% entries), coalesce adjacent text/thought deltas at tail.
                 let under_pressure = st.used_bytes.saturating_add(approx) > (st.max_bytes * 3) / 4
@@ -344,30 +351,33 @@ impl TurnEventLog {
 
                 if under_pressure {
                     if let Some(last) = st.entries.back_mut() {
-                        match (&mut last.envelope.event, &ev) {
-                            (
-                                AgentTurnStreamEvent::TextDelta { text: prev },
-                                AgentTurnStreamEvent::TextDelta { text: next },
-                            ) if prev.len() + next.len() <= MAX_DELTA_CHUNK_BYTES => {
-                                prev.push_str(next);
-                                last.envelope.timestamp_ms = ts;
-                                let added = next.len();
-                                last.approx_bytes = last.approx_bytes.saturating_add(added);
-                                st.used_bytes = st.used_bytes.saturating_add(added);
-                                continue;
+                        // Never coalesce across parent/subagent scopes.
+                        if last.envelope.scope_tool_call_id == scope_tool_call_id {
+                            match (&mut last.envelope.event, &ev) {
+                                (
+                                    AgentTurnStreamEvent::TextDelta { text: prev },
+                                    AgentTurnStreamEvent::TextDelta { text: next },
+                                ) if prev.len() + next.len() <= MAX_DELTA_CHUNK_BYTES => {
+                                    prev.push_str(next);
+                                    last.envelope.timestamp_ms = ts;
+                                    let added = next.len();
+                                    last.approx_bytes = last.approx_bytes.saturating_add(added);
+                                    st.used_bytes = st.used_bytes.saturating_add(added);
+                                    continue;
+                                }
+                                (
+                                    AgentTurnStreamEvent::ThoughtDelta { text: prev },
+                                    AgentTurnStreamEvent::ThoughtDelta { text: next },
+                                ) if prev.len() + next.len() <= MAX_DELTA_CHUNK_BYTES => {
+                                    prev.push_str(next);
+                                    last.envelope.timestamp_ms = ts;
+                                    let added = next.len();
+                                    last.approx_bytes = last.approx_bytes.saturating_add(added);
+                                    st.used_bytes = st.used_bytes.saturating_add(added);
+                                    continue;
+                                }
+                                _ => {}
                             }
-                            (
-                                AgentTurnStreamEvent::ThoughtDelta { text: prev },
-                                AgentTurnStreamEvent::ThoughtDelta { text: next },
-                            ) if prev.len() + next.len() <= MAX_DELTA_CHUNK_BYTES => {
-                                prev.push_str(next);
-                                last.envelope.timestamp_ms = ts;
-                                let added = next.len();
-                                last.approx_bytes = last.approx_bytes.saturating_add(added);
-                                st.used_bytes = st.used_bytes.saturating_add(added);
-                                continue;
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -379,6 +389,7 @@ impl TurnEventLog {
                     envelope: AgentTurnStreamEnvelope {
                         seq,
                         timestamp_ms: ts,
+                        scope_tool_call_id: scope_tool_call_id.clone(),
                         event: ev,
                     },
                     approx_bytes: approx,
@@ -505,6 +516,10 @@ impl TurnEventLogSink {
 impl TurnEventSink for TurnEventLogSink {
     async fn emit(&self, event: AgentTurnStreamEvent) {
         self.log.push(event);
+    }
+
+    async fn emit_scoped(&self, scope_tool_call_id: Option<String>, event: AgentTurnStreamEvent) {
+        self.log.push_scoped(scope_tool_call_id, event);
     }
 
     fn on_session_bound(&self, native_session_id: &str) {
@@ -666,5 +681,56 @@ mod tests {
         assert!(freed > 0);
         assert_eq!(log.bounds(), (2, None));
         assert!(log.is_evicted());
+    }
+
+    #[test]
+    fn event_log_never_coalesces_deltas_across_different_scopes() {
+        let log = TurnEventLog::new(64 * 1024, 32, None);
+        // Fill past 75% of max_entries (24+) to enter pressure/coalescing mode
+        for i in 0..25 {
+            log.push(AgentTurnStreamEvent::Warning {
+                message: format!("fill-{i}"),
+            });
+        }
+        log.push_scoped(
+            None,
+            AgentTurnStreamEvent::TextDelta {
+                text: "parent-".into(),
+            },
+        );
+        log.push_scoped(
+            Some("tc_a".into()),
+            AgentTurnStreamEvent::TextDelta { text: "a1-".into() },
+        );
+        log.push_scoped(
+            Some("tc_a".into()),
+            AgentTurnStreamEvent::TextDelta { text: "a2".into() },
+        );
+        log.push_scoped(
+            Some("tc_b".into()),
+            AgentTurnStreamEvent::TextDelta { text: "b1".into() },
+        );
+
+        let (_, events, _) = log.read_after(25);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].scope_tool_call_id, None);
+        assert_eq!(
+            events[0].event,
+            AgentTurnStreamEvent::TextDelta {
+                text: "parent-".into()
+            }
+        );
+        assert_eq!(events[1].scope_tool_call_id.as_deref(), Some("tc_a"));
+        assert_eq!(
+            events[1].event,
+            AgentTurnStreamEvent::TextDelta {
+                text: "a1-a2".into()
+            }
+        );
+        assert_eq!(events[2].scope_tool_call_id.as_deref(), Some("tc_b"));
+        assert_eq!(
+            events[2].event,
+            AgentTurnStreamEvent::TextDelta { text: "b1".into() }
+        );
     }
 }

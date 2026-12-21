@@ -17,8 +17,75 @@ pub mod system;
 pub mod terminal;
 
 use base64::Engine;
-use std::collections::{HashMap, VecDeque};
+use sheepcote_proto::methods::{AgentAccessLevel, AgentSessionRecord, AgentSessionState};
+use sheepcote_proto::rpc::{ErrorKind, RpcError};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
+
+/// Maximum parent-child subagent nesting depth (`root -> child -> grandchild`).
+pub const MAX_SUBAGENT_DEPTH: usize = 2;
+
+pub fn access_level_rank(access: AgentAccessLevel) -> u8 {
+    match access {
+        AgentAccessLevel::ReadOnly => 0,
+        AgentAccessLevel::Workspace => 1,
+        AgentAccessLevel::Full => 2,
+    }
+}
+
+/// Validates a child session's parent chain (existence, active state, nesting depth, and access ceiling).
+pub fn validate_child_session_chain<F>(
+    parent_session_id: &str,
+    requested_access: Option<AgentAccessLevel>,
+    lookup: F,
+) -> Result<(AgentSessionRecord, AgentAccessLevel), RpcError>
+where
+    F: Fn(&str) -> Option<AgentSessionRecord>,
+{
+    let parent = lookup(parent_session_id).ok_or_else(|| {
+        RpcError::from_kind(
+            ErrorKind::NotFound,
+            format!("parent_session_id `{parent_session_id}` not found"),
+        )
+    })?;
+    if parent.state != AgentSessionState::Active {
+        return Err(RpcError::from_kind(
+            ErrorKind::Conflict,
+            format!("parent session `{parent_session_id}` is closed"),
+        ));
+    }
+    let mut depth: usize = 1;
+    let mut cur = parent.parent_session_id.clone();
+    let mut seen = HashSet::new();
+    seen.insert(parent.session_id.clone());
+    while let Some(pid) = cur {
+        if !seen.insert(pid.clone()) {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                "parent_session_id chain contains a cycle",
+            ));
+        }
+        depth += 1;
+        if depth > MAX_SUBAGENT_DEPTH {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                format!("max subagent nesting depth ({MAX_SUBAGENT_DEPTH}) exceeded"),
+            ));
+        }
+        cur = lookup(&pid).and_then(|r| r.parent_session_id);
+    }
+    let effective_access = requested_access.unwrap_or(parent.access);
+    if access_level_rank(effective_access) > access_level_rank(parent.access) {
+        return Err(RpcError::from_kind(
+            ErrorKind::Forbidden,
+            format!(
+                "child session access `{effective_access:?}` exceeds parent session access `{:?}`",
+                parent.access
+            ),
+        ));
+    }
+    Ok((parent, effective_access))
+}
 
 /// Shared 60-second sliding-window rate limiter used by Cloud RPC and Inbox services.
 #[derive(Default)]

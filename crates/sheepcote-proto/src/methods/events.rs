@@ -142,6 +142,12 @@ pub enum EventPayload {
         profile_id: String,
         state: AgentSessionState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         native_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolved_cwd: Option<String>,
@@ -151,6 +157,8 @@ pub enum EventPayload {
         session_id: String,
         turn_id: String,
         state: AgentTurnState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

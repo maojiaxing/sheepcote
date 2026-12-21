@@ -120,6 +120,11 @@ pub struct TurnOutcome {
 pub trait TurnEventSink: Send + Sync {
     async fn emit(&self, event: AgentTurnStreamEvent);
 
+    /// Emits an event optionally scoped to an embedded subagent `tool_call_id`.
+    async fn emit_scoped(&self, _scope_tool_call_id: Option<String>, event: AgentTurnStreamEvent) {
+        self.emit(event).await;
+    }
+
     /// Optional callback triggered immediately when a backend binds a `native_session_id`
     /// (allows `HarnessManager` to emit `WorkerEvent::AgentSessionUpdated` before turn completion).
     fn on_session_bound(&self, _native_session_id: &str) {}
@@ -130,6 +135,7 @@ pub trait TurnEventSink: Send + Sync {
 pub struct PermissionPrompt {
     pub request_id: String,
     pub tool_call_id: Option<String>,
+    pub scope_tool_call_id: Option<String>,
     pub title: String,
     pub kind: Option<String>,
     pub locations: Vec<AgentToolCallLocation>,
@@ -336,6 +342,14 @@ pub struct WorkerTurnSteerParams {
     pub principal_id: Option<String>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_label: Option<String>,
 }
 
 impl WorkerTurnSteerParams {
@@ -361,6 +375,10 @@ impl WorkerTurnSteerParams {
             session_mcp_servers: self.session_mcp_servers,
             principal_id: self.principal_id,
             idempotency_key: None,
+            parent_session_id: self.parent_session_id,
+            parent_turn_id: self.parent_turn_id,
+            parent_tool_call_id: self.parent_tool_call_id,
+            role_label: self.role_label,
         }
     }
 }
@@ -404,6 +422,14 @@ pub struct WorkerTurnStartParams {
     pub principal_id: Option<String>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

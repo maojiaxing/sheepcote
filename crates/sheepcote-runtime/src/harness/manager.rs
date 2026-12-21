@@ -53,6 +53,7 @@ struct ActiveAttachSlot {
 struct ManagedTurn {
     turn_id: String,
     session_id: String,
+    parent_session_id: Option<String>,
     state: Mutex<AgentTurnState>,
     log: Arc<TurnEventLog>,
     pending_perms: Arc<PendingPermissionRegistry>,
@@ -143,6 +144,9 @@ struct ManagerInner {
     /// Retired harnesses kept only until shutdown/drop so we can force-kill if needed.
     retired_harnesses: Mutex<Vec<Arc<AcpHarness>>>,
     concurrency_sem: RwLock<Arc<Semaphore>>,
+    /// Dedicated concurrency pool for child subagent turns so a waiting parent turn never deadlocks
+    /// waiting on root-turn permits.
+    subagent_concurrency_sem: RwLock<Arc<Semaphore>>,
     session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     turns: Mutex<HashMap<String, Arc<ManagedTurn>>>,
     /// FIFO prompts accepted by `agent.turn_steer` with `delivery = queue`, drained when the
@@ -175,6 +179,7 @@ impl HarnessManager {
         let limits = RuntimeLimits::from_config(cfg);
         let profiles = build_profile_map(&cfg.agent_profiles, &limits);
         let sem = Arc::new(Semaphore::new(cfg.max_concurrent_agent_turns.max(1)));
+        let subagent_sem = Arc::new(Semaphore::new(cfg.max_concurrent_agent_turns.max(1)));
 
         let manager = Self {
             inner: Arc::new(ManagerInner {
@@ -185,6 +190,7 @@ impl HarnessManager {
                 discovered: RwLock::new(None),
                 retired_harnesses: Mutex::new(Vec::new()),
                 concurrency_sem: RwLock::new(sem),
+                subagent_concurrency_sem: RwLock::new(subagent_sem),
                 session_locks: Mutex::new(HashMap::new()),
                 turns: Mutex::new(HashMap::new()),
                 steer_queue: Mutex::new(HashMap::new()),
@@ -309,6 +315,8 @@ impl HarnessManager {
         };
         *self.inner.limits.write().unwrap() = new_limits;
         *self.inner.concurrency_sem.write().unwrap() =
+            Arc::new(Semaphore::new(new_cfg.max_concurrent_agent_turns.max(1)));
+        *self.inner.subagent_concurrency_sem.write().unwrap() =
             Arc::new(Semaphore::new(new_cfg.max_concurrent_agent_turns.max(1)));
 
         if !old_harnesses.is_empty() {
@@ -841,11 +849,19 @@ impl HarnessManager {
             .with_retry_after(500)
         })?;
 
-        let sem = Arc::clone(&self.inner.concurrency_sem.read().unwrap());
+        let sem = if params.parent_session_id.is_some() {
+            Arc::clone(&self.inner.subagent_concurrency_sem.read().unwrap())
+        } else {
+            Arc::clone(&self.inner.concurrency_sem.read().unwrap())
+        };
         let sem_permit = sem.try_acquire_owned().map_err(|_| {
             RpcError::from_kind(
                 ErrorKind::Busy,
-                "worker max_concurrent_agent_turns limit reached",
+                if params.parent_session_id.is_some() {
+                    "worker max_concurrent_subagent_turns limit reached"
+                } else {
+                    "worker max_concurrent_agent_turns limit reached"
+                },
             )
             .with_retry_after(500)
         })?;
@@ -867,6 +883,7 @@ impl HarnessManager {
         let turn = Arc::new(ManagedTurn {
             turn_id: params.turn_id.clone(),
             session_id: params.session_id.clone(),
+            parent_session_id: params.parent_session_id.clone(),
             state: Mutex::new(AgentTurnState::Running),
             log: Arc::clone(&log),
             pending_perms: Arc::clone(&pending_perms),
@@ -883,6 +900,21 @@ impl HarnessManager {
             .lock()
             .unwrap()
             .insert(params.turn_id.clone(), Arc::clone(&turn));
+
+        // Notify the parent's active turn stream so clients immediately bind ToolStep -> child session.
+        if let (Some(parent_sid), Some(parent_tc_id)) = (
+            params.parent_session_id.as_deref(),
+            params.parent_tool_call_id.as_deref(),
+        ) {
+            self.emit_subagent_linked(
+                parent_sid,
+                params.parent_turn_id.as_deref(),
+                parent_tc_id.to_string(),
+                params.session_id.clone(),
+                Some(params.turn_id.clone()),
+                params.role_label.clone(),
+            );
+        }
 
         let start_result = AgentTurnStartResult {
             turn_id: params.turn_id.clone(),
@@ -998,14 +1030,17 @@ impl HarnessManager {
                             break;
                         }
                         _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                            if let Some(grace) = detach_grace {
-                                let has_attach = watchdog_turn.active_attach.lock().unwrap().is_some();
-                                let detached_since = *watchdog_turn.last_detached_at.lock().unwrap();
-                                if !has_attach {
-                                    if let Some(since) = detached_since {
-                                        if since.elapsed() >= grace {
-                                            watchdog_cancel.cancel();
-                                            break;
+                            // Hosted child turns use lazy attach, so never cancel them for being detached.
+                            if watchdog_turn.parent_session_id.is_none() {
+                                if let Some(grace) = detach_grace {
+                                    let has_attach = watchdog_turn.active_attach.lock().unwrap().is_some();
+                                    let detached_since = *watchdog_turn.last_detached_at.lock().unwrap();
+                                    if !has_attach {
+                                        if let Some(since) = detached_since {
+                                            if since.elapsed() >= grace {
+                                                watchdog_cancel.cancel();
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -1275,6 +1310,7 @@ impl HarnessManager {
                         let env = AgentTurnStreamEnvelope {
                             seq: 0,
                             timestamp_ms: now_unix_ms(),
+                            scope_tool_call_id: None,
                             event: AgentTurnStreamEvent::EventsTruncated { dropped_before_seq },
                         };
                         if !send_envelope_with_stall_timeout(&sess, ch, &env, stall_timeout).await {
@@ -1308,7 +1344,9 @@ impl HarnessManager {
                 // already passed its original log entry, re-push it so the new client can answer!
                 if !sent_pending_repush {
                     sent_pending_repush = true;
-                    for pending_ev in turn_clone.pending_perms.pending_events() {
+                    for (scope_tool_call_id, pending_ev) in
+                        turn_clone.pending_perms.pending_events()
+                    {
                         if let AgentTurnStreamEvent::PermissionRequested {
                             ref request_id, ..
                         } = pending_ev
@@ -1317,6 +1355,7 @@ impl HarnessManager {
                                 let env = AgentTurnStreamEnvelope {
                                     seq: cursor,
                                     timestamp_ms: now_unix_ms(),
+                                    scope_tool_call_id,
                                     event: pending_ev,
                                 };
                                 if !send_envelope_with_stall_timeout(&sess, ch, &env, stall_timeout)
@@ -1402,19 +1441,69 @@ impl HarnessManager {
         })
     }
 
-    /// Cancels an active turn (`agent._worker_turn_cancel`, idempotent).
+    /// Emits `AgentTurnStreamEvent::SubagentLinked` into the parent session's active turn log.
+    pub fn emit_subagent_linked(
+        &self,
+        parent_session_id: &str,
+        parent_turn_id: Option<&str>,
+        tool_call_id: String,
+        child_session_id: String,
+        child_turn_id: Option<String>,
+        role_label: Option<String>,
+    ) {
+        let target = {
+            let map = self.inner.turns.lock().unwrap();
+            parent_turn_id
+                .and_then(|tid| map.get(tid))
+                .filter(|t| t.session_id == parent_session_id && !t.current_state().is_terminal())
+                .cloned()
+                .or_else(|| {
+                    map.values()
+                        .find(|t| {
+                            t.session_id == parent_session_id && !t.current_state().is_terminal()
+                        })
+                        .cloned()
+                })
+        };
+        if let Some(parent_turn) = target {
+            parent_turn.log.push(AgentTurnStreamEvent::SubagentLinked {
+                tool_call_id,
+                child_session_id,
+                child_turn_id,
+                role_label,
+            });
+        }
+    }
+
+    /// Cancels an active turn (`agent._worker_turn_cancel`, idempotent) and cascades cancellation
+    /// to any active child subagent turns spawned under `params.session_id`.
     pub async fn turn_cancel(
         &self,
         params: WorkerTurnCancelParams,
     ) -> Result<AgentTurnCancelResult, RpcError> {
-        let turn = self
-            .inner
-            .turns
-            .lock()
-            .unwrap()
-            .get(&params.turn_id)
-            .cloned();
-        let Some(t) = turn else {
+        let (target_turn, descendants) = {
+            let map = self.inner.turns.lock().unwrap();
+            let target = map.get(&params.turn_id).cloned();
+            let mut visited_sessions = vec![params.session_id.clone()];
+            let mut idx = 0;
+            let mut children = Vec::new();
+            while idx < visited_sessions.len() {
+                let pid = visited_sessions[idx].clone();
+                idx += 1;
+                for candidate in map.values() {
+                    if candidate.parent_session_id.as_deref() == Some(pid.as_str())
+                        && !candidate.current_state().is_terminal()
+                    {
+                        children.push(Arc::clone(candidate));
+                        if !visited_sessions.contains(&candidate.session_id) {
+                            visited_sessions.push(candidate.session_id.clone());
+                        }
+                    }
+                }
+            }
+            (target, children)
+        };
+        let Some(t) = target_turn else {
             return Ok(AgentTurnCancelResult { cancelled: false });
         };
         if t.session_id != params.session_id {
@@ -1430,6 +1519,9 @@ impl HarnessManager {
             return Ok(AgentTurnCancelResult { cancelled: false });
         }
         t.cancel.cancel();
+        for child in descendants {
+            child.cancel.cancel();
+        }
         Ok(AgentTurnCancelResult { cancelled: true })
     }
 

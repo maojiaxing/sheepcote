@@ -385,6 +385,14 @@ pub struct AgentSessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -432,6 +440,14 @@ pub struct AgentSessionOpenParams {
     pub bound_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_label: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
     /// Optional session-scoped MCP servers supplied by a trusted local caller (or authorized Cloud
@@ -454,6 +470,8 @@ pub struct AgentSessionListParams {
     pub profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<AgentSessionState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -758,6 +776,15 @@ pub enum AgentTurnStreamEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         original_bytes: Option<u64>,
     },
+    /// Links a parent `tool_call_id` to a first-class Sheepcote child `session_id`.
+    SubagentLinked {
+        tool_call_id: String,
+        child_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_label: Option<String>,
+    },
     /// Replaces the accumulated turn text when an ACP message corrects streamed deltas.
     TextReplaced {
         text: String,
@@ -876,6 +903,8 @@ pub enum AgentTurnStreamEvent {
 pub struct AgentTurnStreamEnvelope {
     pub seq: u64,
     pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_tool_call_id: Option<String>,
     pub event: AgentTurnStreamEvent,
 }
 

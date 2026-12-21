@@ -376,10 +376,13 @@ pub fn parse_permission_request(request_id: String, params: &Value) -> Permissio
         })
         .unwrap_or_default();
 
+    let scope_tool_call_id = extract_parent_tool_call_id(params, tool_call);
+
     if subject["type"] == "command" {
         return PermissionPrompt {
             request_id,
             tool_call_id: subject["toolCallId"].as_str().map(str::to_owned),
+            scope_tool_call_id,
             title: subject["command"]
                 .as_str()
                 .map(str::to_owned)
@@ -399,11 +402,64 @@ pub fn parse_permission_request(request_id: String, params: &Value) -> Permissio
     PermissionPrompt {
         request_id,
         tool_call_id,
+        scope_tool_call_id,
         title,
         kind,
         locations,
         options,
     }
+}
+
+fn non_empty_str<'a>(v: Option<&'a Value>) -> Option<&'a str> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_parent_tool_call_id_from_value(v: &Value) -> Option<String> {
+    const POINTERS: &[&str] = &[
+        "/parentToolCallId",
+        "/parentToolUseId",
+        "/parent_tool_call_id",
+        "/parent_tool_use_id",
+        "/_meta/parentToolCallId",
+        "/_meta/parentToolUseId",
+        "/_meta/parent_tool_call_id",
+        "/_meta/parent_tool_use_id",
+        "/_meta/claudeCode/parentToolUseId",
+        "/_meta/subagent/parentToolCallId",
+    ];
+    for ptr in POINTERS {
+        if let Some(id) = non_empty_str(v.pointer(ptr)) {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+fn extract_parent_tool_call_id(params: &Value, primary: Option<&Value>) -> Option<String> {
+    primary
+        .and_then(extract_parent_tool_call_id_from_value)
+        .or_else(|| extract_parent_tool_call_id_from_value(params))
+}
+
+fn extract_child_session_id(update: &Value) -> Option<String> {
+    const POINTERS: &[&str] = &[
+        "/_meta/childSessionId",
+        "/_meta/subagentSessionId",
+        "/_meta/agentSessionId",
+        "/_meta/sessionId",
+        "/_meta/subagent/sessionId",
+        "/rawOutput/childSessionId",
+        "/rawOutput/agentSessionId",
+        "/rawOutput/sessionId",
+    ];
+    for ptr in POINTERS {
+        if let Some(id) = non_empty_str(update.pointer(ptr)) {
+            return Some(id.to_string());
+        }
+    }
+    None
 }
 
 fn parse_locations(v: &Value) -> Vec<AgentToolCallLocation> {
@@ -505,6 +561,12 @@ pub struct AcpEventMapper {
     latest_usage: Option<AgentUsageInfo>,
     latest_available_commands: Option<Vec<AgentAvailableCommand>>,
     tool_calls: HashMap<String, TrackedToolCall>,
+    /// Maps embedded child `sessionId` -> parent `tool_call_id` so child session updates are routed
+    /// with `scope_tool_call_id` instead of being dropped or polluting parent output.
+    child_session_scopes: HashMap<String, String>,
+    scoped_messages: HashMap<String, Messages>,
+    scoped_thoughts: HashMap<String, Messages>,
+    scoped_tool_calls: HashMap<(String, String), TrackedToolCall>,
 }
 
 impl AcpEventMapper {
@@ -535,8 +597,24 @@ impl AcpEventMapper {
         self.latest_available_commands.clone()
     }
 
+    /// Resolves a bound embedded child `sessionId` to its parent `tool_call_id`, if known.
+    pub fn resolve_session_scope(&self, session_id: &str) -> Option<String> {
+        self.child_session_scopes.get(session_id).cloned()
+    }
+
     /// Maps an ACP `session/update` notification `params` into zero or more `AgentTurnStreamEvent`s.
     pub fn map_session_update(&mut self, params: &Value) -> Vec<AgentTurnStreamEvent> {
+        self.map_session_update_scoped(params)
+            .into_iter()
+            .map(|(_, ev)| ev)
+            .collect()
+    }
+
+    /// Maps an ACP `session/update` notification `params` into `(scope_tool_call_id, event)` pairs.
+    pub fn map_session_update_scoped(
+        &mut self,
+        params: &Value,
+    ) -> Vec<(Option<String>, AgentTurnStreamEvent)> {
         let Some(update) = params.get("update").and_then(Value::as_object) else {
             return Vec::new();
         };
@@ -544,15 +622,30 @@ impl AcpEventMapper {
             .get("sessionUpdate")
             .and_then(Value::as_str)
             .unwrap_or_default();
-
-        if let Some(id) = &self.session_id {
-            if params["sessionId"].as_str().is_some_and(|sid| sid != id) {
-                return vec![];
-            }
-        }
         let u = &params["update"];
+
+        let explicit_scope = extract_parent_tool_call_id(params, Some(u));
+        let scope = if let Some(parent_sid) = &self.session_id {
+            match non_empty_str(params.get("sessionId")) {
+                Some(sid) if sid != parent_sid => {
+                    if let Some(bound) = self.child_session_scopes.get(sid).cloned() {
+                        explicit_scope.or(Some(bound))
+                    } else if let Some(exp) = explicit_scope {
+                        self.child_session_scopes
+                            .insert(sid.to_string(), exp.clone());
+                        Some(exp)
+                    } else {
+                        return vec![];
+                    }
+                }
+                _ => explicit_scope,
+            }
+        } else {
+            explicit_scope
+        };
+
         let string = |key: &str| u[key].as_str().map(str::to_owned);
-        match kind {
+        let events = match kind {
             "state_update" if self.capturing_turn => {
                 let Some(state) = u["state"].as_str() else {
                     return vec![];
@@ -561,7 +654,9 @@ impl AcpEventMapper {
                 if state == "idle" {
                     let usage = parse_usage_update(update);
                     if has_any_usage(&usage) {
-                        self.merge_usage(&usage);
+                        if scope.is_none() {
+                            self.merge_usage(&usage);
+                        }
                         events.push(AgentTurnStreamEvent::UsageReported { usage });
                     }
                     if let Some(message) = u.pointer("/error/message").and_then(Value::as_str) {
@@ -647,30 +742,39 @@ impl AcpEventMapper {
                     return vec![];
                 }
                 let id = u["messageId"].as_str().unwrap_or_default();
-                if kind.starts_with("agent_thought") {
-                    return self.thoughts.update(id, text, replace, true);
-                }
-                // Suppress residual async startup banner from `pi-acp` (`_meta.piAcp.startupInfo`)
-                if !self.banner_suppressed && self.messages.parts.is_empty() {
-                    if let Some(ref banner) = self.startup_banner {
-                        if text.trim() == banner.trim()
-                            || (banner.len() >= 16 && text.contains(banner.trim()))
+                let is_thought = kind.starts_with("agent_thought");
+                if let Some(ref sc) = scope {
+                    let store = if is_thought {
+                        self.scoped_thoughts.entry(sc.clone()).or_default()
+                    } else {
+                        self.scoped_messages.entry(sc.clone()).or_default()
+                    };
+                    store.update(id, text, replace, is_thought)
+                } else if is_thought {
+                    self.thoughts.update(id, text, replace, true)
+                } else {
+                    // Suppress residual async startup banner from `pi-acp` (`_meta.piAcp.startupInfo`)
+                    if !self.banner_suppressed && self.messages.parts.is_empty() {
+                        if let Some(ref banner) = self.startup_banner {
+                            if text.trim() == banner.trim()
+                                || (banner.len() >= 16 && text.contains(banner.trim()))
+                            {
+                                self.banner_suppressed = true;
+                                return Vec::new();
+                            }
+                        }
+                        // Also check `_meta.piAcp.startupInfo` directly on the update object
+                        if update
+                            .get("_meta")
+                            .and_then(|m| m.pointer("/piAcp/startupInfo"))
+                            .is_some()
                         {
                             self.banner_suppressed = true;
                             return Vec::new();
                         }
                     }
-                    // Also check `_meta.piAcp.startupInfo` directly on the update object
-                    if update
-                        .get("_meta")
-                        .and_then(|m| m.pointer("/piAcp/startupInfo"))
-                        .is_some()
-                    {
-                        self.banner_suppressed = true;
-                        return Vec::new();
-                    }
+                    self.messages.update(id, text, replace, false)
                 }
-                self.messages.update(id, text, replace, false)
             }
             "tool_call_content_chunk" if self.capturing_turn => {
                 let Some(tool_call_id) = string("toolCallId") else {
@@ -697,14 +801,31 @@ impl AcpEventMapper {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
-                let entry = self
-                    .tool_calls
-                    .entry(tool_call_id.clone())
-                    .or_insert_with(|| TrackedToolCall {
-                        title: tool_call_id.clone(),
-                        status: "in_progress".to_string(),
-                        ..Default::default()
-                    });
+                if scope.is_none() {
+                    if let Some(child_sid) = extract_child_session_id(u) {
+                        if Some(child_sid.as_str()) != self.session_id.as_deref() {
+                            self.child_session_scopes
+                                .insert(child_sid, tool_call_id.clone());
+                        }
+                    }
+                }
+                let entry = if let Some(ref sc) = scope {
+                    self.scoped_tool_calls
+                        .entry((sc.clone(), tool_call_id.clone()))
+                        .or_insert_with(|| TrackedToolCall {
+                            title: tool_call_id.clone(),
+                            status: "in_progress".to_string(),
+                            ..Default::default()
+                        })
+                } else {
+                    self.tool_calls
+                        .entry(tool_call_id.clone())
+                        .or_insert_with(|| TrackedToolCall {
+                            title: tool_call_id.clone(),
+                            status: "in_progress".to_string(),
+                            ..Default::default()
+                        })
+                };
 
                 if let Some(k) = update.get("kind").and_then(Value::as_str) {
                     entry.kind = Some(k.to_string());
@@ -760,52 +881,58 @@ impl AcpEventMapper {
                 }
                 let plan = u.get("plan").unwrap_or(u);
                 if let Some(content) = plan["content"].as_str() {
-                    return vec![AgentTurnStreamEvent::PlanUpdated {
+                    vec![AgentTurnStreamEvent::PlanUpdated {
                         entries: vec![AgentPlanEntry {
                             content: content.into(),
                             priority: None,
                             status: "in_progress".into(),
                         }],
-                    }];
-                }
-                let entries = plan
-                    .get("entries")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|e| {
-                                let obj = e.as_object()?;
-                                let content =
-                                    obj.get("content").and_then(Value::as_str)?.to_string();
-                                let priority = obj
-                                    .get("priority")
-                                    .and_then(Value::as_str)
-                                    .map(ToString::to_string);
-                                let status = obj
-                                    .get("status")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("pending")
-                                    .to_string();
-                                Some(AgentPlanEntry {
-                                    content,
-                                    priority,
-                                    status,
+                    }]
+                } else {
+                    let entries = plan
+                        .get("entries")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|e| {
+                                    let obj = e.as_object()?;
+                                    let content =
+                                        obj.get("content").and_then(Value::as_str)?.to_string();
+                                    let priority = obj
+                                        .get("priority")
+                                        .and_then(Value::as_str)
+                                        .map(ToString::to_string);
+                                    let status = obj
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("pending")
+                                        .to_string();
+                                    Some(AgentPlanEntry {
+                                        content,
+                                        priority,
+                                        status,
+                                    })
                                 })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                vec![AgentTurnStreamEvent::PlanUpdated { entries }]
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    vec![AgentTurnStreamEvent::PlanUpdated { entries }]
+                }
             }
             "usage_update" => {
                 let usage = parse_usage_update(update);
                 if has_any_usage(&usage) {
-                    self.merge_usage(&usage);
-                    if self.capturing_turn {
-                        return vec![AgentTurnStreamEvent::UsageReported { usage }];
+                    if scope.is_none() {
+                        self.merge_usage(&usage);
                     }
+                    if self.capturing_turn {
+                        vec![AgentTurnStreamEvent::UsageReported { usage }]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
                 }
-                Vec::new()
             }
             "config_option_update" => {
                 let config_options: Vec<AgentConfigOption> = update
@@ -814,7 +941,9 @@ impl AcpEventMapper {
                     .map(|arr| arr.iter().filter_map(parse_config_option).collect())
                     .unwrap_or_default();
                 if self.capturing_turn && u["configOptions"].is_array() {
-                    self.latest_config = Some(config_options.clone());
+                    if scope.is_none() {
+                        self.latest_config = Some(config_options.clone());
+                    }
                     vec![AgentTurnStreamEvent::ConfigUpdated {
                         models: models_from_options(&config_options),
                         modes: modes_from_options(&config_options),
@@ -827,27 +956,34 @@ impl AcpEventMapper {
             "current_mode_update" => {
                 if self.capturing_turn {
                     if let Some(mode_id) = update.get("currentModeId").and_then(Value::as_str) {
-                        return vec![AgentTurnStreamEvent::ConfigUpdated {
+                        vec![AgentTurnStreamEvent::ConfigUpdated {
                             models: None,
                             modes: Some(AgentModeState {
                                 current_mode_id: mode_id.to_string(),
                                 available_modes: Vec::new(),
                             }),
                             config_options: Vec::new(),
-                        }];
+                        }]
+                    } else {
+                        Vec::new()
                     }
+                } else {
+                    Vec::new()
                 }
-                Vec::new()
             }
             "available_commands_update" => {
                 // Emitted right after `session/new|load` (before `capturing_turn` is enabled),
                 // so always forward it to clients rather than gating on `capturing_turn`.
                 let commands = parse_available_commands(update);
-                self.latest_available_commands = Some(commands.clone());
+                if scope.is_none() {
+                    self.latest_available_commands = Some(commands.clone());
+                }
                 vec![AgentTurnStreamEvent::AvailableCommandsUpdated { commands }]
             }
             _ => Vec::new(),
-        }
+        };
+
+        events.into_iter().map(|ev| (scope.clone(), ev)).collect()
     }
 
     fn merge_usage(&mut self, incoming: &AgentUsageInfo) {
@@ -1135,5 +1271,75 @@ mod tests {
             other => panic!("expected AvailableCommandsUpdated, got {other:?}"),
         }
         assert_eq!(mapper.latest_available_commands().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn scoped_subagent_updates_route_without_polluting_parent_text_or_usage() {
+        let mut mapper = AcpEventMapper::new(None);
+        mapper.session_id = Some("parent_s1".into());
+        mapper.start_turn_capture();
+
+        // Parent text and usage
+        let p_ev = mapper.map_session_update_scoped(&json!({
+            "sessionId": "parent_s1",
+            "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "parent-reply" } }
+        }));
+        assert_eq!(p_ev.len(), 1);
+        assert_eq!(p_ev[0].0, None);
+
+        // Parent launches subagent tool_call exposing child sessionId
+        let tc_ev = mapper.map_session_update_scoped(&json!({
+            "sessionId": "parent_s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_sub_1",
+                "kind": "task",
+                "title": "Explore repo",
+                "_meta": { "childSessionId": "child_s1" }
+            }
+        }));
+        assert_eq!(tc_ev.len(), 1);
+        assert_eq!(tc_ev[0].0, None);
+        assert_eq!(mapper.resolve_session_scope("child_s1").as_deref(), Some("tc_sub_1"));
+
+        // Child sessionId events route with scope_tool_call_id = Some("tc_sub_1")
+        let child_msg = mapper.map_session_update_scoped(&json!({
+            "sessionId": "child_s1",
+            "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "child-secret" } }
+        }));
+        assert_eq!(child_msg.len(), 1);
+        assert_eq!(child_msg[0].0.as_deref(), Some("tc_sub_1"));
+
+        let child_usage = mapper.map_session_update_scoped(&json!({
+            "sessionId": "child_s1",
+            "update": { "sessionUpdate": "usage_update", "inputTokens": 9999 }
+        }));
+        assert_eq!(child_usage.len(), 1);
+        assert_eq!(child_usage[0].0.as_deref(), Some("tc_sub_1"));
+
+        // Explicit _meta.parentToolUseId on same session also routes scoped
+        let child_tool = mapper.map_session_update_scoped(&json!({
+            "sessionId": "parent_s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_nested_read",
+                "kind": "read",
+                "title": "Read Cargo.toml",
+                "_meta": { "parentToolUseId": "tc_sub_1" }
+            }
+        }));
+        assert_eq!(child_tool.len(), 1);
+        assert_eq!(child_tool[0].0.as_deref(), Some("tc_sub_1"));
+
+        // Unrelated sessionId with no binding is still dropped
+        let stranger = mapper.map_session_update_scoped(&json!({
+            "sessionId": "other_session",
+            "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "drop-me" } }
+        }));
+        assert!(stranger.is_empty());
+
+        // Parent final_text and usage remain clean
+        assert_eq!(mapper.take_final_text(), "parent-reply");
+        assert!(mapper.latest_usage().is_none());
     }
 }

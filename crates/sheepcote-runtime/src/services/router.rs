@@ -336,6 +336,10 @@ fn worker_turn_steer_params(
         session_mcp_servers: Vec::new(),
         principal_id: Some(ctx.principal.id.clone()),
         idempotency_key: None,
+        parent_session_id: rec.parent_session_id.clone(),
+        parent_turn_id: rec.parent_turn_id.clone(),
+        parent_tool_call_id: rec.parent_tool_call_id.clone(),
+        role_label: rec.role_label.clone(),
     }
 }
 
@@ -2080,6 +2084,10 @@ impl CloudRuntime {
             profile_id: src.profile_id.clone(),
             bound_agent_id: src.bound_agent_id.clone(),
             forked_from_session_id: Some(src.session_id.clone()),
+            parent_session_id: None,
+            parent_turn_id: None,
+            parent_tool_call_id: None,
+            role_label: None,
             native_session_id: Some(fork_res.native_session_id),
             cwd: src.cwd.clone(),
             extra_dirs: src.extra_dirs.clone(),
@@ -2119,6 +2127,9 @@ impl CloudRuntime {
                         session_id: saved.session_id.clone(),
                         profile_id: saved.profile_id.clone(),
                         state: saved.state,
+                        parent_session_id: saved.parent_session_id.clone(),
+                        parent_tool_call_id: saved.parent_tool_call_id.clone(),
+                        role_label: saved.role_label.clone(),
                         native_session_id: saved.native_session_id.clone(),
                         resolved_cwd: saved.cwd.clone(),
                     },
@@ -2250,6 +2261,10 @@ impl CloudRuntime {
             session_mcp_servers: self.agents.get_session_mcp_servers(&sess_rec.session_id),
             principal_id: Some(ctx.principal.id.clone()),
             idempotency_key: idem_commit.as_ref().map(|i| i.key.clone()),
+            parent_session_id: sess_rec.parent_session_id.clone(),
+            parent_turn_id: sess_rec.parent_turn_id.clone(),
+            parent_tool_call_id: sess_rec.parent_tool_call_id.clone(),
+            role_label: sess_rec.role_label.clone(),
         };
 
         let worker_req = RpcRequest::new(
@@ -2453,6 +2468,8 @@ impl CloudRuntime {
             return RpcResponse::err(Some(req_id), e);
         }
 
+        let parent_sid_for_cascade = params.session_id.clone();
+        let cascade_reason = params.reason.clone();
         let worker_payload = WorkerTurnCancelParams {
             session_id: params.session_id,
             turn_id: params.turn_id,
@@ -2467,6 +2484,22 @@ impl CloudRuntime {
             .relay
             .forward_rpc(None, &sess_rec.machine_id, worker_req)
             .await;
+        // Best-effort cascade cancel for descendant child turns (including cross-machine children).
+        for (child_mid, child_sid, child_tid) in
+            self.agents.active_descendant_turns(&parent_sid_for_cascade)
+        {
+            let child_req = RpcRequest::new(
+                sheepcote_proto::rpc::RpcId::Number(0),
+                "agent._worker_turn_cancel",
+                serde_json::to_value(WorkerTurnCancelParams {
+                    session_id: child_sid,
+                    turn_id: child_tid,
+                    reason: cascade_reason.clone(),
+                })
+                .unwrap_or(Value::Null),
+            );
+            let _ = self.relay.forward_rpc(None, &child_mid, child_req).await;
+        }
         resp
     }
 
@@ -2545,6 +2578,10 @@ impl CloudRuntime {
             session_mcp_servers: self.agents.get_session_mcp_servers(&sess_rec.session_id),
             principal_id: Some(ctx.principal.id.clone()),
             idempotency_key: None,
+            parent_session_id: sess_rec.parent_session_id.clone(),
+            parent_turn_id: sess_rec.parent_turn_id.clone(),
+            parent_tool_call_id: sess_rec.parent_tool_call_id.clone(),
+            role_label: sess_rec.role_label.clone(),
         };
         let worker_req = RpcRequest::new(
             req_id.clone(),
@@ -3190,7 +3227,7 @@ impl WorkerRuntime {
                         native_session_id,
                         resolved_cwd,
                     } => {
-                        let profile_id = w
+                        let (profile_id, parent_session_id, parent_tool_call_id, role_label) = w
                             .local_sessions
                             .update(&session_id, |rec| {
                                 rec.native_session_id = Some(native_session_id.clone());
@@ -3198,7 +3235,12 @@ impl WorkerRuntime {
                                     rec.cwd = Some(cwd.clone());
                                 }
                                 rec.updated_at_ms = crate::harness::now_unix_ms();
-                                rec.profile_id.clone()
+                                (
+                                    rec.profile_id.clone(),
+                                    rec.parent_session_id.clone(),
+                                    rec.parent_tool_call_id.clone(),
+                                    rec.role_label.clone(),
+                                )
                             })
                             .unwrap_or_default();
                         EventPayload::AgentSessionChanged {
@@ -3206,6 +3248,9 @@ impl WorkerRuntime {
                             session_id,
                             profile_id,
                             state: AgentSessionState::Active,
+                            parent_session_id,
+                            parent_tool_call_id,
+                            role_label,
                             native_session_id: Some(native_session_id),
                             resolved_cwd,
                         }
@@ -3217,29 +3262,34 @@ impl WorkerRuntime {
                         stop_reason,
                         last_seq,
                     } => {
-                        w.local_sessions.update(&session_id, |rec| {
-                            rec.updated_at_ms = crate::harness::now_unix_ms();
-                            if state.is_terminal() {
-                                if rec.active_turn_id.as_deref() == Some(&turn_id) {
-                                    rec.active_turn_id = None;
-                                    rec.active_turn_state = None;
+                        let parent_session_id = w
+                            .local_sessions
+                            .update(&session_id, |rec| {
+                                rec.updated_at_ms = crate::harness::now_unix_ms();
+                                if state.is_terminal() {
+                                    if rec.active_turn_id.as_deref() == Some(&turn_id) {
+                                        rec.active_turn_id = None;
+                                        rec.active_turn_state = None;
+                                    }
+                                    rec.last_turn_id = Some(turn_id.clone());
+                                    rec.last_turn_state = Some(state);
+                                    if last_seq.is_some() {
+                                        rec.last_turn_seq = last_seq;
+                                    }
+                                    rec.last_turn_interrupted = false;
+                                } else {
+                                    rec.active_turn_id = Some(turn_id.clone());
+                                    rec.active_turn_state = Some(state);
                                 }
-                                rec.last_turn_id = Some(turn_id.clone());
-                                rec.last_turn_state = Some(state);
-                                if last_seq.is_some() {
-                                    rec.last_turn_seq = last_seq;
-                                }
-                                rec.last_turn_interrupted = false;
-                            } else {
-                                rec.active_turn_id = Some(turn_id.clone());
-                                rec.active_turn_state = Some(state);
-                            }
-                        });
+                                rec.parent_session_id.clone()
+                            })
+                            .flatten();
                         EventPayload::AgentTurnStateChanged {
                             machine_id: w.machine_id.clone(),
                             session_id,
                             turn_id,
                             state,
+                            parent_session_id,
                             stop_reason,
                             last_seq,
                         }
@@ -4127,6 +4177,35 @@ impl WorkerRuntime {
             }
             "agent.session_open" => match parse_params::<AgentSessionOpenParams>(&req.params) {
                 Ok(p) => {
+                    let parent_session_id = p
+                        .parent_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let effective_access = if let Some(ref pid) = parent_session_id {
+                        match crate::services::validate_child_session_chain(
+                            pid,
+                            p.access,
+                            |id| self.local_sessions.get(id),
+                        ) {
+                            Ok((parent, access)) => {
+                                if !local_session_owned_by(&ctx.principal, &parent) {
+                                    return RpcResponse::err(
+                                        Some(req.id),
+                                        RpcError::from_kind(
+                                            ErrorKind::Forbidden,
+                                            "parent session belongs to another principal",
+                                        ),
+                                    );
+                                }
+                                access
+                            }
+                            Err(e) => return RpcResponse::err(Some(req.id), e),
+                        }
+                    } else {
+                        p.access.unwrap_or(AgentAccessLevel::Workspace)
+                    };
                     let now = crate::harness::now_unix_ms();
                     let session_id = format!("as_{}", ulid::Ulid::new());
                     if !p.mcp_servers.is_empty() {
@@ -4155,11 +4234,15 @@ impl WorkerRuntime {
                         profile_id: p.profile_id,
                         bound_agent_id: p.bound_agent_id,
                         forked_from_session_id: None,
+                        parent_session_id,
+                        parent_turn_id: p.parent_turn_id.filter(|s| !s.trim().is_empty()),
+                        parent_tool_call_id: p.parent_tool_call_id.filter(|s| !s.trim().is_empty()),
+                        role_label: p.role_label.filter(|s| !s.trim().is_empty()),
                         native_session_id: p.native_session_id,
                         cwd: p.cwd,
                         extra_dirs: p.extra_dirs,
                         model: p.model,
-                        access: p.access.unwrap_or(AgentAccessLevel::Workspace),
+                        access: effective_access,
                         state: AgentSessionState::Active,
                         labels: p.labels,
                         created_at_ms: now,
@@ -4172,7 +4255,20 @@ impl WorkerRuntime {
                         last_turn_interrupted: false,
                     };
                     match self.local_sessions.upsert(record.clone()) {
-                        Ok(()) => ok_json(req.id, record),
+                        Ok(()) => {
+                            self.publish_local_event(EventPayload::AgentSessionChanged {
+                                machine_id: record.machine_id.clone(),
+                                session_id: record.session_id.clone(),
+                                profile_id: record.profile_id.clone(),
+                                state: record.state,
+                                parent_session_id: record.parent_session_id.clone(),
+                                parent_tool_call_id: record.parent_tool_call_id.clone(),
+                                role_label: record.role_label.clone(),
+                                native_session_id: record.native_session_id.clone(),
+                                resolved_cwd: record.cwd.clone(),
+                            });
+                            ok_json(req.id, record)
+                        }
                         Err(e) => {
                             self.harness.clear_session_mcp_servers(&session_id);
                             RpcResponse::err(
@@ -4214,6 +4310,9 @@ impl WorkerRuntime {
                                 && p.bound_agent_id
                                     .as_deref()
                                     .is_none_or(|bid| s.bound_agent_id.as_deref() == Some(bid))
+                                && p.parent_session_id
+                                    .as_deref()
+                                    .is_none_or(|pid| s.parent_session_id.as_deref() == Some(pid))
                         })
                         .collect();
                     items.sort_by(|a, b| a.session_id.cmp(&b.session_id));
@@ -4316,6 +4415,10 @@ impl WorkerRuntime {
                                             profile_id: src.profile_id,
                                             bound_agent_id: src.bound_agent_id,
                                             forked_from_session_id: Some(src.session_id),
+                                            parent_session_id: None,
+                                            parent_turn_id: None,
+                                            parent_tool_call_id: None,
+                                            role_label: None,
                                             native_session_id: Some(fork_res.native_session_id),
                                             cwd: src.cwd,
                                             extra_dirs: src.extra_dirs,
@@ -4385,6 +4488,10 @@ impl WorkerRuntime {
                                     session_mcp_servers: Vec::new(),
                                     principal_id: Some(ctx.principal.id.clone()),
                                     idempotency_key: None,
+                                    parent_session_id: rec.parent_session_id,
+                                    parent_turn_id: rec.parent_turn_id,
+                                    parent_tool_call_id: rec.parent_tool_call_id,
+                                    role_label: rec.role_label,
                                 })
                                 .await
                             {

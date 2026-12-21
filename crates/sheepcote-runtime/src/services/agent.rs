@@ -532,6 +532,27 @@ impl AgentService {
             }
         }
 
+        let parent_session_id = params
+            .parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let effective_access = if let Some(ref pid) = parent_session_id {
+            let (parent, access) =
+                crate::services::validate_child_session_chain(pid, params.access, |id| {
+                    self.storage.get_agent_session(id).ok().flatten()
+                })?;
+            self.policy.check_agent_session_owner_with_user(
+                principal,
+                &parent.owner_principal_id,
+                parent.owner_user_id.as_deref(),
+            )?;
+            access
+        } else {
+            params.access.unwrap_or(AgentAccessLevel::Workspace)
+        };
+
         let session_mcps = params.mcp_servers;
         let now = self.storage.now_ms();
         let record = AgentSessionRecord {
@@ -542,11 +563,15 @@ impl AgentService {
             profile_id: params.profile_id,
             bound_agent_id: params.bound_agent_id,
             forked_from_session_id: None,
+            parent_session_id,
+            parent_turn_id: params.parent_turn_id.filter(|s| !s.trim().is_empty()),
+            parent_tool_call_id: params.parent_tool_call_id.filter(|s| !s.trim().is_empty()),
+            role_label: params.role_label.filter(|s| !s.trim().is_empty()),
             native_session_id: params.native_session_id,
             cwd: params.cwd.filter(|s| !s.trim().is_empty()),
             extra_dirs: params.extra_dirs,
             model: params.model,
-            access: params.access.unwrap_or(AgentAccessLevel::Workspace),
+            access: effective_access,
             state: AgentSessionState::Active,
             labels: params.labels,
             created_at_ms: now,
@@ -588,6 +613,9 @@ impl AgentService {
                         session_id: saved.session_id.clone(),
                         profile_id: saved.profile_id.clone(),
                         state: saved.state,
+                        parent_session_id: saved.parent_session_id.clone(),
+                        parent_tool_call_id: saved.parent_tool_call_id.clone(),
+                        role_label: saved.role_label.clone(),
                         native_session_id: saved.native_session_id.clone(),
                         resolved_cwd: saved.cwd.clone(),
                     },
@@ -660,6 +688,11 @@ impl AgentService {
                         return false;
                     }
                 }
+                if let Some(ref pid) = params.parent_session_id {
+                    if s.parent_session_id.as_deref() != Some(pid.as_str()) {
+                        return false;
+                    }
+                }
                 if let Some(st) = params.state {
                     if s.state != st {
                         return false;
@@ -720,12 +753,46 @@ impl AgentService {
                 session_id: closed.session_id.clone(),
                 profile_id: closed.profile_id.clone(),
                 state: closed.state,
+                parent_session_id: closed.parent_session_id.clone(),
+                parent_tool_call_id: closed.parent_tool_call_id.clone(),
+                role_label: closed.role_label.clone(),
                 native_session_id: closed.native_session_id.clone(),
                 resolved_cwd: closed.cwd.clone(),
             },
             trace_id,
         );
         Ok(closed)
+    }
+
+    /// Returns `(machine_id, session_id, turn_id)` for all active descendant turns under `parent_session_id`.
+    pub fn active_descendant_turns(&self, parent_session_id: &str) -> Vec<(String, String, String)> {
+        let Ok(sessions) = self.storage.list_agent_sessions() else {
+            return Vec::new();
+        };
+        let mut visited = vec![parent_session_id.to_string()];
+        let mut idx = 0;
+        let mut descendant_ids = Vec::new();
+        while idx < visited.len() {
+            let pid = visited[idx].clone();
+            idx += 1;
+            for s in &sessions {
+                if s.parent_session_id.as_deref() == Some(pid.as_str())
+                    && !visited.contains(&s.session_id)
+                {
+                    visited.push(s.session_id.clone());
+                    descendant_ids.push(s.session_id.clone());
+                }
+            }
+        }
+        let turns = self.session_turns.lock().unwrap();
+        descendant_ids
+            .into_iter()
+            .filter_map(|sid| {
+                let ov = turns.get(&sid)?;
+                let tid = ov.active_turn_id.clone()?;
+                Some((ov.machine_id.clone(), sid, tid))
+            })
+            .collect()
     }
 
     /// Records a newly started turn in Cloud's zero-disk in-memory overlay.
@@ -776,6 +843,9 @@ impl AgentService {
                     session_id: updated.session_id,
                     profile_id: updated.profile_id,
                     state: updated.state,
+                    parent_session_id: updated.parent_session_id,
+                    parent_tool_call_id: updated.parent_tool_call_id,
+                    role_label: updated.role_label,
                     native_session_id: updated.native_session_id,
                     resolved_cwd: updated.cwd,
                 },
@@ -860,6 +930,7 @@ impl AgentService {
                 session_id: session_id.to_string(),
                 turn_id,
                 state,
+                parent_session_id: rec.parent_session_id,
                 stop_reason,
                 last_seq,
             },
@@ -909,12 +980,19 @@ impl AgentService {
                     })
                     .await;
             });
+            let parent_session_id = self
+                .storage
+                .get_agent_session(&sid)
+                .ok()
+                .flatten()
+                .and_then(|r| r.parent_session_id);
             self.events.publish(
                 EventPayload::AgentTurnStateChanged {
                     machine_id: machine_id.to_string(),
                     session_id: sid,
                     turn_id: tid,
                     state: AgentTurnState::Failed,
+                    parent_session_id,
                     stop_reason: Some("worker_restarted".to_string()),
                     last_seq: None,
                 },

@@ -597,11 +597,13 @@ fn refresh_meta_from_config_response(entry: &mut PooledAcpEntry, res: &Value) {
 fn make_request_handler(
     permissions: Arc<dyn PermissionBroker>,
     bridges: HostBridges,
+    mapper: Arc<Mutex<AcpEventMapper>>,
     cancel: CancellationToken,
 ) -> codec::RequestHandler {
     Arc::new(move |req: InboundAgentRequest| {
         let permissions = Arc::clone(&permissions);
         let bridges = bridges.clone();
+        let mapper = Arc::clone(&mapper);
         let cancel = cancel.clone();
         Box::pin(async move {
             match req.method.as_str() {
@@ -620,7 +622,13 @@ fn make_request_handler(
                         }
                     }
                     let req_id = format!("perm_{}", ulid::Ulid::new());
-                    let prompt = parse_permission_request(req_id, &req.params);
+                    let mut prompt = parse_permission_request(req_id, &req.params);
+                    if prompt.scope_tool_call_id.is_none() {
+                        if let Some(sid) = req.params.get("sessionId").and_then(Value::as_str) {
+                            prompt.scope_tool_call_id =
+                                mapper.lock().unwrap().resolve_session_scope(sid);
+                        }
+                    }
                     let decision = permissions.decide(prompt, cancel).await;
                     match decision {
                         PermissionDecision::Selected { option_id, .. } => Ok(json!({
@@ -915,10 +923,11 @@ impl Harness for AcpHarness {
         let mapper_cb = Arc::clone(&mapper_state);
         let sink_cb = Arc::clone(&sink);
         // Channel keeps notification ordering strict and guarantees `AcpConn` read loop never blocks.
-        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<AgentTurnStreamEvent>();
+        let (ev_tx, mut ev_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(Option<String>, AgentTurnStreamEvent)>();
         let ev_forwarder = tokio::spawn(async move {
-            while let Some(ev) = ev_rx.recv().await {
-                sink_cb.emit(ev).await;
+            while let Some((scope, ev)) = ev_rx.recv().await {
+                sink_cb.emit_scoped(scope, ev).await;
             }
         });
 
@@ -927,18 +936,28 @@ impl Harness for AcpHarness {
         let notif_handler: codec::NotificationHandler =
             Arc::new(move |notif: InboundAgentNotification| {
                 if notif.method == "session/update" {
-                    let mapped = mapper_cb.lock().unwrap().map_session_update(&notif.params);
-                    for ev in mapped {
-                        if let AgentTurnStreamEvent::StateUpdated { state, stop_reason } = &ev {
-                            if v2 && state == "idle" {
-                                let _ = idle_tx.try_send(stop_reason.clone());
+                    let mapped = mapper_cb
+                        .lock()
+                        .unwrap()
+                        .map_session_update_scoped(&notif.params);
+                    for (scope, ev) in mapped {
+                        if scope.is_none() {
+                            if let AgentTurnStreamEvent::StateUpdated { state, stop_reason } = &ev {
+                                if v2 && state == "idle" {
+                                    let _ = idle_tx.try_send(stop_reason.clone());
+                                }
                             }
                         }
-                        let _ = ev_tx.send(ev);
+                        let _ = ev_tx.send((scope, ev));
                     }
                 }
             });
-        let req_handler = make_request_handler(permissions, bridges, cancel.clone());
+        let req_handler = make_request_handler(
+            permissions,
+            bridges,
+            Arc::clone(&mapper_state),
+            cancel.clone(),
+        );
         entry
             .conn
             .set_handlers(Some(notif_handler), Some(req_handler));
