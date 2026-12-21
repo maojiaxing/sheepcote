@@ -888,7 +888,7 @@ mod worker_sandbox {
         false
     }
 
-    fn resolve_user_home_dir() -> Option<PathBuf> {
+    pub(crate) fn resolve_user_home_dir() -> Option<PathBuf> {
         #[cfg(unix)]
         {
             if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
@@ -1098,3 +1098,5 @@ mod worker_sandbox {
 
 #[cfg(feature = "worker")]
 pub use worker_sandbox::WorkerLocalSandbox;
+#[cfg(feature = "worker")]
+pub(crate) use worker_sandbox::resolve_user_home_dir;

@@ -33,8 +33,8 @@ pub const KNOWN_ACP_PRESETS: &[KnownAcpPreset] = &[
         display_name: "Pi",
         binary: "pi-acp",
         auth_env_vars: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
-        auth_home_files: &[".pi/agent/auth.json"],
-        config_dir_auth: Some(("PI_CODING_AGENT_DIR", &["auth.json"])),
+        auth_home_files: &[".pi/agent/auth.json", ".pi/agent/models.json"],
+        config_dir_auth: Some(("PI_CODING_AGENT_DIR", &["auth.json", "models.json"])),
     },
     KnownAcpPreset {
         preset: "claude",
@@ -145,14 +145,7 @@ pub fn pi_agent_dir() -> Option<PathBuf> {
 }
 
 fn user_home_dir() -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        std::env::var_os("HOME").map(PathBuf::from)
-    }
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE").map(PathBuf::from)
-    }
+    crate::security::resolve_user_home_dir()
 }
 
 /// Well-known binary directories scanned in addition to `$PATH` (compensates for macOS/Windows GUI
@@ -466,6 +459,14 @@ async fn run_probe_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Under minimal service managers (e.g. systemd without User=), HOME may be unset; backfill it
+    // so launchers like `~/.pi/agent/bin/pi` can locate their managed Node runtime and extensions.
+    #[cfg(unix)]
+    if std::env::var_os("HOME").filter(|v| !v.is_empty()).is_none() {
+        if let Some(home) = user_home_dir() {
+            cmd.env("HOME", home);
+        }
+    }
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -477,12 +478,12 @@ async fn run_probe_command(
         .map_err(|e| format!("`{arg}` probe failed: {e}"))
 }
 
-/// Probes `--version` with a short timeout (1.5s), returning the first non-empty line.
+/// Probes `--version` with a short timeout (3s), returning the first non-empty line.
 ///
 /// Return values: `Ok(Some(version))` when the binary answered, `Ok(None)` when it ran but printed
 /// nothing, `Err(reason)` when it could not be executed at all (missing, not a valid image, timeout).
 async fn probe_binary_version(bin_path: &Path) -> Result<Option<String>, String> {
-    let output = run_probe_command(bin_path, "--version", Duration::from_millis(1500)).await?;
+    let output = run_probe_command(bin_path, "--version", Duration::from_secs(3)).await?;
     let text = if !output.stdout.is_empty() {
         String::from_utf8_lossy(&output.stdout).into_owned()
     } else {
@@ -496,19 +497,22 @@ async fn probe_binary_version(bin_path: &Path) -> Result<Option<String>, String>
 }
 
 /// Checks whether `bin_path --help` advertises `flag` (e.g. `pi` with `--acp` extension).
-async fn probe_binary_supports_flag(bin_path: &Path, flag: &str) -> bool {
-    let Ok(output) = run_probe_command(bin_path, "--help", Duration::from_secs(5)).await else {
-        return false;
-    };
+async fn probe_binary_supports_flag(bin_path: &Path, flag: &str) -> Result<bool, String> {
+    let output = run_probe_command(bin_path, "--help", Duration::from_secs(5)).await?;
     if !output.status.success() {
-        return false;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first_err = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        return Err(format!(
+            "`--help` exited with {}: {first_err}",
+            output.status
+        ));
     }
     let has_flag = |bytes: &[u8]| {
         String::from_utf8_lossy(bytes)
             .split_whitespace()
             .any(|tok| tok.trim_end_matches(',') == flag)
     };
-    has_flag(&output.stdout) || has_flag(&output.stderr)
+    Ok(has_flag(&output.stdout) || has_flag(&output.stderr))
 }
 
 /// Resolves an executable binary + launch args + version for a known preset.
@@ -539,13 +543,32 @@ async fn probe_preset_binary(
 
     if preset.preset == "pi" {
         if let Some(pi_path) = resolve_binary_in_path_with_extras("pi", env_path, extra_dirs) {
-            if let Ok(version) = probe_binary_version(&pi_path).await {
-                if probe_binary_supports_flag(&pi_path, "--acp").await {
-                    return Some((
-                        pi_path,
-                        vec!["--mode".to_string(), "rpc".to_string(), "--acp".to_string()],
-                        version,
-                    ));
+            match probe_binary_version(&pi_path).await {
+                Ok(version) => match probe_binary_supports_flag(&pi_path, "--acp").await {
+                    Ok(true) => {
+                        return Some((
+                            pi_path,
+                            vec!["--mode".to_string(), "rpc".to_string(), "--acp".to_string()],
+                            version,
+                        ));
+                    }
+                    Ok(false) => {}
+                    Err(reason) => {
+                        tracing::warn!(
+                            preset = "pi",
+                            binary = %pi_path.display(),
+                            reason,
+                            "pi --acp discovery probe failed"
+                        );
+                    }
+                },
+                Err(reason) => {
+                    tracing::warn!(
+                        preset = "pi",
+                        binary = %pi_path.display(),
+                        reason,
+                        "skipping auto-discovered pi fallback: binary is not executable"
+                    );
                 }
             }
         }
@@ -571,7 +594,6 @@ pub async fn discover_acp_profiles(
         else {
             continue;
         };
-        let auth_status = probe_preset_auth_status(Some(preset.preset));
         let bin_str = bin_path.to_string_lossy().into_owned();
         let available_models = crate::harness::acp::model_catalog::cached_model_catalog(
             Some(preset.preset),
@@ -580,6 +602,12 @@ pub async fn discover_acp_profiles(
             &Default::default(),
         )
         .await;
+        let mut auth_status = probe_preset_auth_status(Some(preset.preset));
+        if auth_status == AgentAuthStatus::MissingCredentials
+            && available_models.as_ref().is_some_and(|m| !m.is_empty())
+        {
+            auth_status = AgentAuthStatus::Ready;
+        }
         let available_commands = crate::harness::acp::model_catalog::cached_command_catalog(
             Some(preset.preset),
             env_path,
@@ -663,8 +691,14 @@ pub fn binary_fingerprint(program: &str, env_path: Option<&str>) -> String {
 mod tests {
     use super::*;
 
+    fn env_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     #[test]
     fn pi_agent_dir_honors_env_override_and_auth_probe_finds_it() {
+        let _guard = env_lock().blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("auth.json"), b"{}").unwrap();
         let prev = std::env::var_os("PI_CODING_AGENT_DIR");
@@ -723,6 +757,7 @@ mod tests {
 
     #[test]
     fn claude_auth_probe_honors_claude_config_dir() {
+        let _guard = env_lock().blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".credentials.json"), b"{}").unwrap();
         let prev = std::env::var_os("CLAUDE_CONFIG_DIR");
@@ -822,5 +857,60 @@ mod tests {
             .expect("pi should be discovered");
         assert_eq!(info.version.as_deref(), Some("pi-acp 0.0.37"));
         assert!(cfg.args.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_recovers_pi_with_acp_and_auth_when_home_env_is_unset() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = env_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Mimic `~/.pi/agent/bin/pi`, which fails when HOME is unset in minimal systemd units.
+        let fake_pi = bin_dir.join("pi");
+        std::fs::write(
+            &fake_pi,
+            "#!/bin/sh\nif [ -z \"$HOME\" ]; then echo 'HOME missing' >&2; exit 1; fi\nif [ \"$1\" = \"--version\" ]; then echo '1.10.0'; elif [ \"$1\" = \"--help\" ]; then echo '  --acp  Serve ACP on stdio (requires --mode rpc)'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let agent_dir = dir.path().join("pi-agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("models.json"), b"{}").unwrap();
+
+        let prev_home = std::env::var_os("HOME");
+        let prev_pi_dir = std::env::var_os("PI_CODING_AGENT_DIR");
+        std::env::remove_var("HOME");
+        std::env::set_var("PI_CODING_AGENT_DIR", &agent_dir);
+
+        let resolved_home = user_home_dir();
+        let auth_status = probe_preset_auth_status(Some("pi"));
+        let found =
+            discover_acp_profiles(&HashSet::new(), Some(""), std::slice::from_ref(&bin_dir)).await;
+
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match prev_pi_dir {
+            Some(v) => std::env::set_var("PI_CODING_AGENT_DIR", v),
+            None => std::env::remove_var("PI_CODING_AGENT_DIR"),
+        }
+
+        assert!(
+            resolved_home.is_some(),
+            "user_home_dir must fall back to OS passwd when HOME is unset"
+        );
+        assert_eq!(auth_status, AgentAuthStatus::Ready);
+        let (_, cfg, info) = found
+            .iter()
+            .find(|(id, _, _)| id == "pi")
+            .expect("pi with --acp should still be discovered when HOME env is unset");
+        assert_eq!(cfg.args, vec!["--mode", "rpc", "--acp"]);
+        assert_eq!(info.version.as_deref(), Some("1.10.0"));
     }
 }

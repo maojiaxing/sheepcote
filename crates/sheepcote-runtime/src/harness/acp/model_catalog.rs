@@ -111,6 +111,12 @@ fn quiet_command(bin: &Path) -> tokio::process::Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    if std::env::var_os("HOME").filter(|v| !v.is_empty()).is_none() {
+        if let Some(home) = crate::security::resolve_user_home_dir() {
+            cmd.env("HOME", home);
+        }
+    }
     #[cfg(windows)]
     {
         // Prevent GUI hosts from flashing a console window for the short-lived probe.

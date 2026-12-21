@@ -751,13 +751,20 @@ impl Harness for AcpHarness {
             }
         };
 
+        let mut auth_status = probe_preset_auth_status(self.profile.preset.as_deref());
+        if auth_status == sheepcote_proto::methods::AgentAuthStatus::MissingCredentials
+            && available_models.as_ref().is_some_and(|m| !m.is_empty())
+        {
+            auth_status = sheepcote_proto::methods::AgentAuthStatus::Ready;
+        }
+
         AgentProfileInfo {
             profile_id: self.profile_id.clone(),
             kind: HarnessKind::Acp.as_str().to_string(),
             display_name: preset_display_name(self.profile.preset.as_deref()).map(str::to_string),
             preset: self.profile.preset.clone(),
             source: AgentProfileSource::Configured,
-            auth_status: probe_preset_auth_status(self.profile.preset.as_deref()),
+            auth_status,
             bin_path: resolved_bin.map(|p| p.to_string_lossy().into_owned()),
             max_access: self.profile.max_access,
             default_model: self.profile.default_model.clone(),
