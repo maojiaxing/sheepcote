@@ -428,6 +428,20 @@ fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) 
             "Close a managed agent session and release Worker process pool & turn buffers",
             vec![InvalidParams, Unauthorized, Forbidden, NotFound, Internal],
         ),
+        desc::<AgentSessionAttachParams, AgentSessionAttachResult>(
+            &mut gen,
+            "agent.session_attach",
+            "Attach a reconnectable bidirectional framed Ch >= 1 stream to a session for detached/background ACP subagent updates, permissions, and cancel",
+            vec![
+                InvalidParams,
+                Unauthorized,
+                Forbidden,
+                NotFound,
+                UnsupportedMode,
+                Busy,
+                Unavailable,
+            ],
+        ),
         desc::<AgentTurnStartParams, AgentTurnStartResult>(
             &mut gen,
             "agent.turn_start",

@@ -115,13 +115,26 @@ pub struct TurnOutcome {
     pub refused_actions: Vec<AgentRefusedAction>,
 }
 
+/// Routing scope attaching a turn stream event or permission prompt to an embedded subagent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct EventScope {
+    pub tool_call_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
+impl EventScope {
+    pub fn is_root(&self) -> bool {
+        self.tool_call_id.is_none() && self.session_id.is_none()
+    }
+}
+
 /// Non-blocking downlink event sink (writes to in-memory `TurnEventLog` or `InboxBridge` collector).
 #[async_trait]
 pub trait TurnEventSink: Send + Sync {
     async fn emit(&self, event: AgentTurnStreamEvent);
 
-    /// Emits an event optionally scoped to an embedded subagent `tool_call_id`.
-    async fn emit_scoped(&self, _scope_tool_call_id: Option<String>, event: AgentTurnStreamEvent) {
+    /// Emits an event optionally scoped to an embedded subagent session or parent `tool_call_id`.
+    async fn emit_scoped(&self, _scope: EventScope, event: AgentTurnStreamEvent) {
         self.emit(event).await;
     }
 
@@ -136,10 +149,20 @@ pub struct PermissionPrompt {
     pub request_id: String,
     pub tool_call_id: Option<String>,
     pub scope_tool_call_id: Option<String>,
+    pub scope_session_id: Option<String>,
     pub title: String,
     pub kind: Option<String>,
     pub locations: Vec<AgentToolCallLocation>,
     pub options: Vec<AgentPermissionOption>,
+}
+
+impl PermissionPrompt {
+    pub fn event_scope(&self) -> EventScope {
+        EventScope {
+            tool_call_id: self.scope_tool_call_id.clone(),
+            session_id: self.scope_session_id.clone(),
+        }
+    }
 }
 
 /// Decision returned by `PermissionBroker::decide`.
@@ -187,11 +210,22 @@ pub trait HarnessTerminalBridge: Send + Sync {
     async fn kill_terminal(&self, terminal_id: &str) -> Result<(), HarnessError>;
 }
 
+/// Sink + permission broker installed on a warm ACP connection while idle between turns
+/// so detached background subagents continue streaming events and resolving permissions.
+#[derive(Clone)]
+pub struct IdleSessionListener {
+    pub sink: Arc<dyn TurnEventSink>,
+    pub permissions: Arc<dyn PermissionBroker>,
+    pub cancel: CancellationToken,
+}
+
 /// Optional Host callback bridges (MVP all `None`).
 #[derive(Clone, Default)]
 pub struct HostBridges {
     pub filesystem: Option<Arc<dyn HarnessFilesystemBridge>>,
     pub terminal: Option<Arc<dyn HarnessTerminalBridge>>,
+    /// Session-scoped listener for post-idle ACP v2 detached background subagent streaming.
+    pub idle_session: Option<IdleSessionListener>,
 }
 
 /// Structured error type for Harness execution.
@@ -256,6 +290,17 @@ pub trait Harness: Send + Sync {
     ) -> Result<ForkSessionResult, HarnessError> {
         Err(HarnessError::Unsupported(
             "session fork not supported by this harness".into(),
+        ))
+    }
+
+    /// Cancels an ACP-native child session's current foreground work (default: `Unsupported`).
+    async fn cancel_subagent(
+        &self,
+        _session_id: &str,
+        _child_native_session_id: &str,
+    ) -> Result<bool, HarnessError> {
+        Err(HarnessError::Unsupported(
+            "subagent cancel not supported by this harness".into(),
         ))
     }
 
@@ -442,6 +487,13 @@ pub struct WorkerTurnGetParams {
 pub struct WorkerTurnAttachParams {
     pub session_id: String,
     pub turn_id: String,
+    #[serde(default)]
+    pub after_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerSessionAttachParams {
+    pub session_id: String,
     #[serde(default)]
     pub after_seq: Option<u64>,
 }

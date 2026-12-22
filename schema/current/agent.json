@@ -430,6 +430,50 @@
           "$ref": "./components.json#/errors/not_found"
         },
         {
+          "$ref": "./components.json#/errors/unsupported_mode"
+        },
+        {
+          "$ref": "./components.json#/errors/busy"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        }
+      ],
+      "name": "agent.session_attach",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentSessionAttachParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentSessionAttachResult"
+        }
+      },
+      "summary": "Attach a reconnectable bidirectional framed Ch >= 1 stream to a session for detached/background ACP subagent updates, permissions, and cancel",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
           "$ref": "./components.json#/errors/conflict"
         },
         {

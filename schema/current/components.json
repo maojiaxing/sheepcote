@@ -126,6 +126,83 @@
       ],
       "type": "object"
     },
+    "AgentBackgroundWork": {
+      "description": "One piece of background work reported in an ACP v2 `state_update` snapshot.",
+      "oneOf": [
+        {
+          "properties": {
+            "terminal_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "terminal"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "terminal_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "tool_call_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "tool_call"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "tool_call_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "session_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "subagent"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "session_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "other"
+              ],
+              "type": "string"
+            },
+            "work_type": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "work_type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "AgentConfigOption": {
       "description": "ACP-negotiated config option (e.g. `model`, `thought_level`, `mode`).",
       "properties": {
@@ -767,6 +844,48 @@
       },
       "required": [
         "agent_id"
+      ],
+      "type": "object"
+    },
+    "AgentSessionAttachParams": {
+      "properties": {
+        "after_seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "AgentSessionAttachResult": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "last_seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel",
+        "last_seq",
+        "session_id"
       ],
       "type": "object"
     },
@@ -1419,6 +1538,31 @@
             "type"
           ],
           "type": "object"
+        },
+        {
+          "description": "Cancels an ACP-native child session's current work (only when it advertises `can_cancel`).",
+          "properties": {
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "cancel_subagent"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "session_id",
+            "type"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1755,6 +1899,12 @@
         "event": {
           "$ref": "#/schemas/AgentTurnStreamEvent"
         },
+        "scope_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "scope_tool_call_id": {
           "type": [
             "string",
@@ -1958,6 +2108,13 @@
                 "null"
               ]
             },
+            "session_refs": {
+              "description": "Display-only references to other sessions (ACP `ToolCallContent(type = \"session\")`).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "status": {
               "type": "string"
             },
@@ -2017,6 +2174,154 @@
           "required": [
             "child_session_id",
             "tool_call_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Announces or updates an ACP-native child session (full effective snapshot after patch rules).",
+          "properties": {
+            "additional_directories": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "background": {
+              "items": {
+                "$ref": "#/schemas/AgentBackgroundWork"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "can_cancel": {
+              "default": false,
+              "type": "boolean"
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "parent_session_id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "stop_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "subagent_updated"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "parent_session_id",
+            "session_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Upsert for an ACP inter-session message (`session_message`).",
+          "properties": {
+            "message_id": {
+              "type": "string"
+            },
+            "recipient_message_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "recipient_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sender_message_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sender_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "description": "Present when content was replaced or cleared (`Some(\"\")`); `None` when omitted.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "session_message"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "message_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Streamed content block appended to an ACP inter-session message (`session_message_chunk`).",
+          "properties": {
+            "message_id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "session_message_chunk"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "message_id",
+            "text",
             "type"
           ],
           "type": "object"
@@ -2086,6 +2391,21 @@
         },
         {
           "properties": {
+            "background": {
+              "items": {
+                "$ref": "#/schemas/AgentBackgroundWork"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "error_message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "state": {
               "type": "string"
             },

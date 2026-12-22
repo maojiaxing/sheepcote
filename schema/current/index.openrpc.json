@@ -183,6 +183,9 @@
       "$ref": "./agent.json#/methods/15"
     },
     {
+      "$ref": "./agent.json#/methods/16"
+    },
+    {
       "$ref": "./inbox.json#/methods/0"
     },
     {

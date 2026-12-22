@@ -1,14 +1,16 @@
 //! ACP `initialize`, `session/new|load|resume|fork`, `session/update`, and `session/request_permission`
 //! JSON payload parsers and event normalization (`AcpEventMapper`).
 
-use crate::harness::PermissionPrompt;
+use crate::harness::{EventScope, PermissionPrompt};
 use serde_json::Value;
 use sheepcote_proto::methods::{
-    AgentAvailableCommand, AgentConfigOption, AgentConfigOptionValue, AgentHarnessCapabilities,
-    AgentModeOption, AgentModeState, AgentModelOption, AgentModelState, AgentPermissionOption,
-    AgentPlanEntry, AgentToolCallLocation, AgentTurnStreamEvent, AgentUsageInfo,
+    AgentAvailableCommand, AgentBackgroundWork, AgentConfigOption, AgentConfigOptionValue,
+    AgentHarnessCapabilities, AgentModeOption, AgentModeState, AgentModelOption, AgentModelState,
+    AgentPermissionOption, AgentPlanEntry, AgentToolCallLocation, AgentTurnStreamEvent,
+    AgentUsageInfo,
 };
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// Negotiated ACP agent info & capabilities from `initialize`.
 #[derive(Debug, Clone, Default)]
@@ -383,6 +385,7 @@ pub fn parse_permission_request(request_id: String, params: &Value) -> Permissio
             request_id,
             tool_call_id: subject["toolCallId"].as_str().map(str::to_owned),
             scope_tool_call_id,
+            scope_session_id: None,
             title: subject["command"]
                 .as_str()
                 .map(str::to_owned)
@@ -403,6 +406,7 @@ pub fn parse_permission_request(request_id: String, params: &Value) -> Permissio
         request_id,
         tool_call_id,
         scope_tool_call_id,
+        scope_session_id: None,
         title,
         kind,
         locations,
@@ -476,6 +480,302 @@ fn parse_locations(v: &Value) -> Vec<AgentToolCallLocation> {
         .collect()
 }
 
+/// Snapshot of a child session's latest foreground work state (`StateUpdate`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubagentWorkState {
+    pub state: String,
+    pub stop_reason: Option<String>,
+    pub background: Option<Vec<AgentBackgroundWork>>,
+}
+
+/// Registered ACP-native child session tracked across turns on a pooled connection.
+#[derive(Debug, Clone)]
+pub struct RegisteredSubagent {
+    pub session_id: String,
+    pub parent_session_id: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub can_cancel: bool,
+    pub state: Option<SubagentWorkState>,
+    /// Explicit override reported by `subagent_update.cwd`; `None` inherits immediate parent.
+    pub cwd: Option<String>,
+    /// Explicit override reported by `subagent_update.additionalDirectories`; `None` inherits immediate parent.
+    pub additional_directories: Option<Vec<String>>,
+    /// Display-only link to a parent `tool_call_id` (from `ToolCallContent(type="session")`).
+    pub linked_tool_call_id: Option<String>,
+}
+
+/// Connection-scoped registry of ACP-native child sessions (survives across warm turns).
+#[derive(Debug, Default)]
+pub struct SubagentRegistry {
+    root_session_id: Option<String>,
+    root_cwd: Option<String>,
+    root_additional_dirs: Vec<String>,
+    children: HashMap<String, RegisteredSubagent>,
+    order: Vec<String>,
+}
+
+impl SubagentRegistry {
+    /// Binds the root session and clears previously registered children only when switching to a
+    /// different root session (preserving children registered during `session/resume|load` replay).
+    pub fn reset_root(
+        &mut self,
+        root_session_id: String,
+        root_cwd: Option<String>,
+        root_additional_dirs: Vec<String>,
+    ) {
+        if let Some(ref prev) = self.root_session_id {
+            if prev != &root_session_id {
+                self.children.clear();
+                self.order.clear();
+            }
+        }
+        self.root_session_id = Some(root_session_id);
+        self.root_cwd = root_cwd;
+        self.root_additional_dirs = root_additional_dirs;
+    }
+
+    pub fn contains(&self, session_id: &str) -> bool {
+        self.children.contains_key(session_id)
+    }
+
+    pub fn can_cancel(&self, session_id: &str) -> bool {
+        self.children.get(session_id).is_some_and(|c| c.can_cancel)
+    }
+
+    pub fn effective_cwd(&self, session_id: &str) -> Option<String> {
+        let mut cur = session_id;
+        for _ in 0..32 {
+            let Some(child) = self.children.get(cur) else {
+                break;
+            };
+            if let Some(ref cwd) = child.cwd {
+                return Some(cwd.clone());
+            }
+            cur = child.parent_session_id.as_str();
+        }
+        self.root_cwd.clone()
+    }
+
+    pub fn effective_additional_dirs(&self, session_id: &str) -> Option<Vec<String>> {
+        let mut cur = session_id;
+        for _ in 0..32 {
+            let Some(child) = self.children.get(cur) else {
+                break;
+            };
+            if let Some(ref dirs) = child.additional_directories {
+                return Some(dirs.clone());
+            }
+            cur = child.parent_session_id.as_str();
+        }
+        if self.root_additional_dirs.is_empty() {
+            None
+        } else {
+            Some(self.root_additional_dirs.clone())
+        }
+    }
+
+    pub fn resolve_scope(&self, session_id: &str) -> Option<EventScope> {
+        self.children.get(session_id).map(|c| EventScope {
+            session_id: Some(c.session_id.clone()),
+            tool_call_id: c.linked_tool_call_id.clone(),
+        })
+    }
+
+    /// Records a display-only `tool_call_id` link for an already-registered child session.
+    pub fn link_tool_call(&mut self, child_session_id: &str, tool_call_id: &str) {
+        if let Some(child) = self.children.get_mut(child_session_id) {
+            child.linked_tool_call_id = Some(tool_call_id.to_string());
+        }
+    }
+
+    /// Idempotently mirrors a child's `state_update` snapshot into its registry entry.
+    pub fn apply_child_state_update(&mut self, child_session_id: &str, state: SubagentWorkState) {
+        if let Some(child) = self.children.get_mut(child_session_id) {
+            child.state = Some(state);
+        }
+    }
+
+    /// Applies an ACP `subagent_update` notification with strict patch semantics and returns
+    /// the resolved `SubagentUpdated` snapshot event.
+    pub fn apply_subagent_update(
+        &mut self,
+        enclosing_session_id: &str,
+        update: &serde_json::Map<String, Value>,
+    ) -> Option<AgentTurnStreamEvent> {
+        if let Some(ref root) = self.root_session_id {
+            if enclosing_session_id != root && !self.children.contains_key(enclosing_session_id) {
+                return None;
+            }
+        }
+        let child_sid = non_empty_str(update.get("sessionId"))?.to_string();
+        if child_sid == enclosing_session_id
+            || self.root_session_id.as_deref() == Some(child_sid.as_str())
+        {
+            return None;
+        }
+        // Prevent cycles when a nested update tries to adopt an ancestor.
+        if !self.children.contains_key(&child_sid) {
+            let mut ancestor = enclosing_session_id;
+            for _ in 0..32 {
+                if ancestor == child_sid {
+                    return None;
+                }
+                let Some(p) = self.children.get(ancestor) else {
+                    break;
+                };
+                ancestor = p.parent_session_id.as_str();
+            }
+            self.order.push(child_sid.clone());
+            self.children.insert(
+                child_sid.clone(),
+                RegisteredSubagent {
+                    session_id: child_sid.clone(),
+                    parent_session_id: enclosing_session_id.to_string(),
+                    title: None,
+                    description: None,
+                    can_cancel: false,
+                    state: None,
+                    cwd: None,
+                    additional_directories: None,
+                    linked_tool_call_id: None,
+                },
+            );
+        }
+
+        // Apply patch semantics (omitted = unchanged, null = clear, concrete = replace).
+        // Ownership (`parent_session_id`) is never mutated by subsequent updates.
+        if let Some(entry) = self.children.get_mut(&child_sid) {
+            if let Some(v) = update.get("title") {
+                entry.title = match v {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => entry.title.clone(),
+                };
+            }
+            if let Some(v) = update.get("description") {
+                entry.description = match v {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => entry.description.clone(),
+                };
+            }
+            if let Some(v) = update.get("capabilities") {
+                entry.can_cancel = match v {
+                    Value::Null => false,
+                    Value::Object(obj) => obj.get("cancel").is_some_and(Value::is_object),
+                    _ => entry.can_cancel,
+                };
+            }
+            if let Some(v) = update.get("state") {
+                entry.state = match v {
+                    Value::Null => None,
+                    Value::Object(obj) => parse_state_update(obj).map(|(st, _)| st),
+                    _ => entry.state.clone(),
+                };
+            }
+            if let Some(v) = update.get("cwd") {
+                entry.cwd = match v {
+                    Value::Null => None,
+                    Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    _ => entry.cwd.clone(),
+                };
+            }
+            if let Some(v) = update.get("additionalDirectories") {
+                entry.additional_directories = match v {
+                    Value::Null => None,
+                    Value::Array(arr) => Some(
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                    ),
+                    _ => entry.additional_directories.clone(),
+                };
+            }
+        }
+
+        self.snapshot_event(&child_sid)
+    }
+
+    pub fn snapshot_event(&self, child_sid: &str) -> Option<AgentTurnStreamEvent> {
+        let entry = self.children.get(child_sid)?;
+        Some(AgentTurnStreamEvent::SubagentUpdated {
+            session_id: entry.session_id.clone(),
+            parent_session_id: entry.parent_session_id.clone(),
+            title: entry.title.clone(),
+            description: entry.description.clone(),
+            can_cancel: entry.can_cancel,
+            state: entry.state.as_ref().map(|s| s.state.clone()),
+            stop_reason: entry.state.as_ref().and_then(|s| s.stop_reason.clone()),
+            background: entry.state.as_ref().and_then(|s| s.background.clone()),
+            cwd: self.effective_cwd(child_sid),
+            additional_directories: self.effective_additional_dirs(child_sid),
+        })
+    }
+
+    /// Returns snapshots of all registered children in announcement order (for warm turn reuse).
+    pub fn snapshot_events(&self) -> Vec<AgentTurnStreamEvent> {
+        self.order
+            .iter()
+            .filter_map(|sid| self.snapshot_event(sid))
+            .collect()
+    }
+}
+
+pub fn parse_background_work(v: &Value) -> Option<Vec<AgentBackgroundWork>> {
+    let arr = v.as_array()?;
+    let items = arr
+        .iter()
+        .filter_map(|item| {
+            let kind = item.get("type").and_then(Value::as_str)?;
+            match kind {
+                "terminal" => non_empty_str(item.get("terminalId")).map(|id| {
+                    AgentBackgroundWork::Terminal {
+                        terminal_id: id.to_string(),
+                    }
+                }),
+                "tool_call" => non_empty_str(item.get("toolCallId")).map(|id| {
+                    AgentBackgroundWork::ToolCall {
+                        tool_call_id: id.to_string(),
+                    }
+                }),
+                "subagent" => non_empty_str(item.get("sessionId")).map(|id| {
+                    AgentBackgroundWork::Subagent {
+                        session_id: id.to_string(),
+                    }
+                }),
+                other if !other.is_empty() => Some(AgentBackgroundWork::Other {
+                    work_type: other.to_string(),
+                }),
+                _ => None,
+            }
+        })
+        .collect();
+    Some(items)
+}
+
+fn parse_state_update(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<(SubagentWorkState, Option<String>)> {
+    let state = non_empty_str(obj.get("state"))?.to_string();
+    let stop_reason = non_empty_str(obj.get("stopReason")).map(str::to_owned);
+    let background = obj.get("background").and_then(parse_background_work);
+    let error_message = obj
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some((
+        SubagentWorkState {
+            state,
+            stop_reason,
+            background,
+        },
+        error_message,
+    ))
+}
+
 #[derive(Debug, Default, Clone)]
 struct TrackedToolCall {
     kind: Option<String>,
@@ -485,6 +785,34 @@ struct TrackedToolCall {
     input_summary: Option<String>,
     output_summary: Option<String>,
     diff: Option<String>,
+    session_refs: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct TrackedSessionMessage {
+    sender_session_id: Option<String>,
+    recipient_session_id: Option<String>,
+    sender_message_id: Option<String>,
+    recipient_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ScopeKey {
+    Session(String),
+    ToolCall(String),
+}
+
+impl ScopeKey {
+    fn from_scope(scope: &EventScope) -> Option<Self> {
+        if let Some(ref sid) = scope.session_id {
+            Some(ScopeKey::Session(sid.clone()))
+        } else {
+            scope
+                .tool_call_id
+                .as_ref()
+                .map(|tc| ScopeKey::ToolCall(tc.clone()))
+        }
+    }
 }
 
 /// v2 sends both incremental chunks and authoritative replacements for the same message.
@@ -561,20 +889,44 @@ pub struct AcpEventMapper {
     latest_usage: Option<AgentUsageInfo>,
     latest_available_commands: Option<Vec<AgentAvailableCommand>>,
     tool_calls: HashMap<String, TrackedToolCall>,
-    /// Maps embedded child `sessionId` -> parent `tool_call_id` so child session updates are routed
-    /// with `scope_tool_call_id` instead of being dropped or polluting parent output.
+    /// Shared connection-level registry of ACP-native child sessions (survives across warm turns).
+    subagents: Arc<Mutex<SubagentRegistry>>,
+    /// Legacy fallback mapping embedded child `sessionId` -> parent `tool_call_id` for adapters
+    /// emitting `_meta.childSessionId` / `_meta.parentToolUseId` without `subagent_update`.
     child_session_scopes: HashMap<String, String>,
-    scoped_messages: HashMap<String, Messages>,
-    scoped_thoughts: HashMap<String, Messages>,
-    scoped_tool_calls: HashMap<(String, String), TrackedToolCall>,
+    scoped_messages: HashMap<ScopeKey, Messages>,
+    scoped_thoughts: HashMap<ScopeKey, Messages>,
+    scoped_tool_calls: HashMap<(ScopeKey, String), TrackedToolCall>,
+    session_messages: HashMap<(Option<ScopeKey>, String), TrackedSessionMessage>,
 }
 
 impl AcpEventMapper {
     pub fn new(startup_banner: Option<String>) -> Self {
+        Self::with_subagents(startup_banner, Arc::new(Mutex::new(SubagentRegistry::default())))
+    }
+
+    pub fn with_subagents(
+        startup_banner: Option<String>,
+        subagents: Arc<Mutex<SubagentRegistry>>,
+    ) -> Self {
         Self {
             startup_banner,
+            subagents,
             ..Default::default()
         }
+    }
+
+    pub fn bind_root_session(
+        &mut self,
+        session_id: String,
+        cwd: Option<String>,
+        additional_dirs: Vec<String>,
+    ) {
+        self.session_id = Some(session_id.clone());
+        self.subagents
+            .lock()
+            .unwrap()
+            .reset_root(session_id, cwd, additional_dirs);
     }
 
     pub fn start_turn_capture(&mut self) {
@@ -597,9 +949,19 @@ impl AcpEventMapper {
         self.latest_available_commands.clone()
     }
 
-    /// Resolves a bound embedded child `sessionId` to its parent `tool_call_id`, if known.
-    pub fn resolve_session_scope(&self, session_id: &str) -> Option<String> {
-        self.child_session_scopes.get(session_id).cloned()
+    /// Resolves a child `sessionId` to its `EventScope` (checking ACP `SubagentRegistry` first,
+    /// then legacy `_meta` bindings).
+    pub fn resolve_session_scope(&self, session_id: &str) -> EventScope {
+        if let Some(scope) = self.subagents.lock().unwrap().resolve_scope(session_id) {
+            return scope;
+        }
+        if let Some(tc_id) = self.child_session_scopes.get(session_id) {
+            return EventScope {
+                tool_call_id: Some(tc_id.clone()),
+                session_id: Some(session_id.to_string()),
+            };
+        }
+        EventScope::default()
     }
 
     /// Maps an ACP `session/update` notification `params` into zero or more `AgentTurnStreamEvent`s.
@@ -610,11 +972,11 @@ impl AcpEventMapper {
             .collect()
     }
 
-    /// Maps an ACP `session/update` notification `params` into `(scope_tool_call_id, event)` pairs.
+    /// Maps an ACP `session/update` notification `params` into `(EventScope, event)` pairs.
     pub fn map_session_update_scoped(
         &mut self,
         params: &Value,
-    ) -> Vec<(Option<String>, AgentTurnStreamEvent)> {
+    ) -> Vec<(EventScope, AgentTurnStreamEvent)> {
         let Some(update) = params.get("update").and_then(Value::as_object) else {
             return Vec::new();
         };
@@ -624,52 +986,152 @@ impl AcpEventMapper {
             .unwrap_or_default();
         let u = &params["update"];
 
-        let explicit_scope = extract_parent_tool_call_id(params, Some(u));
+        let explicit_tc = extract_parent_tool_call_id(params, Some(u));
+        let incoming_sid = non_empty_str(params.get("sessionId"));
         let scope = if let Some(parent_sid) = &self.session_id {
-            match non_empty_str(params.get("sessionId")) {
+            match incoming_sid {
                 Some(sid) if sid != parent_sid => {
-                    if let Some(bound) = self.child_session_scopes.get(sid).cloned() {
-                        explicit_scope.or(Some(bound))
-                    } else if let Some(exp) = explicit_scope {
+                    if let Some(mut reg_scope) = self.subagents.lock().unwrap().resolve_scope(sid) {
+                        if let Some(exp) = explicit_tc {
+                            reg_scope.tool_call_id = Some(exp);
+                        }
+                        reg_scope
+                    } else if let Some(bound) = self.child_session_scopes.get(sid).cloned() {
+                        EventScope {
+                            tool_call_id: explicit_tc.or(Some(bound)),
+                            session_id: Some(sid.to_string()),
+                        }
+                    } else if let Some(exp) = explicit_tc {
                         self.child_session_scopes
                             .insert(sid.to_string(), exp.clone());
-                        Some(exp)
+                        EventScope {
+                            tool_call_id: Some(exp),
+                            session_id: Some(sid.to_string()),
+                        }
                     } else {
                         return vec![];
                     }
                 }
-                _ => explicit_scope,
+                _ => EventScope {
+                    tool_call_id: explicit_tc,
+                    session_id: None,
+                },
+            }
+        } else if let Some(sid) = incoming_sid {
+            if let Some(mut reg_scope) = self.subagents.lock().unwrap().resolve_scope(sid) {
+                if let Some(exp) = explicit_tc {
+                    reg_scope.tool_call_id = Some(exp);
+                }
+                reg_scope
+            } else {
+                EventScope {
+                    tool_call_id: explicit_tc,
+                    session_id: None,
+                }
             }
         } else {
-            explicit_scope
+            EventScope {
+                tool_call_id: explicit_tc,
+                session_id: None,
+            }
         };
 
+        let scope_key = ScopeKey::from_scope(&scope);
         let string = |key: &str| u[key].as_str().map(str::to_owned);
         let events = match kind {
-            "state_update" if self.capturing_turn => {
-                let Some(state) = u["state"].as_str() else {
+            "subagent_update" => {
+                // Always register child sessions even before `capturing_turn` (e.g. session/resume replay).
+                let Some(enclosing_sid) = incoming_sid.or(self.session_id.as_deref()) else {
                     return vec![];
                 };
+                self.subagents
+                    .lock()
+                    .unwrap()
+                    .apply_subagent_update(enclosing_sid, update)
+                    .into_iter()
+                    .collect()
+            }
+            "state_update" => {
+                let Some((work_state, error_message)) = parse_state_update(update) else {
+                    return vec![];
+                };
+                if let Some(ref child_sid) = scope.session_id {
+                    self.subagents
+                        .lock()
+                        .unwrap()
+                        .apply_child_state_update(child_sid, work_state.clone());
+                }
+                if !self.capturing_turn {
+                    return vec![];
+                }
                 let mut events = Vec::new();
-                if state == "idle" {
+                if work_state.state == "idle" {
                     let usage = parse_usage_update(update);
                     if has_any_usage(&usage) {
-                        if scope.is_none() {
+                        if scope.is_root() {
                             self.merge_usage(&usage);
                         }
                         events.push(AgentTurnStreamEvent::UsageReported { usage });
                     }
-                    if let Some(message) = u.pointer("/error/message").and_then(Value::as_str) {
+                    if let Some(ref message) = error_message {
                         events.push(AgentTurnStreamEvent::Warning {
-                            message: message.into(),
+                            message: message.clone(),
                         });
                     }
                 }
                 events.push(AgentTurnStreamEvent::StateUpdated {
-                    state: state.into(),
-                    stop_reason: string("stopReason"),
+                    state: work_state.state,
+                    stop_reason: work_state.stop_reason,
+                    background: work_state.background,
+                    error_message,
                 });
                 events
+            }
+            "session_message" if self.capturing_turn => {
+                let Some(message_id) = non_empty_str(update.get("messageId")).map(str::to_owned)
+                else {
+                    return vec![];
+                };
+                let entry = self
+                    .session_messages
+                    .entry((scope_key.clone(), message_id.clone()))
+                    .or_default();
+                let patch_opt = |field: &mut Option<String>, key: &str| {
+                    if let Some(v) = update.get(key) {
+                        *field = match v {
+                            Value::Null => None,
+                            Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                            _ => field.clone(),
+                        };
+                    }
+                };
+                patch_opt(&mut entry.sender_session_id, "senderSessionId");
+                patch_opt(&mut entry.recipient_session_id, "recipientSessionId");
+                patch_opt(&mut entry.sender_message_id, "senderMessageId");
+                patch_opt(&mut entry.recipient_message_id, "recipientMessageId");
+                let text = update.get("content").map(|v| match v {
+                    Value::Null => String::new(),
+                    other => block_text(other),
+                });
+                vec![AgentTurnStreamEvent::SessionMessage {
+                    message_id,
+                    sender_session_id: entry.sender_session_id.clone(),
+                    recipient_session_id: entry.recipient_session_id.clone(),
+                    sender_message_id: entry.sender_message_id.clone(),
+                    recipient_message_id: entry.recipient_message_id.clone(),
+                    text,
+                }]
+            }
+            "session_message_chunk" if self.capturing_turn => {
+                let Some(message_id) = non_empty_str(update.get("messageId")).map(str::to_owned)
+                else {
+                    return vec![];
+                };
+                let text = extract_chunk_text(update);
+                if text.is_empty() {
+                    return vec![];
+                }
+                vec![AgentTurnStreamEvent::SessionMessageChunk { message_id, text }]
             }
             "terminal_update" | "terminal_output_chunk" if self.capturing_turn => {
                 let Some(terminal_id) = string("terminalId") else {
@@ -743,7 +1205,7 @@ impl AcpEventMapper {
                 }
                 let id = u["messageId"].as_str().unwrap_or_default();
                 let is_thought = kind.starts_with("agent_thought");
-                if let Some(ref sc) = scope {
+                if let Some(ref sc) = scope_key {
                     let store = if is_thought {
                         self.scoped_thoughts.entry(sc.clone()).or_default()
                     } else {
@@ -780,7 +1242,54 @@ impl AcpEventMapper {
                 let Some(tool_call_id) = string("toolCallId") else {
                     return vec![];
                 };
-                let (output, patch) = extract_tool_content(std::slice::from_ref(&u["content"]));
+                let (output, patch, session_refs) =
+                    extract_tool_content(std::slice::from_ref(&u["content"]));
+                if !session_refs.is_empty() {
+                    if scope.is_root() {
+                        let mut reg = self.subagents.lock().unwrap();
+                        for sid in &session_refs {
+                            reg.link_tool_call(sid, &tool_call_id);
+                        }
+                    }
+                    let entry = if let Some(ref sc) = scope_key {
+                        self.scoped_tool_calls
+                            .entry((sc.clone(), tool_call_id.clone()))
+                            .or_insert_with(|| TrackedToolCall {
+                                title: tool_call_id.clone(),
+                                status: "in_progress".to_string(),
+                                ..Default::default()
+                            })
+                    } else {
+                        self.tool_calls
+                            .entry(tool_call_id.clone())
+                            .or_insert_with(|| TrackedToolCall {
+                                title: tool_call_id.clone(),
+                                status: "in_progress".to_string(),
+                                ..Default::default()
+                            })
+                    };
+                    for sid in session_refs {
+                        if !entry.session_refs.contains(&sid) {
+                            entry.session_refs.push(sid);
+                        }
+                    }
+                    return vec![(
+                        scope,
+                        AgentTurnStreamEvent::ToolCall {
+                            tool_call_id,
+                            kind: entry.kind.clone(),
+                            title: entry.title.clone(),
+                            status: entry.status.clone(),
+                            locations: entry.locations.clone(),
+                            input_summary: entry.input_summary.clone(),
+                            output_summary: entry.output_summary.clone(),
+                            diff: entry.diff.clone(),
+                            truncated: false,
+                            original_bytes: None,
+                            session_refs: entry.session_refs.clone(),
+                        },
+                    )];
+                }
                 let diff = patch.is_some();
                 patch
                     .or(output)
@@ -801,7 +1310,7 @@ impl AcpEventMapper {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
-                if scope.is_none() {
+                if scope.is_root() {
                     if let Some(child_sid) = extract_child_session_id(u) {
                         if Some(child_sid.as_str()) != self.session_id.as_deref() {
                             self.child_session_scopes
@@ -809,7 +1318,7 @@ impl AcpEventMapper {
                         }
                     }
                 }
-                let entry = if let Some(ref sc) = scope {
+                let entry = if let Some(ref sc) = scope_key {
                     self.scoped_tool_calls
                         .entry((sc.clone(), tool_call_id.clone()))
                         .or_insert_with(|| TrackedToolCall {
@@ -853,12 +1362,25 @@ impl AcpEventMapper {
                     }
                 }
                 if let Some(content) = update.get("content").and_then(Value::as_array) {
-                    let (out_text, diff_text) = extract_tool_content(content);
+                    let (out_text, diff_text, session_refs) = extract_tool_content(content);
                     if let Some(o) = out_text {
                         entry.output_summary = Some(o);
                     }
                     if let Some(d) = diff_text {
                         entry.diff = Some(d);
+                    }
+                    if !session_refs.is_empty() {
+                        if scope.is_root() {
+                            let mut reg = self.subagents.lock().unwrap();
+                            for sid in &session_refs {
+                                reg.link_tool_call(sid, &tool_call_id);
+                            }
+                        }
+                        for sid in session_refs {
+                            if !entry.session_refs.contains(&sid) {
+                                entry.session_refs.push(sid);
+                            }
+                        }
                     }
                 }
 
@@ -873,6 +1395,7 @@ impl AcpEventMapper {
                     diff: entry.diff.clone(),
                     truncated: false,
                     original_bytes: None,
+                    session_refs: entry.session_refs.clone(),
                 }]
             }
             "plan" | "plan_update" | "plan_removed" => {
@@ -922,7 +1445,7 @@ impl AcpEventMapper {
             "usage_update" => {
                 let usage = parse_usage_update(update);
                 if has_any_usage(&usage) {
-                    if scope.is_none() {
+                    if scope.is_root() {
                         self.merge_usage(&usage);
                     }
                     if self.capturing_turn {
@@ -941,7 +1464,7 @@ impl AcpEventMapper {
                     .map(|arr| arr.iter().filter_map(parse_config_option).collect())
                     .unwrap_or_default();
                 if self.capturing_turn && u["configOptions"].is_array() {
-                    if scope.is_none() {
+                    if scope.is_root() {
                         self.latest_config = Some(config_options.clone());
                     }
                     vec![AgentTurnStreamEvent::ConfigUpdated {
@@ -975,7 +1498,7 @@ impl AcpEventMapper {
                 // Emitted right after `session/new|load` (before `capturing_turn` is enabled),
                 // so always forward it to clients rather than gating on `capturing_turn`.
                 let commands = parse_available_commands(update);
-                if scope.is_none() {
+                if scope.is_root() {
                     self.latest_available_commands = Some(commands.clone());
                 }
                 vec![AgentTurnStreamEvent::AvailableCommandsUpdated { commands }]
@@ -1037,9 +1560,10 @@ fn summarize_json_value(v: &Value) -> String {
     }
 }
 
-fn extract_tool_content(content: &[Value]) -> (Option<String>, Option<String>) {
+fn extract_tool_content(content: &[Value]) -> (Option<String>, Option<String>, Vec<String>) {
     let mut outputs = Vec::new();
     let mut diffs = Vec::new();
+    let mut session_refs = Vec::new();
     for item in content {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
         match kind {
@@ -1071,6 +1595,13 @@ fn extract_tool_content(content: &[Value]) -> (Option<String>, Option<String>) {
                     outputs.push(text.to_string());
                 }
             }
+            "session" => {
+                if let Some(sid) = non_empty_str(item.get("sessionId")) {
+                    if !session_refs.iter().any(|s| s == sid) {
+                        session_refs.push(sid.to_string());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1084,7 +1615,7 @@ fn extract_tool_content(content: &[Value]) -> (Option<String>, Option<String>) {
     } else {
         Some(diffs.join("\n"))
     };
-    (out, diff)
+    (out, diff, session_refs)
 }
 
 pub fn parse_usage_update(update: &serde_json::Map<String, Value>) -> AgentUsageInfo {
@@ -1285,7 +1816,7 @@ mod tests {
             "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "parent-reply" } }
         }));
         assert_eq!(p_ev.len(), 1);
-        assert_eq!(p_ev[0].0, None);
+        assert!(p_ev[0].0.is_root());
 
         // Parent launches subagent tool_call exposing child sessionId
         let tc_ev = mapper.map_session_update_scoped(&json!({
@@ -1299,8 +1830,11 @@ mod tests {
             }
         }));
         assert_eq!(tc_ev.len(), 1);
-        assert_eq!(tc_ev[0].0, None);
-        assert_eq!(mapper.resolve_session_scope("child_s1").as_deref(), Some("tc_sub_1"));
+        assert!(tc_ev[0].0.is_root());
+        assert_eq!(
+            mapper.resolve_session_scope("child_s1").tool_call_id.as_deref(),
+            Some("tc_sub_1")
+        );
 
         // Child sessionId events route with scope_tool_call_id = Some("tc_sub_1")
         let child_msg = mapper.map_session_update_scoped(&json!({
@@ -1308,14 +1842,15 @@ mod tests {
             "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "child-secret" } }
         }));
         assert_eq!(child_msg.len(), 1);
-        assert_eq!(child_msg[0].0.as_deref(), Some("tc_sub_1"));
+        assert_eq!(child_msg[0].0.tool_call_id.as_deref(), Some("tc_sub_1"));
+        assert_eq!(child_msg[0].0.session_id.as_deref(), Some("child_s1"));
 
         let child_usage = mapper.map_session_update_scoped(&json!({
             "sessionId": "child_s1",
             "update": { "sessionUpdate": "usage_update", "inputTokens": 9999 }
         }));
         assert_eq!(child_usage.len(), 1);
-        assert_eq!(child_usage[0].0.as_deref(), Some("tc_sub_1"));
+        assert_eq!(child_usage[0].0.tool_call_id.as_deref(), Some("tc_sub_1"));
 
         // Explicit _meta.parentToolUseId on same session also routes scoped
         let child_tool = mapper.map_session_update_scoped(&json!({
@@ -1329,7 +1864,7 @@ mod tests {
             }
         }));
         assert_eq!(child_tool.len(), 1);
-        assert_eq!(child_tool[0].0.as_deref(), Some("tc_sub_1"));
+        assert_eq!(child_tool[0].0.tool_call_id.as_deref(), Some("tc_sub_1"));
 
         // Unrelated sessionId with no binding is still dropped
         let stranger = mapper.map_session_update_scoped(&json!({
@@ -1341,5 +1876,224 @@ mod tests {
         // Parent final_text and usage remain clean
         assert_eq!(mapper.take_final_text(), "parent-reply");
         assert!(mapper.latest_usage().is_none());
+    }
+
+    #[test]
+    fn acp_subagents_spec_patch_nesting_messages_and_session_refs() {
+        let mut mapper = AcpEventMapper::new(None);
+        mapper.bind_root_session(
+            "root_s1".into(),
+            Some("/repo".into()),
+            vec!["/shared".into()],
+        );
+
+        // 1) Replay-time subagent_update (before capturing_turn) still registers the child!
+        let announced = mapper.map_session_update_scoped(&json!({
+            "sessionId": "root_s1",
+            "update": {
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child_1",
+                "title": "Explorer",
+                "description": "Searches files",
+                "capabilities": { "cancel": {} },
+                "state": { "state": "running" }
+            }
+        }));
+        assert_eq!(announced.len(), 1);
+        assert!(announced[0].0.is_root());
+        match &announced[0].1 {
+            AgentTurnStreamEvent::SubagentUpdated {
+                session_id,
+                parent_session_id,
+                title,
+                description,
+                can_cancel,
+                state,
+                cwd,
+                additional_directories,
+                ..
+            } => {
+                assert_eq!(session_id, "child_1");
+                assert_eq!(parent_session_id, "root_s1");
+                assert_eq!(title.as_deref(), Some("Explorer"));
+                assert_eq!(description.as_deref(), Some("Searches files"));
+                assert!(*can_cancel);
+                assert_eq!(state.as_deref(), Some("running"));
+                // Unset cwd / additionalDirectories inherit from root
+                assert_eq!(cwd.as_deref(), Some("/repo"));
+                assert_eq!(additional_directories.as_deref(), Some(&["/shared".to_string()][..]));
+            }
+            other => panic!("expected SubagentUpdated, got {other:?}"),
+        }
+
+        // 2) Patch semantics: omitted keeps previous, null clears, [] overrides without inheriting
+        let patched = mapper.map_session_update_scoped(&json!({
+            "sessionId": "root_s1",
+            "update": {
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child_1",
+                "description": null,
+                "capabilities": null,
+                "state": null,
+                "cwd": "/repo/wt1",
+                "additionalDirectories": []
+            }
+        }));
+        match &patched[0].1 {
+            AgentTurnStreamEvent::SubagentUpdated {
+                title,
+                description,
+                can_cancel,
+                state,
+                cwd,
+                additional_directories,
+                ..
+            } => {
+                assert_eq!(title.as_deref(), Some("Explorer")); // omitted -> preserved
+                assert!(description.is_none()); // null -> cleared
+                assert!(!*can_cancel); // null -> disabled
+                assert!(state.is_none()); // null -> unconfirmed (not idle!)
+                assert_eq!(cwd.as_deref(), Some("/repo/wt1"));
+                assert_eq!(additional_directories.as_deref(), Some(&[][..]));
+            }
+            other => panic!("expected SubagentUpdated, got {other:?}"),
+        }
+
+        // 3) Nested grandchild inherits child_1's cwd and additionalDirectories independently
+        let grand = mapper.map_session_update_scoped(&json!({
+            "sessionId": "child_1",
+            "update": {
+                "sessionUpdate": "subagent_update",
+                "sessionId": "grand_1",
+                "title": "Verifier"
+            }
+        }));
+        assert_eq!(grand[0].0.session_id.as_deref(), Some("child_1"));
+        match &grand[0].1 {
+            AgentTurnStreamEvent::SubagentUpdated {
+                session_id,
+                parent_session_id,
+                cwd,
+                additional_directories,
+                ..
+            } => {
+                assert_eq!(session_id, "grand_1");
+                assert_eq!(parent_session_id, "child_1");
+                assert_eq!(cwd.as_deref(), Some("/repo/wt1"));
+                assert_eq!(additional_directories.as_deref(), Some(&[][..]));
+            }
+            other => panic!("expected SubagentUpdated, got {other:?}"),
+        }
+
+        mapper.start_turn_capture();
+
+        // 4) ToolCallContent(type = "session") links display ref without creating ownership
+        let tc = mapper.map_session_update_scoped(&json!({
+            "sessionId": "root_s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_spawn",
+                "title": "Run explorer",
+                "content": [
+                    { "type": "session", "sessionId": "child_1" },
+                    { "type": "session", "sessionId": "unannounced_session" }
+                ]
+            }
+        }));
+        match &tc[0].1 {
+            AgentTurnStreamEvent::ToolCall { session_refs, .. } => {
+                assert_eq!(session_refs, &vec!["child_1".to_string(), "unannounced_session".to_string()]);
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+        // Unannounced session was NOT granted ownership by ToolCallContent(type="session")!
+        assert!(mapper
+            .map_session_update_scoped(&json!({
+                "sessionId": "unannounced_session",
+                "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "nope" } }
+            }))
+            .is_empty());
+
+        // 5) Child messages & session_message_chunk / session_message route with both session & linked tc
+        let chunk = mapper.map_session_update_scoped(&json!({
+            "sessionId": "child_1",
+            "update": {
+                "sessionUpdate": "session_message_chunk",
+                "messageId": "m_in_1",
+                "content": { "type": "text", "text": "Inspect Cargo.toml" }
+            }
+        }));
+        assert_eq!(chunk[0].0.session_id.as_deref(), Some("child_1"));
+        assert_eq!(chunk[0].0.tool_call_id.as_deref(), Some("tc_spawn"));
+        assert!(matches!(
+            &chunk[0].1,
+            AgentTurnStreamEvent::SessionMessageChunk { message_id, text }
+                if message_id == "m_in_1" && text == "Inspect Cargo.toml"
+        ));
+
+        let upsert = mapper.map_session_update_scoped(&json!({
+            "sessionId": "child_1",
+            "update": {
+                "sessionUpdate": "session_message",
+                "messageId": "m_in_1",
+                "senderSessionId": "root_s1",
+                "recipientSessionId": "child_1",
+                "senderMessageId": "m_out_1"
+            }
+        }));
+        assert!(matches!(
+            &upsert[0].1,
+            AgentTurnStreamEvent::SessionMessage {
+                message_id,
+                sender_session_id,
+                recipient_session_id,
+                sender_message_id,
+                text,
+                ..
+            } if message_id == "m_in_1"
+                && sender_session_id.as_deref() == Some("root_s1")
+                && recipient_session_id.as_deref() == Some("child_1")
+                && sender_message_id.as_deref() == Some("m_out_1")
+                && text.is_none()
+        ));
+
+        // 6) v2 state_update with background subagent + unknown state + error details
+        let bg = mapper.map_session_update_scoped(&json!({
+            "sessionId": "root_s1",
+            "update": {
+                "sessionUpdate": "state_update",
+                "state": "idle",
+                "stopReason": "error",
+                "error": { "code": -32000, "message": "upstream timeout" },
+                "background": [
+                    { "type": "subagent", "sessionId": "child_1" },
+                    { "type": "terminal", "terminalId": "t1" }
+                ]
+            }
+        }));
+        assert!(bg.iter().any(|(_, ev)| matches!(
+            ev,
+            AgentTurnStreamEvent::StateUpdated {
+                state,
+                stop_reason,
+                background: Some(items),
+                error_message: Some(err)
+            } if state == "idle"
+                && stop_reason.as_deref() == Some("error")
+                && err == "upstream timeout"
+                && items.len() == 2
+                && items[0] == AgentBackgroundWork::Subagent { session_id: "child_1".into() }
+        )));
+
+        // Child state_update mirrors into SubagentRegistry without affecting root
+        let child_unknown = mapper.map_session_update_scoped(&json!({
+            "sessionId": "child_1",
+            "update": { "sessionUpdate": "state_update", "state": "unknown" }
+        }));
+        assert_eq!(child_unknown[0].0.session_id.as_deref(), Some("child_1"));
+        assert!(matches!(
+            &child_unknown[0].1,
+            AgentTurnStreamEvent::StateUpdated { state, .. } if state == "unknown"
+        ));
     }
 }

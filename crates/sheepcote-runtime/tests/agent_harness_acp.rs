@@ -4180,3 +4180,1039 @@ async fn hosted_subagent_semaphore_isolation_depth_access_guard_and_cascade_canc
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn acp_v1_subagents_capability_and_scoped_permissions_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path().join("workspace");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let allowed_file = workdir.join("notes.txt");
+    std::fs::write(&allowed_file, "ok").unwrap();
+
+    let script = dir.path().join("mock-acp-v1-subagents.cjs");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env node
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let reqId = 100;
+const pending = new Map();
+let sawSubagentsCap = false;
+
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\n"); }
+function requestClient(method, params) {
+  const id = ++reqId;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    send({ jsonrpc: "2.0", id, method, params });
+  });
+}
+
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (!msg.method && msg.id !== undefined) {
+    const p = pending.get(msg.id);
+    if (p) { pending.delete(msg.id); p.resolve(msg.result); }
+    return;
+  }
+  const { id, method, params } = msg;
+  if (method === "initialize") {
+    if (params.protocolVersion === 2) {
+      send({ jsonrpc: "2.0", id, error: { code: -32022, message: "unsupported protocol version" } });
+      return;
+    }
+    sawSubagentsCap = Boolean(params.clientCapabilities && typeof params.clientCapabilities.subagents === "object");
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mock-v1-sub", version: "1.0.0" },
+        agentCapabilities: { loadSession: false }
+      }
+    });
+    return;
+  }
+  if (method === "session/new") {
+    send({ jsonrpc: "2.0", id, result: { sessionId: "v1_root_1" } });
+    return;
+  }
+  if (method === "session/prompt") {
+    if (!sawSubagentsCap) {
+      send({ jsonrpc: "2.0", id, error: { code: -32000, message: "client did not advertise subagents capability" } });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "v1_root_1",
+        update: {
+          sessionUpdate: "subagent_update",
+          sessionId: "v1_child_1",
+          title: "Auditor",
+          description: "Checks workspace",
+          capabilities: { cancel: {} },
+          state: { state: "running" }
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "v1_root_1",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_audit",
+          kind: "task",
+          title: "Run Auditor",
+          content: [{ type: "session", sessionId: "v1_child_1" }]
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "v1_child_1",
+        update: {
+          sessionUpdate: "session_message",
+          messageId: "m1",
+          senderSessionId: "v1_root_1",
+          recipientSessionId: "v1_child_1",
+          content: [{ type: "text", text: "Audit workspace" }]
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "v1_child_1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "child-internal-output" }
+        }
+      }
+    });
+    // Child permission request outside allowed_roots must be denied by SandboxGuard
+    const denied = await requestClient("session/request_permission", {
+      sessionId: "v1_child_1",
+      toolCall: {
+        toolCallId: "tc_child_escape",
+        kind: "read",
+        title: "Read /etc/passwd",
+        locations: [{ path: "/etc/passwd" }]
+      },
+      options: [
+        { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+        { optionId: "reject_once", name: "Reject", kind: "reject_once" }
+      ]
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "v1_root_1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `parent-done:${denied.outcome.optionId}` }
+        }
+      }
+    });
+    send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+  }
+});
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let harness = AcpHarness::new(
+        "v1-sub".into(),
+        make_mock_profile(&script),
+        30,
+        5,
+        1024 * 1024,
+    );
+    let log = TurnEventLog::new(256 * 1024, 512, None);
+    let sink = TurnEventLogSink::new(log.clone(), None);
+    let pending = PendingPermissionRegistry::new();
+    let refused = Arc::new(Mutex::new(Vec::new()));
+    let sb = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+        vec![dunce::canonicalize(&workdir).unwrap()],
+        vec![],
+        vec![],
+    )));
+    let perms = CompositePermissionBroker::new(
+        sb,
+        AgentAccessLevel::Workspace,
+        ApprovalMode::Policy,
+        5_000,
+        sink.clone(),
+        pending,
+        refused.clone(),
+        None,
+    );
+
+    let outcome = harness
+        .run_turn(
+            TurnRequest {
+                turn_id: "t_v1_sub".into(),
+                session_id: "s_v1_sub".into(),
+                native_session_id: None,
+                prompt: vec![ResolvedPromptBlock::Text { text: "go".into() }],
+                cwd: dunce::canonicalize(&workdir).unwrap(),
+                extra_dirs: vec![],
+                model: None,
+                effort: None,
+                mode: None,
+                config_overrides: BTreeMap::new(),
+                access: AgentAccessLevel::Workspace,
+                env: BTreeMap::new(),
+                mcp_servers: vec![],
+            },
+            CancellationToken::new(),
+            sink,
+            perms,
+            HostBridges::default(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.final_text, "parent-done:reject_once");
+    assert_eq!(refused.lock().unwrap().len(), 1);
+
+    let (_, events, _) = log.read_after(0);
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        AgentTurnStreamEvent::SubagentUpdated {
+            session_id,
+            parent_session_id,
+            can_cancel: true,
+            ..
+        } if session_id == "v1_child_1" && parent_session_id == "v1_root_1"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        AgentTurnStreamEvent::ToolCall { session_refs, .. } if session_refs == &vec!["v1_child_1".to_string()]
+    )));
+    assert!(events.iter().any(|e| {
+        e.scope_session_id.as_deref() == Some("v1_child_1")
+            && e.scope_tool_call_id.as_deref() == Some("tc_audit")
+            && matches!(&e.event, AgentTurnStreamEvent::SessionMessage { message_id, .. } if message_id == "m1")
+    }));
+    assert!(events.iter().any(|e| {
+        e.scope_session_id.as_deref() == Some("v1_child_1")
+            && matches!(&e.event, AgentTurnStreamEvent::PermissionResolved { decision, decided_by, .. } if decision == "denied" && decided_by == "sandbox_guard")
+    }));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_v2_reusable_subagent_and_capability_gated_cancel_e2e() {
+    use sheepcote_runtime::harness::manager::HarnessManager;
+    use sheepcote_runtime::harness::{WorkerTurnAttachParams, WorkerTurnStartParams};
+
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path().join("workspace");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let script = dir.path().join("mock-acp-v2-subagents.cjs");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env node
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let turn = 0;
+let cancelledSessions = [];
+
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\n"); }
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const { id, method, params } = msg;
+  if (method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: 2,
+        info: { name: "mock-v2-sub", version: "2.0.0" },
+        capabilities: { session: {} }
+      }
+    });
+    return;
+  }
+  if (method === "session/new") {
+    send({ jsonrpc: "2.0", id, result: { sessionId: "v2_root" } });
+    return;
+  }
+  if (method === "session/cancel") {
+    cancelledSessions.push(params.sessionId);
+    if (params.sessionId === "v2_child_cancelable") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "v2_child_cancelable",
+          update: { sessionUpdate: "state_update", state: "idle", stopReason: "cancelled" }
+        }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "v2_root",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "m2",
+            content: { type: "text", text: `turn2-done:${cancelledSessions.join(",")}` }
+          }
+        }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "v2_root",
+          update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" }
+        }
+      });
+    }
+    return;
+  }
+  if (method === "session/prompt") {
+    turn += 1;
+    send({ jsonrpc: "2.0", id, result: { messageId: `pm_${turn}` } });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "v2_root", update: { sessionUpdate: "state_update", state: "running" } }
+    });
+    if (turn === 1) {
+      // Announce two children in turn 1: one cancelable, one non-cancelable
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "v2_root",
+          update: {
+            sessionUpdate: "subagent_update",
+            sessionId: "v2_child_cancelable",
+            title: "Worker A",
+            capabilities: { cancel: {} },
+            state: { state: "idle", stopReason: "end_turn" }
+          }
+        }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "v2_root",
+          update: {
+            sessionUpdate: "subagent_update",
+            sessionId: "v2_child_locked",
+            title: "Worker B"
+          }
+        }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "v2_root",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "m1",
+            content: { type: "text", text: "turn1-ok" }
+          }
+        }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "v2_root",
+          update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" }
+        }
+      });
+    } else {
+      // Turn 2 reuses both children WITHOUT re-announcing subagent_update!
+      // Emit a child idle update first to prove it does NOT end parent Turn 2.
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "v2_child_locked",
+          update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" }
+        }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "v2_child_cancelable",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "cm2",
+            content: { type: "text", text: "child-working-turn2" }
+          }
+        }
+      });
+      // Now wait for client CancelSubagent("v2_child_cancelable") to finish Turn 2!
+    }
+  }
+});
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert("v2sub".into(), make_mock_profile(&script));
+    let cfg = WorkerConfig {
+        state_dir: dir.path().join("v2sub_state"),
+        machine_allowed_roots: vec![dunce::canonicalize(&workdir).unwrap()],
+        agent_profiles: profiles,
+        ..Default::default()
+    };
+    let sandbox = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+        cfg.machine_allowed_roots.clone(),
+        cfg.allowed_exec_prefixes.clone(),
+        cfg.strip_env_prefixes.clone(),
+    )));
+    let mgr = HarnessManager::new("w_v2sub".into(), &cfg, sandbox);
+
+    // Turn 1: establish root session & announce children
+    mgr.turn_start(WorkerTurnStartParams {
+        turn_id: "t_v2_1".into(),
+        session_id: "s_v2".into(),
+        profile_id: "v2sub".into(),
+        native_session_id: None,
+        cwd: Some(workdir.to_string_lossy().into_owned()),
+        extra_dirs: vec![],
+        prompt: vec![AgentPromptBlock::Text { text: "turn1".into() }],
+        model: None,
+        effort: None,
+        mode: None,
+        config_overrides: BTreeMap::new(),
+        access: AgentAccessLevel::Workspace,
+        approval_mode: ApprovalMode::Policy,
+        permission_timeout_ms: None,
+        mcp_servers: vec![],
+        session_mcp_servers: vec![],
+        principal_id: Some("alice".into()),
+        idempotency_key: None,
+        parent_session_id: None,
+        parent_turn_id: None,
+        parent_tool_call_id: None,
+        role_label: None,
+    })
+    .await
+    .unwrap();
+
+    for _ in 0..60 {
+        if mgr.active_turn_ids().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(mgr.active_turn_ids().is_empty());
+
+    // Turn 2: reuse warm connection, attach stream, test capability-gated CancelSubagent
+    mgr.turn_start(WorkerTurnStartParams {
+        turn_id: "t_v2_2".into(),
+        session_id: "s_v2".into(),
+        profile_id: "v2sub".into(),
+        native_session_id: Some("v2_root".into()),
+        cwd: Some(workdir.to_string_lossy().into_owned()),
+        extra_dirs: vec![],
+        prompt: vec![AgentPromptBlock::Text { text: "turn2".into() }],
+        model: None,
+        effort: None,
+        mode: None,
+        config_overrides: BTreeMap::new(),
+        access: AgentAccessLevel::Workspace,
+        approval_mode: ApprovalMode::Policy,
+        permission_timeout_ms: None,
+        mcp_servers: vec![],
+        session_mcp_servers: vec![],
+        principal_id: Some("alice".into()),
+        idempotency_key: None,
+        parent_session_id: None,
+        parent_turn_id: None,
+        parent_tool_call_id: None,
+        role_label: None,
+    })
+    .await
+    .unwrap();
+
+    let (client_tr, server_tr) =
+        InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 64);
+    let client_sess = spawn_framed_session(
+        PrincipalRecord::local_admin(),
+        client_tr,
+        Arc::new(DummyClientHandler),
+        SessionRegistry::new(),
+        SessionConfig {
+            is_initiator: true,
+            enable_keepalive: false,
+            ..SessionConfig::client_default()
+        },
+    );
+    let server_sess = spawn_framed_session(
+        PrincipalRecord::local_admin(),
+        server_tr,
+        Arc::new(DummyClientHandler),
+        SessionRegistry::new(),
+        SessionConfig {
+            is_initiator: false,
+            enable_keepalive: false,
+            ..SessionConfig::client_default()
+        },
+    );
+
+    let att = mgr
+        .turn_attach(
+            &server_sess,
+            WorkerTurnAttachParams {
+                session_id: "s_v2".into(),
+                turn_id: "t_v2_2".into(),
+                after_seq: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut rx = client_sess.register_channel(att.channel, 64);
+
+    let mut seen = Vec::new();
+    let mut sent_cancels = false;
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = rx.recv().await {
+            if frame.kind == FrameKind::Data {
+                client_sess.send_credit(att.channel, frame.payload.len() as u32);
+                let env: AgentTurnStreamEnvelope = serde_json::from_slice(&frame.payload).unwrap();
+                if !sent_cancels
+                    && env.scope_session_id.as_deref() == Some("v2_child_cancelable")
+                    && matches!(&env.event, AgentTurnStreamEvent::TextDelta { text } if text == "child-working-turn2")
+                {
+                    sent_cancels = true;
+                    // 1) Non-cancelable child must be rejected locally (Warning, no wire cancel)
+                    client_sess.send_frame(Frame::data(
+                        att.channel,
+                        serde_json::to_vec(&AgentTurnClientFrame::CancelSubagent {
+                            session_id: "v2_child_locked".into(),
+                            reason: Some("try".into()),
+                        })
+                        .unwrap(),
+                    ));
+                    // 2) Cancelable child sends wire session/cancel(v2_child_cancelable)
+                    client_sess.send_frame(Frame::data(
+                        att.channel,
+                        serde_json::to_vec(&AgentTurnClientFrame::CancelSubagent {
+                            session_id: "v2_child_cancelable".into(),
+                            reason: Some("stop child".into()),
+                        })
+                        .unwrap(),
+                    ));
+                }
+                let done = matches!(env.event, AgentTurnStreamEvent::TurnCompleted { .. });
+                seen.push(env);
+                if done {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await
+    .expect("turn 2 timed out");
+    assert!(completed);
+
+    // Warm turn re-emitted prior subagents
+    assert!(seen.iter().any(|e| matches!(
+        &e.event,
+        AgentTurnStreamEvent::SubagentUpdated { session_id, can_cancel: true, .. }
+            if session_id == "v2_child_cancelable"
+    )));
+    // Non-cancelable child produced a non-fatal Warning
+    assert!(seen.iter().any(|e| matches!(
+        &e.event,
+        AgentTurnStreamEvent::Warning { message }
+            if message.contains("v2_child_locked") && message.contains("capabilities.cancel")
+    )));
+    // Only v2_child_cancelable reached wire session/cancel, and parent completed normally
+    assert!(seen.iter().any(|e| matches!(
+        &e.event,
+        AgentTurnStreamEvent::TurnCompleted { stop_reason, final_text, .. }
+            if stop_reason == "end_turn" && final_text == "turn2-done:v2_child_cancelable"
+    )));
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_v2_detached_background_subagent_session_attach_permissions_cancel_and_reaper_guard_e2e()
+{
+    use sheepcote_proto::methods::{AgentBackgroundWork, AgentSessionAttachResult};
+
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path().join("workspace");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let target_file = workdir.join("bg.txt");
+    std::fs::write(&target_file, "hello").unwrap();
+
+    let script = dir.path().join("mock-acp-v2-detached-bg.cjs");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/usr/bin/env node
+const readline = require("readline");
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+let reqId = 500;
+const pending = new Map();
+
+function send(obj) {{ process.stdout.write(JSON.stringify(obj) + "\n"); }}
+function requestClient(method, params) {{
+  const id = ++reqId;
+  return new Promise((resolve, reject) => {{
+    pending.set(id, {{ resolve, reject }});
+    send({{ jsonrpc: "2.0", id, method, params }});
+  }});
+}}
+
+rl.on("line", async (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (!msg.method && msg.id !== undefined) {{
+    const p = pending.get(msg.id);
+    if (p) {{ pending.delete(msg.id); p.resolve(msg.result); }}
+    return;
+  }}
+  const {{ id, method, params }} = msg;
+  if (method === "initialize") {{
+    send({{
+      jsonrpc: "2.0",
+      id,
+      result: {{
+        protocolVersion: 2,
+        info: {{ name: "mock-v2-bg", version: "2.0.0" }},
+        capabilities: {{ session: {{}} }}
+      }}
+    }});
+    return;
+  }}
+  if (method === "session/new") {{
+    send({{ jsonrpc: "2.0", id, result: {{ sessionId: "v2_bg_root" }} }});
+    return;
+  }}
+  if (method === "session/cancel") {{
+    if (params.sessionId === "bg_child_1") {{
+      send({{
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {{
+          sessionId: "bg_child_1",
+          update: {{ sessionUpdate: "state_update", state: "idle", stopReason: "cancelled" }}
+        }}
+      }});
+      send({{
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {{
+          sessionId: "v2_bg_root",
+          update: {{ sessionUpdate: "state_update", state: "idle", background: [] }}
+        }}
+      }});
+    }}
+    return;
+  }}
+  if (method === "session/prompt") {{
+    send({{ jsonrpc: "2.0", id, result: {{ messageId: "pm_bg_1" }} }});
+    send({{
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {{ sessionId: "v2_bg_root", update: {{ sessionUpdate: "state_update", state: "running" }} }}
+    }});
+    send({{
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {{
+        sessionId: "v2_bg_root",
+        update: {{
+          sessionUpdate: "subagent_update",
+          sessionId: "bg_child_1",
+          title: "Background Watcher",
+          capabilities: {{ cancel: {{}} }},
+          state: {{ state: "running" }}
+        }}
+      }}
+    }});
+    send({{
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {{
+        sessionId: "v2_bg_root",
+        update: {{
+          sessionUpdate: "agent_message_chunk",
+          messageId: "rm_1",
+          content: {{ type: "text", text: "foreground-finished" }}
+        }}
+      }}
+    }});
+    // Parent finishes foreground turn while bg_child_1 stays detached in background!
+    send({{
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {{
+        sessionId: "v2_bg_root",
+        update: {{
+          sessionUpdate: "state_update",
+          state: "idle",
+          stopReason: "end_turn",
+          background: [{{ type: "subagent", sessionId: "bg_child_1" }}]
+        }}
+      }}
+    }});
+
+    // Sleep past Worker's 1s agent_idle_timeout_s to verify idle reaper does NOT kill us!
+    setTimeout(async () => {{
+      send({{
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {{
+          sessionId: "bg_child_1",
+          update: {{
+            sessionUpdate: "agent_message_chunk",
+            messageId: "bgm_1",
+            content: {{ type: "text", text: "bg-post-idle-alive" }}
+          }}
+        }}
+      }});
+      const perm = await requestClient("session/request_permission", {{
+        sessionId: "bg_child_1",
+        toolCall: {{
+          toolCallId: "tc_bg_edit",
+          kind: "edit",
+          title: "Edit bg.txt",
+          locations: [{{ path: {} }}]
+        }},
+        options: [
+          {{ optionId: "opt_allow", name: "Allow", kind: "allow_once" }},
+          {{ optionId: "opt_deny", name: "Deny", kind: "reject_once" }}
+        ]
+      }});
+      send({{
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {{
+          sessionId: "bg_child_1",
+          update: {{
+            sessionUpdate: "agent_message_chunk",
+            messageId: "bgm_2",
+            content: {{ type: "text", text: `bg-after-perm:${{perm.outcome.optionId}}` }}
+          }}
+        }}
+      }});
+    }}, 1250);
+  }}
+}});
+"#,
+            serde_json::to_string(&dunce::canonicalize(&target_file).unwrap().to_string_lossy().into_owned()).unwrap()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let alice_rec = PrincipalRecord::local_admin();
+    let cloud = CloudRuntime::start(
+        CloudConfig {
+            state_dir: dir.path().join("cloud_bg_state"),
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert("bgv2".into(), make_mock_profile(&script));
+    let worker = WorkerRuntime::new(
+        "local".into(),
+        WorkerConfig {
+            state_dir: dir.path().join("worker_bg_state"),
+            machine_allowed_roots: vec![dunce::canonicalize(&workdir).unwrap()],
+            agent_profiles: profiles,
+            agent_idle_timeout_s: 1, // Aggressive 1s reaper to prove background guard works!
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // Connect Worker <-> Cloud tunnel via standard framed registration
+    let (cloud_side, worker_side) =
+        InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
+    cloud
+        .accept_session(PrincipalRecord::local_admin(), cloud_side)
+        .await;
+    let _worker_sess = worker
+        .register_over_framed_transport(worker_side, Some("local"))
+        .await
+        .unwrap();
+
+    // Non-framed `agent.session_attach` MUST fail with UnsupportedMode
+    let non_framed_ctx = CallContext::new(alice_rec.clone(), TransportKind::Local, 99);
+    let non_framed = cloud
+        .dispatch(
+            &non_framed_ctx,
+            RpcRequest::new(
+                RpcId::Number(1),
+                "agent.session_attach",
+                json!({ "session_id": "any" }),
+            ),
+        )
+        .await;
+    assert_eq!(non_framed.error.unwrap().kind(), ErrorKind::UnsupportedMode);
+
+    let client = connect_framed_client(&cloud, alice_rec.clone());
+
+    // Open session & start Turn 1 with Interactive approval mode
+    let sess_rec: AgentSessionRecord = serde_json::from_value(
+        client
+            .call_rpc(
+                "agent.session_open",
+                json!({
+                    "machine": "local",
+                    "profile_id": "bgv2",
+                    "cwd": workdir.to_string_lossy()
+                }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+
+    let started: AgentTurnStartResult = serde_json::from_value(
+        client
+            .call_rpc(
+                "agent.turn_start",
+                json!({
+                    "session_id": sess_rec.session_id,
+                    "prompt": [{ "type": "text", "text": "launch bg watcher" }],
+                    "approval_mode": "interactive",
+                    "permission_timeout_ms": 10000
+                }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Wait for Turn 1 foreground work to complete (root goes idle while bg_child_1 keeps running!)
+    let turn_att: AgentTurnAttachResult = serde_json::from_value(
+        client
+            .call_rpc(
+                "agent.turn_attach",
+                json!({
+                    "session_id": sess_rec.session_id,
+                    "turn_id": started.turn_id
+                }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let mut turn_rx = client.register_channel(turn_att.channel, 64);
+    let mut turn1_done = false;
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(f) = turn_rx.recv().await {
+            if f.kind == FrameKind::Data {
+                client.send_credit(turn_att.channel, f.payload.len() as u32);
+                let env: AgentTurnStreamEnvelope = serde_json::from_slice(&f.payload).unwrap();
+                if matches!(env.event, AgentTurnStreamEvent::TurnCompleted { .. }) {
+                    turn1_done = true;
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(turn1_done, "Turn 1 must complete foreground work while child stays in background");
+
+    // Wait until Worker reports zero active turns (proving parent is completely idle)
+    for _ in 0..40 {
+        if worker.harness.active_turn_ids().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(worker.harness.active_turn_ids().is_empty());
+
+    // Now attach to the session-level stream via Cloud->Worker relay!
+    let sess_att: AgentSessionAttachResult = serde_json::from_value(
+        client
+            .call_rpc(
+                "agent.session_attach",
+                json!({ "session_id": sess_rec.session_id }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let mut sess_rx = client.register_channel(sess_att.channel, 64);
+
+    let mut saw_subagent_announcement = false;
+    let mut saw_post_idle_text = false;
+    let mut saw_after_perm_text = false;
+    let mut saw_child_cancelled = false;
+    let mut saw_bg_drained = false;
+
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while let Some(f) = sess_rx.recv().await {
+            if f.kind == FrameKind::Data {
+                client.send_credit(sess_att.channel, f.payload.len() as u32);
+                let env: AgentTurnStreamEnvelope = serde_json::from_slice(&f.payload).unwrap();
+                match &env.event {
+                    AgentTurnStreamEvent::SubagentUpdated {
+                        session_id,
+                        can_cancel: true,
+                        ..
+                    } if session_id == "bg_child_1" => {
+                        saw_subagent_announcement = true;
+                    }
+                    AgentTurnStreamEvent::TextDelta { text }
+                        if env.scope_session_id.as_deref() == Some("bg_child_1") =>
+                    {
+                        if text == "bg-post-idle-alive" {
+                            saw_post_idle_text = true;
+                        } else if text == "bg-after-perm:opt_allow" {
+                            saw_after_perm_text = true;
+                            // Cancel the detached child while root is STILL idle!
+                            client.send_frame(Frame::data(
+                                sess_att.channel,
+                                serde_json::to_vec(&AgentTurnClientFrame::CancelSubagent {
+                                    session_id: "bg_child_1".into(),
+                                    reason: Some("done watching".into()),
+                                })
+                                .unwrap(),
+                            ));
+                        }
+                    }
+                    AgentTurnStreamEvent::PermissionRequested { request_id, .. }
+                        if env.scope_session_id.as_deref() == Some("bg_child_1") =>
+                    {
+                        // Approve detached child's post-idle permission prompt over session_attach!
+                        client.send_frame(Frame::data(
+                            sess_att.channel,
+                            serde_json::to_vec(&AgentTurnClientFrame::PermissionResponse {
+                                request_id: request_id.clone(),
+                                option_id: Some("opt_allow".into()),
+                                allow: None,
+                                remember: None,
+                            })
+                            .unwrap(),
+                        ));
+                    }
+                    AgentTurnStreamEvent::StateUpdated {
+                        state,
+                        stop_reason,
+                        background,
+                        ..
+                    } => {
+                        if env.scope_session_id.as_deref() == Some("bg_child_1")
+                            && state == "idle"
+                            && stop_reason.as_deref() == Some("cancelled")
+                        {
+                            saw_child_cancelled = true;
+                        }
+                        if env.scope_session_id.is_none()
+                            && state == "idle"
+                            && background.as_deref() == Some(&[][..])
+                        {
+                            saw_bg_drained = true;
+                            break;
+                        }
+                        if env.scope_session_id.is_none()
+                            && background.as_deref()
+                                == Some(&[AgentBackgroundWork::Subagent {
+                                    session_id: "bg_child_1".into(),
+                                }][..])
+                        {
+                            // Initial idle snapshot with active background subagent observed.
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for detached background subagent lifecycle");
+
+    assert!(saw_subagent_announcement, "must see SubagentUpdated on session_attach");
+    assert!(
+        saw_post_idle_text,
+        "detached subagent must survive >1s idle timeout and stream post-idle output"
+    );
+    assert!(
+        saw_after_perm_text,
+        "post-idle permission prompt on session_attach must succeed"
+    );
+    assert!(
+        saw_child_cancelled,
+        "CancelSubagent while root is idle must cancel bg_child_1"
+    );
+    assert!(saw_bg_drained, "root must report background: [] after child cancels");
+
+    // Closing the session closes the attached session stream cleanly!
+    let close_r = client
+        .call_rpc(
+            "agent.session_close",
+            json!({ "session_id": sess_rec.session_id }),
+        )
+        .await
+        .unwrap();
+    assert!(close_r.error.is_none());
+
+    let saw_close = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(f) = sess_rx.recv().await {
+            if f.kind == FrameKind::Close {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(saw_close, "agent.session_close must cleanly close session_attach channel");
+
+    worker.shutdown();
+    cloud.shutdown();
+}

@@ -12,9 +12,9 @@ use crate::harness::permission::{
 };
 use crate::harness::{
     now_unix_ms, ForkSessionRequest, ForkSessionResult, Harness, HarnessError, HostBridges,
-    ResolvedPromptBlock, TurnOutcome, TurnRequest, WorkerActiveTurnsResult,
-    WorkerSessionCloseParams, WorkerSessionForkParams, WorkerTurnAttachParams,
-    WorkerTurnCancelParams, WorkerTurnStartParams, WorkerTurnSteerParams,
+    IdleSessionListener, ResolvedPromptBlock, TurnOutcome, TurnRequest, WorkerActiveTurnsResult,
+    WorkerSessionAttachParams, WorkerSessionCloseParams, WorkerSessionForkParams,
+    WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnStartParams, WorkerTurnSteerParams,
 };
 use crate::local_sessions::WeakLocalSessionStore;
 use crate::security::WorkerLocalSandbox;
@@ -23,10 +23,10 @@ use sheepcote_core::config::{AgentProfileConfig, WorkerConfig};
 use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind};
 use sheepcote_proto::methods::{
     AgentAccessLevel, AgentProfileInfo, AgentProfileListResult, AgentPromptBlock,
-    AgentSessionCloseResult, AgentTurnAttachResult, AgentTurnCancelResult, AgentTurnClientFrame,
-    AgentTurnDelivery, AgentTurnGetResult, AgentTurnStartResult, AgentTurnState,
-    AgentTurnSteerMode, AgentTurnSteerResult, AgentTurnStreamEnvelope, AgentTurnStreamEvent,
-    ApprovalMode, McpServerSpec, WorkerEvent,
+    AgentSessionAttachResult, AgentSessionCloseResult, AgentTurnAttachResult,
+    AgentTurnCancelResult, AgentTurnClientFrame, AgentTurnDelivery, AgentTurnGetResult,
+    AgentTurnStartResult, AgentTurnState, AgentTurnSteerMode, AgentTurnSteerResult,
+    AgentTurnStreamEnvelope, AgentTurnStreamEvent, ApprovalMode, McpServerSpec, WorkerEvent,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -54,6 +54,7 @@ struct ManagedTurn {
     turn_id: String,
     session_id: String,
     parent_session_id: Option<String>,
+    harness: Arc<AcpHarness>,
     state: Mutex<AgentTurnState>,
     log: Arc<TurnEventLog>,
     pending_perms: Arc<PendingPermissionRegistry>,
@@ -78,6 +79,15 @@ impl ManagedTurn {
             *self.completed_at.lock().unwrap() = Some(Instant::now());
         }
     }
+}
+
+struct ManagedSessionStream {
+    session_id: String,
+    harness: Mutex<Arc<AcpHarness>>,
+    log: Arc<TurnEventLog>,
+    pending_perms: Arc<PendingPermissionRegistry>,
+    cancel: CancellationToken,
+    active_attach: Mutex<Option<ActiveAttachSlot>>,
 }
 
 struct RegisteredProfile {
@@ -149,6 +159,9 @@ struct ManagerInner {
     subagent_concurrency_sem: RwLock<Arc<Semaphore>>,
     session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     turns: Mutex<HashMap<String, Arc<ManagedTurn>>>,
+    /// Session-scoped event streams carrying detached/background ACP subagent updates & permissions
+    /// continuously across turns and idle periods (`agent.session_attach`).
+    session_streams: Mutex<HashMap<String, Arc<ManagedSessionStream>>>,
     /// FIFO prompts accepted by `agent.turn_steer` with `delivery = queue`, drained when the
     /// session's running turn reaches a terminal state.
     steer_queue: Mutex<HashMap<String, VecDeque<WorkerTurnStartParams>>>,
@@ -193,6 +206,7 @@ impl HarnessManager {
                 subagent_concurrency_sem: RwLock::new(subagent_sem),
                 session_locks: Mutex::new(HashMap::new()),
                 turns: Mutex::new(HashMap::new()),
+                session_streams: Mutex::new(HashMap::new()),
                 steer_queue: Mutex::new(HashMap::new()),
                 turn_start_dedup: Mutex::new(HashMap::new()),
                 fork_dedup: Mutex::new(HashMap::new()),
@@ -340,6 +354,18 @@ impl HarnessManager {
         for t in turns {
             t.cancel.cancel();
         }
+        let streams: Vec<Arc<ManagedSessionStream>> = self
+            .inner
+            .session_streams
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
+        for s in streams {
+            s.cancel.cancel();
+            s.log.mark_finished();
+        }
         // Shutdown never resumes queued `turn_steer` prompts or retains ephemeral session MCPs.
         self.inner.steer_queue.lock().unwrap().clear();
         self.inner.session_mcp_servers.lock().unwrap().clear();
@@ -363,6 +389,18 @@ impl HarnessManager {
             self.inner.turns.lock().unwrap().values().cloned().collect();
         for t in turns {
             t.cancel.cancel();
+        }
+        let streams: Vec<Arc<ManagedSessionStream>> = self
+            .inner
+            .session_streams
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
+        for s in streams {
+            s.cancel.cancel();
+            s.log.mark_finished();
         }
         self.inner.steer_queue.lock().unwrap().clear();
         self.inner.session_mcp_servers.lock().unwrap().clear();
@@ -884,6 +922,7 @@ impl HarnessManager {
             turn_id: params.turn_id.clone(),
             session_id: params.session_id.clone(),
             parent_session_id: params.parent_session_id.clone(),
+            harness: Arc::clone(&harness),
             state: Mutex::new(AgentTurnState::Running),
             log: Arc::clone(&log),
             pending_perms: Arc::clone(&pending_perms),
@@ -990,6 +1029,29 @@ impl HarnessManager {
             })),
         );
 
+        let session_stream =
+            self.get_or_create_session_stream(&params.session_id, Arc::clone(&harness), &limits);
+        let idle_sink = TurnEventLogSink::new(Arc::clone(&session_stream.log), None);
+        let idle_refused = Arc::new(Mutex::new(Vec::new()));
+        let idle_permissions = CompositePermissionBroker::new(
+            Arc::clone(&self.inner.sandbox),
+            effective_access,
+            params.approval_mode,
+            perm_timeout_ms,
+            idle_sink.clone(),
+            Arc::clone(&session_stream.pending_perms),
+            idle_refused,
+            None,
+        );
+        let host_bridges = HostBridges {
+            idle_session: Some(IdleSessionListener {
+                sink: idle_sink,
+                permissions: idle_permissions,
+                cancel: session_stream.cancel.clone(),
+            }),
+            ..HostBridges::default()
+        };
+
         let turn_req = TurnRequest {
             turn_id: params.turn_id.clone(),
             session_id: params.session_id.clone(),
@@ -1051,13 +1113,7 @@ impl HarnessManager {
             });
 
             let res = harness
-                .run_turn(
-                    turn_req,
-                    cancel.clone(),
-                    sink,
-                    permissions,
-                    HostBridges::default(),
-                )
+                .run_turn(turn_req, cancel.clone(), sink, permissions, host_bridges)
                 .await;
 
             watchdog_handle.abort();
@@ -1311,6 +1367,7 @@ impl HarnessManager {
                             seq: 0,
                             timestamp_ms: now_unix_ms(),
                             scope_tool_call_id: None,
+                            scope_session_id: None,
                             event: AgentTurnStreamEvent::EventsTruncated { dropped_before_seq },
                         };
                         if !send_envelope_with_stall_timeout(&sess, ch, &env, stall_timeout).await {
@@ -1344,9 +1401,7 @@ impl HarnessManager {
                 // already passed its original log entry, re-push it so the new client can answer!
                 if !sent_pending_repush {
                     sent_pending_repush = true;
-                    for (scope_tool_call_id, pending_ev) in
-                        turn_clone.pending_perms.pending_events()
-                    {
+                    for (scope, pending_ev) in turn_clone.pending_perms.pending_events() {
                         if let AgentTurnStreamEvent::PermissionRequested {
                             ref request_id, ..
                         } = pending_ev
@@ -1355,7 +1410,8 @@ impl HarnessManager {
                                 let env = AgentTurnStreamEnvelope {
                                     seq: cursor,
                                     timestamp_ms: now_unix_ms(),
-                                    scope_tool_call_id,
+                                    scope_tool_call_id: scope.tool_call_id,
+                                    scope_session_id: scope.session_id,
                                     event: pending_ev,
                                 };
                                 if !send_envelope_with_stall_timeout(&sess, ch, &env, stall_timeout)
@@ -1438,6 +1494,231 @@ impl HarnessManager {
             turn_id: params.turn_id,
             session_id: params.session_id,
             state: state_snapshot,
+        })
+    }
+
+    fn get_or_create_session_stream(
+        &self,
+        session_id: &str,
+        harness: Arc<AcpHarness>,
+        limits: &RuntimeLimits,
+    ) -> Arc<ManagedSessionStream> {
+        let mut map = self.inner.session_streams.lock().unwrap();
+        if let Some(existing) = map.get(session_id) {
+            *existing.harness.lock().unwrap() = harness;
+            return Arc::clone(existing);
+        }
+        let mgr_for_budget = self.clone();
+        let budget_cb: BudgetDeltaCallback = Arc::new(move |delta: isize| {
+            mgr_for_budget.adjust_global_budget(delta);
+        });
+        let stream = Arc::new(ManagedSessionStream {
+            session_id: session_id.to_string(),
+            harness: Mutex::new(harness),
+            log: TurnEventLog::new(
+                limits.agent_turn_event_buffer_bytes,
+                DEFAULT_MAX_LOG_ENTRIES,
+                Some(budget_cb),
+            ),
+            pending_perms: PendingPermissionRegistry::new(),
+            cancel: CancellationToken::new(),
+            active_attach: Mutex::new(None),
+        });
+        map.insert(session_id.to_string(), Arc::clone(&stream));
+        stream
+    }
+
+    /// Attaches a reconnectable bidirectional framed stream to a session (`agent._worker_session_attach`)
+    /// to observe post-idle detached ACP background subagents, answer their permissions, and cancel them.
+    pub async fn session_attach(
+        &self,
+        session: &SessionHandle,
+        params: WorkerSessionAttachParams,
+    ) -> Result<AgentSessionAttachResult, RpcError> {
+        let stream = {
+            let map = self.inner.session_streams.lock().unwrap();
+            map.get(&params.session_id).cloned()
+        }
+        .ok_or_else(|| {
+            RpcError::from_kind(
+                ErrorKind::NotFound,
+                format!(
+                    "no active session stream for `{}` on worker",
+                    params.session_id
+                ),
+            )
+        })?;
+
+        let ch = session.alloc_channel();
+        let mut inbound_rx = session.register_channel(ch, 64);
+        let attach_id = self.inner.next_attach_id.fetch_add(1, Ordering::Relaxed);
+        let attach_cancel = CancellationToken::new();
+
+        let superseded = {
+            let mut slot = stream.active_attach.lock().unwrap();
+            slot.replace(ActiveAttachSlot {
+                attach_id,
+                cancel: attach_cancel.clone(),
+                session: session.clone(),
+                channel: ch,
+            })
+        };
+        if let Some(old) = superseded {
+            old.cancel.cancel();
+            old.session.send_close(
+                old.channel,
+                Some(&ClosePayload {
+                    code: Some(ErrorKind::Conflict.rpc_code()),
+                    reason: Some("superseded by new attach".into()),
+                    exit_code: None,
+                    signal: None,
+                    sha256: None,
+                }),
+            );
+            old.session.unregister_channel(old.channel);
+        }
+
+        let stall_timeout = Duration::from_secs(
+            self.inner
+                .limits
+                .read()
+                .unwrap()
+                .agent_attach_stall_timeout_s,
+        );
+        let last_seq = stream.log.latest_seq();
+        let sess = session.clone();
+        let stream_clone = Arc::clone(&stream);
+        let mgr_clone = self.clone();
+        let after_seq = params.after_seq.unwrap_or(0);
+
+        tokio::spawn(async move {
+            let mut cursor = after_seq;
+            let mut sent_truncation_notice = false;
+            let mut sent_pending_repush = false;
+            let mut close_payload: Option<ClosePayload> = None;
+
+            loop {
+                let (truncated_before, events, finished) = stream_clone.log.read_after(cursor);
+
+                if !sent_truncation_notice {
+                    sent_truncation_notice = true;
+                    if let Some(dropped_before_seq) = truncated_before {
+                        let env = AgentTurnStreamEnvelope {
+                            seq: 0,
+                            timestamp_ms: now_unix_ms(),
+                            scope_tool_call_id: None,
+                            scope_session_id: None,
+                            event: AgentTurnStreamEvent::EventsTruncated { dropped_before_seq },
+                        };
+                        if !send_envelope_with_stall_timeout(&sess, ch, &env, stall_timeout).await {
+                            close_payload = Some(slow_consumer_close());
+                            break;
+                        }
+                    }
+                }
+
+                let mut replayed_perm_ids = Vec::new();
+                let mut stalled = false;
+                for env in events {
+                    if let AgentTurnStreamEvent::PermissionRequested { ref request_id, .. } =
+                        env.event
+                    {
+                        replayed_perm_ids.push(request_id.clone());
+                    }
+                    cursor = env.seq;
+                    if !send_envelope_with_stall_timeout(&sess, ch, &env, stall_timeout).await {
+                        stalled = true;
+                        break;
+                    }
+                }
+                if stalled {
+                    close_payload = Some(slow_consumer_close());
+                    break;
+                }
+
+                if !sent_pending_repush {
+                    sent_pending_repush = true;
+                    for (scope, pending_ev) in stream_clone.pending_perms.pending_events() {
+                        if let AgentTurnStreamEvent::PermissionRequested {
+                            ref request_id, ..
+                        } = pending_ev
+                        {
+                            if !replayed_perm_ids.contains(request_id) {
+                                let env = AgentTurnStreamEnvelope {
+                                    seq: cursor,
+                                    timestamp_ms: now_unix_ms(),
+                                    scope_tool_call_id: scope.tool_call_id,
+                                    scope_session_id: scope.session_id,
+                                    event: pending_ev,
+                                };
+                                if !send_envelope_with_stall_timeout(&sess, ch, &env, stall_timeout)
+                                    .await
+                                {
+                                    stalled = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if stalled {
+                        close_payload = Some(slow_consumer_close());
+                        break;
+                    }
+                }
+
+                if finished {
+                    let (_, tail, _) = stream_clone.log.read_after(cursor);
+                    for env in tail {
+                        let _ =
+                            send_envelope_with_stall_timeout(&sess, ch, &env, stall_timeout).await;
+                    }
+                    close_payload = Some(ClosePayload {
+                        code: Some(0),
+                        reason: Some("session_closed".into()),
+                        exit_code: None,
+                        signal: None,
+                        sha256: None,
+                    });
+                    break;
+                }
+
+                tokio::select! {
+                    _ = attach_cancel.cancelled() => {
+                        return;
+                    }
+                    _ = stream_clone.log.wait_for_update(cursor) => {}
+                    inbound = inbound_rx.recv() => {
+                        match inbound {
+                            None => break,
+                            Some(frame) if frame.kind == FrameKind::Close => break,
+                            Some(frame) if frame.kind == FrameKind::Data => {
+                                let n = frame.payload.len() as u32;
+                                handle_session_client_frame(&mgr_clone, &stream_clone, &frame.payload);
+                                sess.send_credit(ch, n);
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+
+            {
+                let mut slot = stream_clone.active_attach.lock().unwrap();
+                if slot.as_ref().is_some_and(|s| s.attach_id == attach_id) {
+                    *slot = None;
+                }
+            }
+
+            if let Some(cp) = close_payload {
+                sess.send_close(ch, Some(&cp));
+            }
+            sess.unregister_channel(ch);
+        });
+
+        Ok(AgentSessionAttachResult {
+            channel: ch,
+            session_id: params.session_id,
+            last_seq,
         })
     }
 
@@ -1702,6 +1983,16 @@ impl HarnessManager {
         for t in matching_turns {
             t.cancel.cancel();
         }
+        if let Some(ss) = self
+            .inner
+            .session_streams
+            .lock()
+            .unwrap()
+            .remove(&params.session_id)
+        {
+            ss.cancel.cancel();
+            ss.log.mark_finished();
+        }
         // Drop prompts still queued and ephemeral MCPs bound for this session; the session is going away.
         self.inner
             .steer_queue
@@ -1919,6 +2210,80 @@ fn handle_client_frame(turn: &ManagedTurn, payload: &[u8]) {
         }
         AgentTurnClientFrame::Cancel { .. } => {
             turn.cancel.cancel();
+        }
+        AgentTurnClientFrame::CancelSubagent { session_id, .. } => {
+            let harness = Arc::clone(&turn.harness);
+            let parent_sid = turn.session_id.clone();
+            let log = Arc::clone(&turn.log);
+            tokio::spawn(async move {
+                if let Err(err) = harness.cancel_subagent(&parent_sid, &session_id).await {
+                    log.push(AgentTurnStreamEvent::Warning {
+                        message: format!("subagent cancel rejected for `{session_id}`: {err}"),
+                    });
+                }
+            });
+        }
+    }
+}
+
+fn handle_session_client_frame(
+    mgr: &HarnessManager,
+    stream: &ManagedSessionStream,
+    payload: &[u8],
+) {
+    let frame = match serde_json::from_slice::<AgentTurnClientFrame>(payload) {
+        Ok(f) => f,
+        Err(e) => {
+            stream.log.push(AgentTurnStreamEvent::Warning {
+                message: format!("ignoring malformed client frame: {e}"),
+            });
+            return;
+        }
+    };
+
+    match frame {
+        AgentTurnClientFrame::PermissionResponse {
+            request_id,
+            option_id,
+            allow,
+            remember,
+        } => {
+            if let Err(warn) = stream.pending_perms.resolve_client_response(
+                &request_id,
+                option_id.as_deref(),
+                allow,
+                remember,
+            ) {
+                stream
+                    .log
+                    .push(AgentTurnStreamEvent::Warning { message: warn });
+            }
+        }
+        AgentTurnClientFrame::Cancel { .. } => {
+            let matching: Vec<Arc<ManagedTurn>> = mgr
+                .inner
+                .turns
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|t| t.session_id == stream.session_id && !t.current_state().is_terminal())
+                .cloned()
+                .collect();
+            for t in matching {
+                t.cancel.cancel();
+            }
+        }
+        AgentTurnClientFrame::CancelSubagent { session_id, .. } => {
+            let harness = Arc::clone(&stream.harness.lock().unwrap());
+            let parent_sid = stream.session_id.clone();
+            let log = Arc::clone(&stream.log);
+            tokio::spawn(async move {
+                if let Err(err) = harness.cancel_subagent(&parent_sid, &session_id).await {
+                    log.push(AgentTurnStreamEvent::Warning {
+                        message: format!("subagent cancel rejected for `{session_id}`: {err}"),
+                    });
+                }
+            });
         }
     }
 }

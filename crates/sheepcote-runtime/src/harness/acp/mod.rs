@@ -11,7 +11,7 @@ pub mod presets;
 use crate::harness::acp::codec::{AcpConn, InboundAgentNotification, InboundAgentRequest};
 use crate::harness::acp::mapper::{
     parse_initialize_result, parse_permission_request, parse_session_meta, AcpEventMapper,
-    NegotiatedAgentInfo, NegotiatedSessionMeta,
+    NegotiatedAgentInfo, NegotiatedSessionMeta, SubagentRegistry,
 };
 use crate::harness::acp::pool::{
     collect_mcp_secrets, compute_launch_key, AcpPool, AppliedSessionOptions, PooledAcpEntry,
@@ -22,9 +22,9 @@ use crate::harness::acp::presets::{
     ResolvedAcpCommand,
 };
 use crate::harness::{
-    ForkSessionRequest, ForkSessionResult, Harness, HarnessError, HarnessKind, HostBridges,
-    PermissionBroker, PermissionDecision, ResolvedPromptBlock, TurnEventSink, TurnOutcome,
-    TurnRequest,
+    EventScope, ForkSessionRequest, ForkSessionResult, Harness, HarnessError, HarnessKind,
+    HostBridges, PermissionBroker, PermissionDecision, ResolvedPromptBlock, TurnEventSink,
+    TurnOutcome, TurnRequest,
 };
 use async_trait::async_trait;
 use base64::Engine;
@@ -36,6 +36,7 @@ use sheepcote_proto::methods::{
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -129,7 +130,10 @@ impl AcpHarness {
                 env,
                 collect_mcp_secrets(servers),
             )?;
-            self.pool.register_active(session_id, conn.clone()).await;
+            let subagents = Arc::new(Mutex::new(SubagentRegistry::default()));
+            self.pool
+                .register_active(session_id, conn.clone(), Arc::clone(&subagents))
+                .await;
             if let Some(sink) = sink {
                 sink.emit(AgentTurnStreamEvent::PhaseChanged {
                     phase: AgentTurnPhase::Initializing,
@@ -140,7 +144,11 @@ impl AcpHarness {
             let params = if requested == 2 {
                 json!({"protocolVersion": 2, "info": client, "capabilities": {}})
             } else {
-                json!({"protocolVersion": 1, "clientInfo": client, "clientCapabilities": {}})
+                json!({
+                    "protocolVersion": 1,
+                    "clientInfo": client,
+                    "clientCapabilities": { "subagents": {} }
+                })
             };
             let init =
                 tokio::time::timeout(Duration::from_secs(30), conn.request("initialize", params))
@@ -200,6 +208,8 @@ impl AcpHarness {
                 config_options: Vec::new(),
                 available_commands: Vec::new(),
                 applied_options: AppliedSessionOptions::default(),
+                subagents,
+                has_active_background: Arc::new(AtomicBool::new(false)),
                 retiring: false,
                 last_used: Instant::now(),
                 idle_reaper: None,
@@ -598,14 +608,27 @@ fn make_request_handler(
     permissions: Arc<dyn PermissionBroker>,
     bridges: HostBridges,
     mapper: Arc<Mutex<AcpEventMapper>>,
+    subagents: Arc<Mutex<SubagentRegistry>>,
     cancel: CancellationToken,
 ) -> codec::RequestHandler {
     Arc::new(move |req: InboundAgentRequest| {
         let permissions = Arc::clone(&permissions);
         let bridges = bridges.clone();
         let mapper = Arc::clone(&mapper);
+        let subagents = Arc::clone(&subagents);
         let cancel = cancel.clone();
         Box::pin(async move {
+            let resolve_fs_path = |raw: &str| -> String {
+                if Path::new(raw).is_absolute() {
+                    return raw.to_string();
+                }
+                if let Some(sid) = req.params.get("sessionId").and_then(Value::as_str) {
+                    if let Some(cwd) = subagents.lock().unwrap().effective_cwd(sid) {
+                        return Path::new(&cwd).join(raw).to_string_lossy().into_owned();
+                    }
+                }
+                raw.to_string()
+            };
             match req.method.as_str() {
                 "session/request_permission" => {
                     let subject = &req.params["subject"];
@@ -623,10 +646,13 @@ fn make_request_handler(
                     }
                     let req_id = format!("perm_{}", ulid::Ulid::new());
                     let mut prompt = parse_permission_request(req_id, &req.params);
-                    if prompt.scope_tool_call_id.is_none() {
-                        if let Some(sid) = req.params.get("sessionId").and_then(Value::as_str) {
-                            prompt.scope_tool_call_id =
-                                mapper.lock().unwrap().resolve_session_scope(sid);
+                    if let Some(sid) = req.params.get("sessionId").and_then(Value::as_str) {
+                        let resolved = mapper.lock().unwrap().resolve_session_scope(sid);
+                        if prompt.scope_session_id.is_none() {
+                            prompt.scope_session_id = resolved.session_id;
+                        }
+                        if prompt.scope_tool_call_id.is_none() {
+                            prompt.scope_tool_call_id = resolved.tool_call_id;
                         }
                     }
                     let decision = permissions.decide(prompt, cancel).await;
@@ -646,12 +672,13 @@ fn make_request_handler(
                 }
                 "fs/read_text_file" => {
                     if let Some(fs) = bridges.filesystem {
-                        let path = req
-                            .params
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        match fs.read_text_file(path).await {
+                        let path = resolve_fs_path(
+                            req.params
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                        );
+                        match fs.read_text_file(&path).await {
                             Ok(content) => Ok(json!({ "content": content })),
                             Err(e) => Err((-32000, e.to_string())),
                         }
@@ -661,17 +688,18 @@ fn make_request_handler(
                 }
                 "fs/write_text_file" => {
                     if let Some(fs) = bridges.filesystem {
-                        let path = req
-                            .params
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let path = resolve_fs_path(
+                            req.params
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                        );
                         let content = req
                             .params
                             .get("content")
                             .and_then(Value::as_str)
                             .unwrap_or_default();
-                        match fs.write_text_file(path, content).await {
+                        match fs.write_text_file(&path, content).await {
                             Ok(()) => Ok(json!({})),
                             Err(e) => Err((-32000, e.to_string())),
                         }
@@ -924,22 +952,50 @@ impl Harness for AcpHarness {
             }
         };
 
+        // Capture reusable subagents registered in prior turns before any session/resume replay.
+        let prior_root_sid = entry.loaded_native_session_id.clone();
+        let prior_subagents = entry.subagents.lock().unwrap().snapshot_events();
+        let idle_session = bridges.idle_session.clone();
+        let has_active_bg = Arc::clone(&entry.has_active_background);
+
         // Install per-turn mapper & handlers BEFORE session/load|new (with capturing_turn = false
         // so history replay and startup banners are cleanly filtered!).
-        let mapper_state = Arc::new(Mutex::new(AcpEventMapper::new(None)));
+        let mapper_state = Arc::new(Mutex::new(AcpEventMapper::with_subagents(
+            None,
+            Arc::clone(&entry.subagents),
+        )));
         let mapper_cb = Arc::clone(&mapper_state);
         let sink_cb = Arc::clone(&sink);
+        let session_tee = idle_session.as_ref().map(|i| Arc::clone(&i.sink));
         // Channel keeps notification ordering strict and guarantees `AcpConn` read loop never blocks.
         let (ev_tx, mut ev_rx) =
-            tokio::sync::mpsc::unbounded_channel::<(Option<String>, AgentTurnStreamEvent)>();
+            tokio::sync::mpsc::unbounded_channel::<(EventScope, AgentTurnStreamEvent)>();
         let ev_forwarder = tokio::spawn(async move {
             while let Some((scope, ev)) = ev_rx.recv().await {
+                if let Some(ref tee) = session_tee {
+                    let mirror = !scope.is_root()
+                        || matches!(
+                            &ev,
+                            AgentTurnStreamEvent::SubagentUpdated { .. }
+                                | AgentTurnStreamEvent::StateUpdated { .. }
+                        );
+                    if mirror
+                        && !matches!(
+                            &ev,
+                            AgentTurnStreamEvent::PermissionRequested { .. }
+                                | AgentTurnStreamEvent::PermissionResolved { .. }
+                        )
+                    {
+                        tee.emit_scoped(scope.clone(), ev.clone()).await;
+                    }
+                }
                 sink_cb.emit_scoped(scope, ev).await;
             }
         });
 
         let v2 = entry.agent_info.protocol_version == 2;
         let (idle_tx, mut idle_rx) = tokio::sync::mpsc::channel(1);
+        let bg_flag_cb = Arc::clone(&has_active_bg);
         let notif_handler: codec::NotificationHandler =
             Arc::new(move |notif: InboundAgentNotification| {
                 if notif.method == "session/update" {
@@ -948,8 +1004,17 @@ impl Harness for AcpHarness {
                         .unwrap()
                         .map_session_update_scoped(&notif.params);
                     for (scope, ev) in mapped {
-                        if scope.is_none() {
-                            if let AgentTurnStreamEvent::StateUpdated { state, stop_reason } = &ev {
+                        if scope.is_root() {
+                            if let AgentTurnStreamEvent::StateUpdated {
+                                state,
+                                stop_reason,
+                                background,
+                                ..
+                            } = &ev
+                            {
+                                if let Some(items) = background {
+                                    bg_flag_cb.store(!items.is_empty(), Ordering::Release);
+                                }
                                 if v2 && state == "idle" {
                                     let _ = idle_tx.try_send(stop_reason.clone());
                                 }
@@ -961,8 +1026,9 @@ impl Harness for AcpHarness {
             });
         let req_handler = make_request_handler(
             permissions,
-            bridges,
+            bridges.clone(),
             Arc::clone(&mapper_state),
+            Arc::clone(&entry.subagents),
             cancel.clone(),
         );
         entry
@@ -1106,7 +1172,14 @@ impl Harness for AcpHarness {
                 "ACP session missing sessionId".into(),
             ));
         }
-        mapper_state.lock().unwrap().session_id = Some(native_sid.clone());
+        mapper_state.lock().unwrap().bind_root_session(
+            native_sid.clone(),
+            Some(req.cwd.to_string_lossy().into_owned()),
+            req.extra_dirs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        );
         entry.loaded_native_session_id = Some(native_sid.clone());
         if meta.models.is_some() {
             entry.models = meta.models.clone();
@@ -1171,6 +1244,12 @@ impl Harness for AcpHarness {
             available_commands: bound_commands,
         })
         .await;
+        // Re-emit reusable subagent snapshots from prior turns on the same warm root session.
+        if prior_root_sid.as_deref() == Some(native_sid.as_str()) {
+            for ev in prior_subagents {
+                sink.emit(ev).await;
+            }
+        }
 
         // 5) Build ACP prompt content blocks
         let prompt_blocks = self
@@ -1242,9 +1321,75 @@ impl Harness for AcpHarness {
         };
         let tainted = prompt_result.is_err();
 
-        // Drain any in-flight notification events before returning
-        entry.conn.clear_handlers();
+        // Hand off healthy ACP v2 connections to the idle session listener atomically so detached
+        // background subagents never lose notifications or permission requests after parent `idle`.
+        let idle_handoff = if !tainted && v2 {
+            idle_session.map(|idle| {
+                let (idle_ev_tx, idle_ev_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<(EventScope, AgentTurnStreamEvent)>();
+                let mut idle_mapper = AcpEventMapper::with_subagents(
+                    None,
+                    Arc::clone(&entry.subagents),
+                );
+                idle_mapper.bind_root_session(
+                    native_sid.clone(),
+                    Some(req.cwd.to_string_lossy().into_owned()),
+                    req.extra_dirs
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
+                );
+                idle_mapper.start_turn_capture();
+                let idle_mapper = Arc::new(Mutex::new(idle_mapper));
+                let idle_mapper_cb = Arc::clone(&idle_mapper);
+                let idle_bg_flag = Arc::clone(&entry.has_active_background);
+                let idle_notif: codec::NotificationHandler =
+                    Arc::new(move |notif: InboundAgentNotification| {
+                        if notif.method == "session/update" {
+                            let mapped = idle_mapper_cb
+                                .lock()
+                                .unwrap()
+                                .map_session_update_scoped(&notif.params);
+                            for (scope, ev) in mapped {
+                                if scope.is_root() {
+                                    if let AgentTurnStreamEvent::StateUpdated {
+                                        background: Some(items),
+                                        ..
+                                    } = &ev
+                                    {
+                                        idle_bg_flag.store(!items.is_empty(), Ordering::Release);
+                                    }
+                                }
+                                let _ = idle_ev_tx.send((scope, ev));
+                            }
+                        }
+                    });
+                let idle_req = make_request_handler(
+                    Arc::clone(&idle.permissions),
+                    bridges.clone(),
+                    idle_mapper,
+                    Arc::clone(&entry.subagents),
+                    idle.cancel.clone(),
+                );
+                // Atomically swaps out the turn handler (dropping turn `ev_tx`) with zero gap.
+                entry.conn.set_handlers(Some(idle_notif), Some(idle_req));
+                (idle.sink, idle_ev_rx)
+            })
+        } else {
+            None
+        };
+        if idle_handoff.is_none() {
+            entry.conn.clear_handlers();
+        }
+        // Drain turn events first so turn tee ordering strictly precedes post-idle events.
         let _ = tokio::time::timeout(Duration::from_secs(2), ev_forwarder).await;
+        if let Some((idle_sink, mut idle_ev_rx)) = idle_handoff {
+            tokio::spawn(async move {
+                while let Some((scope, ev)) = idle_ev_rx.recv().await {
+                    idle_sink.emit_scoped(scope, ev).await;
+                }
+            });
+        }
 
         let (final_text, usage, latest_commands) = {
             let mut m = mapper_state.lock().unwrap();
@@ -1290,6 +1435,41 @@ impl Harness for AcpHarness {
             }
             Err(e) => Err(e),
         }
+    }
+
+    async fn cancel_subagent(
+        &self,
+        session_id: &str,
+        child_native_session_id: &str,
+    ) -> Result<bool, HarnessError> {
+        let Some((conn, subagents)) = self.pool.live_handle(session_id).await else {
+            return Err(HarnessError::NotFound(format!(
+                "no live ACP session `{session_id}`"
+            )));
+        };
+        let (known, allowed) = {
+            let reg = subagents.lock().unwrap();
+            (
+                reg.contains(child_native_session_id),
+                reg.can_cancel(child_native_session_id),
+            )
+        };
+        if !known {
+            return Err(HarnessError::NotFound(format!(
+                "subagent session `{child_native_session_id}` is not registered"
+            )));
+        }
+        if !allowed {
+            return Err(HarnessError::Unsupported(format!(
+                "subagent session `{child_native_session_id}` does not advertise capabilities.cancel"
+            )));
+        }
+        conn.notify(
+            "session/cancel",
+            json!({ "sessionId": child_native_session_id }),
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn close_session(&self, session_id: &str) {

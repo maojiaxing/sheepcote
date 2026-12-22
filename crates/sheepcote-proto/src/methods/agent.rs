@@ -592,6 +592,20 @@ pub struct AgentTurnAttachResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentSessionAttachParams {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentSessionAttachResult {
+    pub channel: u32,
+    pub session_id: String,
+    pub last_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentTurnCancelParams {
     pub session_id: String,
     pub turn_id: String,
@@ -727,6 +741,16 @@ pub struct AgentRefusedAction {
     pub reason: String,
 }
 
+/// One piece of background work reported in an ACP v2 `state_update` snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentBackgroundWork {
+    Terminal { terminal_id: String },
+    ToolCall { tool_call_id: String },
+    Subagent { session_id: String },
+    Other { work_type: String },
+}
+
 /// Downlink structured turn event carried 1-per-frame on `agent.turn_attach` `Ch >= 1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -775,6 +799,9 @@ pub enum AgentTurnStreamEvent {
         truncated: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         original_bytes: Option<u64>,
+        /// Display-only references to other sessions (ACP `ToolCallContent(type = "session")`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        session_refs: Vec<String>,
     },
     /// Links a parent `tool_call_id` to a first-class Sheepcote child `session_id`.
     SubagentLinked {
@@ -784,6 +811,47 @@ pub enum AgentTurnStreamEvent {
         child_turn_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role_label: Option<String>,
+    },
+    /// Announces or updates an ACP-native child session (full effective snapshot after patch rules).
+    SubagentUpdated {
+        session_id: String,
+        parent_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default)]
+        can_cancel: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<Vec<AgentBackgroundWork>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        additional_directories: Option<Vec<String>>,
+    },
+    /// Upsert for an ACP inter-session message (`session_message`).
+    SessionMessage {
+        message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient_message_id: Option<String>,
+        /// Present when content was replaced or cleared (`Some("")`); `None` when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// Streamed content block appended to an ACP inter-session message (`session_message_chunk`).
+    SessionMessageChunk {
+        message_id: String,
+        text: String,
     },
     /// Replaces the accumulated turn text when an ACP message corrects streamed deltas.
     TextReplaced {
@@ -801,6 +869,10 @@ pub enum AgentTurnStreamEvent {
         state: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<Vec<AgentBackgroundWork>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
     },
     TerminalUpdate {
         terminal_id: String,
@@ -905,6 +977,8 @@ pub struct AgentTurnStreamEnvelope {
     pub timestamp_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_session_id: Option<String>,
     pub event: AgentTurnStreamEvent,
 }
 
@@ -922,6 +996,12 @@ pub enum AgentTurnClientFrame {
         remember: Option<bool>,
     },
     Cancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Cancels an ACP-native child session's current work (only when it advertises `can_cancel`).
+    CancelSubagent {
+        session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },

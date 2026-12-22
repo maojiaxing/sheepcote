@@ -13,9 +13,9 @@ use crate::harness::bridge::spawn_inbox_bridges_for_session;
 use crate::harness::manager::HarnessManager;
 #[cfg(feature = "cloud")]
 use crate::harness::{
-    ForkSessionResult, WorkerProfileListParams, WorkerSessionCloseParams, WorkerSessionForkParams,
-    WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnGetParams, WorkerTurnStartParams,
-    WorkerTurnSteerParams,
+    ForkSessionResult, WorkerProfileListParams, WorkerSessionAttachParams,
+    WorkerSessionCloseParams, WorkerSessionForkParams, WorkerTurnAttachParams,
+    WorkerTurnCancelParams, WorkerTurnGetParams, WorkerTurnStartParams, WorkerTurnSteerParams,
 };
 #[cfg(feature = "worker")]
 use crate::holder::{HolderClient, HolderEnsurer};
@@ -821,7 +821,8 @@ impl CloudRuntime {
         if !ctx.is_framed
             && (is_cross_machine_stream_method(&req.method)
                 || is_cloud_local_stream_method(&req.method)
-                || req.method == "agent.turn_attach")
+                || req.method == "agent.turn_attach"
+                || req.method == "agent.session_attach")
         {
             return RpcResponse::err(
                 Some(req.id),
@@ -1343,6 +1344,22 @@ impl CloudRuntime {
                         RpcError::from_kind(
                             ErrorKind::UnsupportedMode,
                             "streaming method `agent.turn_attach` requires a framed connection",
+                        ),
+                    ),
+                    (_, Err(e)) => RpcResponse::err(Some(req.id), e),
+                }
+            }
+            "agent.session_attach" => {
+                match (
+                    session,
+                    parse_params::<AgentSessionAttachParams>(&req.params),
+                ) {
+                    (Some(s), Ok(p)) => self.handle_agent_session_attach(s, ctx, req.id, p).await,
+                    (None, _) => RpcResponse::err(
+                        Some(req.id),
+                        RpcError::from_kind(
+                            ErrorKind::UnsupportedMode,
+                            "streaming method `agent.session_attach` requires a framed connection",
                         ),
                     ),
                     (_, Err(e)) => RpcResponse::err(Some(req.id), e),
@@ -2425,6 +2442,63 @@ impl CloudRuntime {
         let worker_req = RpcRequest::new(
             req_id,
             "agent._worker_turn_attach",
+            serde_json::to_value(&worker_payload).unwrap_or(Value::Null),
+        );
+        let (resp, dur) = self
+            .relay
+            .forward_rpc(Some(session), &sess_rec.machine_id, worker_req)
+            .await;
+        self.record_forward_latency(dur);
+        resp
+    }
+
+    async fn handle_agent_session_attach(
+        &self,
+        session: &SessionHandle,
+        ctx: &CallContext,
+        req_id: sheepcote_proto::rpc::RpcId,
+        params: AgentSessionAttachParams,
+    ) -> RpcResponse {
+        let sess_rec = match self.storage.get_agent_session(&params.session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        format!("agent session `{}` not found", params.session_id),
+                    ),
+                );
+            }
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+        if let Err(e) = self.policy.check_agent_session_owner_with_user(
+            &ctx.principal,
+            &sess_rec.owner_principal_id,
+            sess_rec.owner_user_id.as_deref(),
+        ) {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_machine_allowed(&ctx.principal, &sess_rec.machine_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_agent_profile_allowed(&ctx.principal, &sess_rec.profile_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+
+        let worker_payload = WorkerSessionAttachParams {
+            session_id: params.session_id,
+            after_seq: params.after_seq,
+        };
+        let worker_req = RpcRequest::new(
+            req_id,
+            "agent._worker_session_attach",
             serde_json::to_value(&worker_payload).unwrap_or(Value::Null),
         );
         let (resp, dur) = self
@@ -4547,6 +4621,45 @@ impl WorkerRuntime {
                     (_, Err(e)) => RpcResponse::err(Some(req.id), e),
                 }
             }
+            "agent.session_attach" => {
+                match (
+                    session,
+                    parse_params::<AgentSessionAttachParams>(&req.params),
+                ) {
+                    (Some(s), Ok(p)) => {
+                        if let Some(rec) = self.local_sessions.get(&p.session_id) {
+                            if !local_session_owned_by(&ctx.principal, &rec) {
+                                return RpcResponse::err(
+                                    Some(req.id),
+                                    RpcError::from_kind(
+                                        ErrorKind::Forbidden,
+                                        "agent session belongs to another principal",
+                                    ),
+                                );
+                            }
+                        }
+                        match self
+                            .harness
+                            .session_attach(
+                                s,
+                                crate::harness::WorkerSessionAttachParams {
+                                    session_id: p.session_id,
+                                    after_seq: p.after_seq,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(r) => ok_json(req.id, r),
+                            Err(e) => RpcResponse::err(Some(req.id), e),
+                        }
+                    }
+                    (None, _) => RpcResponse::err(
+                        Some(req.id),
+                        RpcError::from_kind(ErrorKind::UnsupportedMode, "requires framed session"),
+                    ),
+                    (_, Err(e)) => RpcResponse::err(Some(req.id), e),
+                }
+            }
             "agent.turn_cancel" => match parse_params::<AgentTurnCancelParams>(&req.params) {
                 Ok(p) => match self
                     .harness
@@ -4637,6 +4750,17 @@ impl WorkerRuntime {
             },
             "agent._worker_turn_attach" => match (session, parse_params(&req.params)) {
                 (Some(s), Ok(p)) => match self.harness.turn_attach(s, p).await {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                (None, _) => RpcResponse::err(
+                    Some(req.id),
+                    RpcError::from_kind(ErrorKind::UnsupportedMode, "requires framed session"),
+                ),
+                (_, Err(e)) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent._worker_session_attach" => match (session, parse_params(&req.params)) {
+                (Some(s), Ok(p)) => match self.harness.session_attach(s, p).await {
                     Ok(r) => ok_json(req.id, r),
                     Err(e) => RpcResponse::err(Some(req.id), e),
                 },

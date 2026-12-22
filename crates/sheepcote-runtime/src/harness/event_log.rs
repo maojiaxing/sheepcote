@@ -1,7 +1,7 @@
 //! Bounded in-memory `TurnEventLog` with monotonic `seq`, `48 KiB` frame-budget slicing/truncation,
 //! adjacent delta coalescing, critical-event preservation, and global Worker memory budget tracking.
 
-use crate::harness::{now_unix_ms, TurnEventSink};
+use crate::harness::{now_unix_ms, EventScope, TurnEventSink};
 use async_trait::async_trait;
 use sheepcote_proto::methods::{AgentTurnStreamEnvelope, AgentTurnStreamEvent};
 use std::collections::VecDeque;
@@ -154,6 +154,64 @@ pub fn prepare_events_for_stream(event: AgentTurnStreamEvent) -> Vec<AgentTurnSt
                 .map(|chunk| AgentTurnStreamEvent::ThoughtDelta { text: chunk })
                 .collect()
         }
+        AgentTurnStreamEvent::SessionMessageChunk { message_id, text }
+            if text.len() > MAX_DELTA_CHUNK_BYTES =>
+        {
+            split_utf8_chunks(&text, MAX_DELTA_CHUNK_BYTES)
+                .into_iter()
+                .map(|chunk| AgentTurnStreamEvent::SessionMessageChunk {
+                    message_id: message_id.clone(),
+                    text: chunk,
+                })
+                .collect()
+        }
+        AgentTurnStreamEvent::SessionMessage {
+            message_id,
+            sender_session_id,
+            recipient_session_id,
+            sender_message_id,
+            recipient_message_id,
+            text: Some(text),
+        } if text.len() > MAX_DELTA_CHUNK_BYTES => {
+            let mut events = vec![AgentTurnStreamEvent::SessionMessage {
+                message_id: message_id.clone(),
+                sender_session_id,
+                recipient_session_id,
+                sender_message_id,
+                recipient_message_id,
+                text: Some(String::new()),
+            }];
+            events.extend(prepare_events_for_stream(
+                AgentTurnStreamEvent::SessionMessageChunk { message_id, text },
+            ));
+            events
+        }
+        AgentTurnStreamEvent::SubagentUpdated {
+            session_id,
+            parent_session_id,
+            title,
+            description: Some(description),
+            can_cancel,
+            state,
+            stop_reason,
+            background,
+            cwd,
+            additional_directories,
+        } if description.len() > MAX_TOOL_FIELD_BYTES => {
+            let (desc, _, _) = truncate_utf8(&description, MAX_TOOL_FIELD_BYTES);
+            vec![AgentTurnStreamEvent::SubagentUpdated {
+                session_id,
+                parent_session_id,
+                title,
+                description: Some(desc),
+                can_cancel,
+                state,
+                stop_reason,
+                background,
+                cwd,
+                additional_directories,
+            }]
+        }
         AgentTurnStreamEvent::ToolCall {
             tool_call_id,
             kind,
@@ -165,6 +223,7 @@ pub fn prepare_events_for_stream(event: AgentTurnStreamEvent) -> Vec<AgentTurnSt
             diff,
             mut truncated,
             mut original_bytes,
+            session_refs,
         } => {
             let mut max_orig = original_bytes.unwrap_or(0);
             let input_summary = input_summary.map(|s| {
@@ -205,6 +264,7 @@ pub fn prepare_events_for_stream(event: AgentTurnStreamEvent) -> Vec<AgentTurnSt
                 diff,
                 truncated,
                 original_bytes,
+                session_refs,
             }]
         }
         AgentTurnStreamEvent::TurnCompleted {
@@ -239,6 +299,7 @@ fn is_critical_event(ev: &AgentTurnStreamEvent) -> bool {
         ev,
         AgentTurnStreamEvent::SessionBound { .. }
             | AgentTurnStreamEvent::SubagentLinked { .. }
+            | AgentTurnStreamEvent::SubagentUpdated { .. }
             | AgentTurnStreamEvent::PermissionRequested { .. }
             | AgentTurnStreamEvent::PermissionResolved { .. }
             | AgentTurnStreamEvent::TurnCompleted { .. }
@@ -330,13 +391,14 @@ impl TurnEventLog {
     /// Appends an event (applying `48 KiB` budget slicing/truncation, coalescing, and bounded eviction).
     /// Pure in-memory, never blocks on network I/O.
     pub fn push(&self, event: AgentTurnStreamEvent) {
-        self.push_scoped(None, event);
+        self.push_scoped(EventScope::default(), event);
     }
 
-    /// Appends an event optionally attributed to an embedded subagent `scope_tool_call_id`.
-    pub fn push_scoped(&self, scope_tool_call_id: Option<String>, event: AgentTurnStreamEvent) {
+    /// Appends an event optionally attributed to an embedded subagent `EventScope`.
+    pub fn push_scoped(&self, scope: EventScope, event: AgentTurnStreamEvent) {
         let prepared = prepare_events_for_stream(event);
-        let scope_bytes = scope_tool_call_id.as_ref().map_or(0, |s| s.len() + 24);
+        let scope_bytes = scope.tool_call_id.as_ref().map_or(0, |s| s.len() + 24)
+            + scope.session_id.as_ref().map_or(0, |s| s.len() + 24);
         let total_delta: isize = {
             let mut st = self.state.lock().unwrap();
             let before_bytes = st.used_bytes;
@@ -351,8 +413,10 @@ impl TurnEventLog {
 
                 if under_pressure {
                     if let Some(last) = st.entries.back_mut() {
-                        // Never coalesce across parent/subagent scopes.
-                        if last.envelope.scope_tool_call_id == scope_tool_call_id {
+                        // Never coalesce across parent/subagent scopes (tool call or child session).
+                        if last.envelope.scope_tool_call_id == scope.tool_call_id
+                            && last.envelope.scope_session_id == scope.session_id
+                        {
                             match (&mut last.envelope.event, &ev) {
                                 (
                                     AgentTurnStreamEvent::TextDelta { text: prev },
@@ -389,7 +453,8 @@ impl TurnEventLog {
                     envelope: AgentTurnStreamEnvelope {
                         seq,
                         timestamp_ms: ts,
-                        scope_tool_call_id: scope_tool_call_id.clone(),
+                        scope_tool_call_id: scope.tool_call_id.clone(),
+                        scope_session_id: scope.session_id.clone(),
                         event: ev,
                     },
                     approx_bytes: approx,
@@ -518,8 +583,8 @@ impl TurnEventSink for TurnEventLogSink {
         self.log.push(event);
     }
 
-    async fn emit_scoped(&self, scope_tool_call_id: Option<String>, event: AgentTurnStreamEvent) {
-        self.log.push_scoped(scope_tool_call_id, event);
+    async fn emit_scoped(&self, scope: EventScope, event: AgentTurnStreamEvent) {
+        self.log.push_scoped(scope, event);
     }
 
     fn on_session_bound(&self, native_session_id: &str) {
@@ -619,6 +684,7 @@ mod tests {
             diff: Some(huge),
             truncated: false,
             original_bytes: None,
+            session_refs: vec![],
         });
         assert_eq!(prepared.len(), 1);
         match &prepared[0] {
@@ -693,27 +759,51 @@ mod tests {
             });
         }
         log.push_scoped(
-            None,
+            EventScope::default(),
             AgentTurnStreamEvent::TextDelta {
                 text: "parent-".into(),
             },
         );
         log.push_scoped(
-            Some("tc_a".into()),
+            EventScope {
+                tool_call_id: Some("tc_a".into()),
+                session_id: None,
+            },
             AgentTurnStreamEvent::TextDelta { text: "a1-".into() },
         );
         log.push_scoped(
-            Some("tc_a".into()),
+            EventScope {
+                tool_call_id: Some("tc_a".into()),
+                session_id: None,
+            },
             AgentTurnStreamEvent::TextDelta { text: "a2".into() },
         );
         log.push_scoped(
-            Some("tc_b".into()),
+            EventScope {
+                tool_call_id: Some("tc_b".into()),
+                session_id: None,
+            },
             AgentTurnStreamEvent::TextDelta { text: "b1".into() },
+        );
+        log.push_scoped(
+            EventScope {
+                tool_call_id: None,
+                session_id: Some("child_1".into()),
+            },
+            AgentTurnStreamEvent::TextDelta { text: "c1-".into() },
+        );
+        log.push_scoped(
+            EventScope {
+                tool_call_id: None,
+                session_id: Some("child_2".into()),
+            },
+            AgentTurnStreamEvent::TextDelta { text: "c2".into() },
         );
 
         let (_, events, _) = log.read_after(25);
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 5);
         assert_eq!(events[0].scope_tool_call_id, None);
+        assert_eq!(events[0].scope_session_id, None);
         assert_eq!(
             events[0].event,
             AgentTurnStreamEvent::TextDelta {
@@ -732,5 +822,64 @@ mod tests {
             events[2].event,
             AgentTurnStreamEvent::TextDelta { text: "b1".into() }
         );
+        assert_eq!(events[3].scope_session_id.as_deref(), Some("child_1"));
+        assert_eq!(events[4].scope_session_id.as_deref(), Some("child_2"));
+    }
+
+    #[test]
+    fn subagent_updated_is_preserved_and_large_session_messages_are_split() {
+        let log = TurnEventLog::new(64 * 1024, 64, None);
+        log.push(AgentTurnStreamEvent::SubagentUpdated {
+            session_id: "child_1".into(),
+            parent_session_id: "root_1".into(),
+            title: Some("Explorer".into()),
+            description: Some("d".repeat(20_000)),
+            can_cancel: true,
+            state: Some("running".into()),
+            stop_reason: None,
+            background: None,
+            cwd: Some("/repo".into()),
+            additional_directories: None,
+        });
+        for i in 0..80 {
+            log.push(AgentTurnStreamEvent::Warning {
+                message: format!("noise-{i}-{}", "x".repeat(2000)),
+            });
+        }
+        let (_, events, _) = log.read_after(0);
+        let kept = events
+            .iter()
+            .find_map(|e| match &e.event {
+                AgentTurnStreamEvent::SubagentUpdated { description, .. } => description.as_ref(),
+                _ => None,
+            })
+            .expect("SubagentUpdated must survive eviction");
+        assert!(kept.len() <= MAX_TOOL_FIELD_BYTES);
+
+        let huge_msg = "m".repeat(70_000);
+        let split = prepare_events_for_stream(AgentTurnStreamEvent::SessionMessage {
+            message_id: "msg_1".into(),
+            sender_session_id: Some("root_1".into()),
+            recipient_session_id: Some("child_1".into()),
+            sender_message_id: None,
+            recipient_message_id: None,
+            text: Some(huge_msg.clone()),
+        });
+        assert!(split.len() >= 3);
+        assert!(matches!(
+            &split[0],
+            AgentTurnStreamEvent::SessionMessage { text: Some(t), .. } if t.is_empty()
+        ));
+        let reassembled: String = split[1..]
+            .iter()
+            .filter_map(|e| match e {
+                AgentTurnStreamEvent::SessionMessageChunk { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reassembled, huge_msg);
+        for ev in &split {
+            assert!(estimate_event_bytes(ev) < MAX_EVENT_FRAME_BUDGET);
+        }
     }
 }

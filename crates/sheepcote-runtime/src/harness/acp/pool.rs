@@ -2,13 +2,14 @@
 //! tainted-never-reused enforcement, idle reaping, and warm-session option snapshot tracking.
 
 use crate::harness::acp::codec::AcpConn;
-use crate::harness::acp::mapper::NegotiatedAgentInfo;
+use crate::harness::acp::mapper::{NegotiatedAgentInfo, SubagentRegistry};
 use sha2::{Digest, Sha256};
 use sheepcote_proto::methods::{
     AgentAvailableCommand, AgentConfigOption, AgentModeState, AgentModelState, McpServerSpec,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -99,6 +100,10 @@ pub struct PooledAcpEntry {
     pub config_options: Vec<AgentConfigOption>,
     pub available_commands: Vec<AgentAvailableCommand>,
     pub applied_options: AppliedSessionOptions,
+    /// Persistent registry of ACP-native child sessions on this warm connection.
+    pub subagents: Arc<std::sync::Mutex<SubagentRegistry>>,
+    /// True while ACP v2 root `state_update.background` reports active detached work.
+    pub has_active_background: Arc<AtomicBool>,
     pub retiring: bool,
     pub last_used: Instant,
     pub(super) idle_reaper: Option<tokio::task::AbortHandle>,
@@ -112,12 +117,17 @@ impl PooledAcpEntry {
     }
 }
 
+struct ActiveAcpHandle {
+    conn: Arc<AcpConn>,
+    subagents: Arc<std::sync::Mutex<SubagentRegistry>>,
+}
+
 struct PoolInner {
     /// Idle pooled connections keyed by `session_id`.
     idle_by_session: HashMap<String, PooledAcpEntry>,
-    /// Active (checked-out) connections tracked by `session_id` so `shutdown()` / `close_session()`
-    /// can mark them `retiring` or kill them.
-    active_conns: HashMap<String, Arc<AcpConn>>,
+    /// Active (checked-out) connections tracked by `session_id` so `shutdown()`, `close_session()`,
+    /// and `cancel_subagent()` can act on them while a turn is running.
+    active_conns: HashMap<String, ActiveAcpHandle>,
     /// Generation counter for `shutdown()` / hot-reload retiring.
     retiring_generation: u64,
 }
@@ -162,8 +172,13 @@ impl AcpPool {
             };
             entry.cancel_idle_reaper();
             if !entry.retiring && !entry.conn.is_closed() && entry.launch_key == launch_key {
-                st.active_conns
-                    .insert(session_id.to_string(), Arc::clone(&entry.conn));
+                st.active_conns.insert(
+                    session_id.to_string(),
+                    ActiveAcpHandle {
+                        conn: Arc::clone(&entry.conn),
+                        subagents: Arc::clone(&entry.subagents),
+                    },
+                );
                 (Some(entry), None, gen)
             } else {
                 (None, Some(entry), gen)
@@ -178,12 +193,31 @@ impl AcpPool {
     }
 
     /// Registers a newly spawned connection as active for `session_id`.
-    pub async fn register_active(&self, session_id: &str, conn: Arc<AcpConn>) {
-        self.inner
-            .lock()
-            .await
-            .active_conns
-            .insert(session_id.to_string(), conn);
+    pub async fn register_active(
+        &self,
+        session_id: &str,
+        conn: Arc<AcpConn>,
+        subagents: Arc<std::sync::Mutex<SubagentRegistry>>,
+    ) {
+        self.inner.lock().await.active_conns.insert(
+            session_id.to_string(),
+            ActiveAcpHandle { conn, subagents },
+        );
+    }
+
+    /// Returns the live ACP connection and subagent registry for a session (active OR idle warm).
+    pub async fn live_handle(
+        &self,
+        session_id: &str,
+    ) -> Option<(Arc<AcpConn>, Arc<std::sync::Mutex<SubagentRegistry>>)> {
+        let st = self.inner.lock().await;
+        if let Some(h) = st.active_conns.get(session_id) {
+            return Some((Arc::clone(&h.conn), Arc::clone(&h.subagents)));
+        }
+        st.idle_by_session
+            .get(session_id)
+            .filter(|e| !e.conn.is_closed())
+            .map(|e| (Arc::clone(&e.conn), Arc::clone(&e.subagents)))
     }
 
     /// Returns a healthy entry back to the idle pool or terminates it if tainted/retired.
@@ -206,8 +240,12 @@ impl AcpPool {
                 let pool_clone = self.clone();
                 let timeout = self.idle_timeout;
                 let handle = tokio::spawn(async move {
-                    tokio::time::sleep(timeout).await;
-                    pool_clone.reap_if_idle(&sid, &lk).await;
+                    loop {
+                        tokio::time::sleep(timeout).await;
+                        if !pool_clone.reap_if_idle(&sid, &lk).await {
+                            break;
+                        }
+                    }
                 });
                 entry.idle_reaper = Some(handle.abort_handle());
                 st.idle_by_session.insert(entry.session_id.clone(), entry);
@@ -227,22 +265,33 @@ impl AcpPool {
         conn.terminate_and_wait().await;
     }
 
-    async fn reap_if_idle(&self, session_id: &str, launch_key: &str) {
-        let to_kill = {
+    /// Returns `true` when the idle entry is still running detached background work and the
+    /// reaper loop should keep checking; `false` once reaped or no longer idle.
+    async fn reap_if_idle(&self, session_id: &str, launch_key: &str) -> bool {
+        let (to_kill, keep_waiting) = {
             let mut st = self.inner.lock().await;
-            match st.idle_by_session.get(session_id) {
-                Some(e)
-                    if e.launch_key == launch_key && e.last_used.elapsed() >= self.idle_timeout =>
-                {
-                    st.idle_by_session.remove(session_id)
+            match st.idle_by_session.get_mut(session_id) {
+                Some(e) if e.launch_key == launch_key => {
+                    if e.conn.is_closed() {
+                        (st.idle_by_session.remove(session_id), false)
+                    } else if e.has_active_background.load(Ordering::Acquire) {
+                        // Never reap a warm ACP process while detached background work is still running.
+                        e.last_used = Instant::now();
+                        (None, true)
+                    } else if e.last_used.elapsed() >= self.idle_timeout {
+                        (st.idle_by_session.remove(session_id), false)
+                    } else {
+                        (None, true)
+                    }
                 }
-                _ => None,
+                _ => (None, false),
             }
         };
         if let Some(mut dead) = to_kill {
             dead.cancel_idle_reaper();
             dead.conn.terminate_and_wait().await;
         }
+        keep_waiting
     }
 
     /// Closes and terminates any idle process for `session_id` and marks any active one for destruction.
@@ -251,7 +300,7 @@ impl AcpPool {
             let mut st = self.inner.lock().await;
             let idle = st.idle_by_session.remove(session_id);
             if let Some(active) = st.active_conns.get(session_id) {
-                active.force_kill_process_group_sync();
+                active.conn.force_kill_process_group_sync();
             }
             idle
         };
@@ -289,7 +338,7 @@ impl AcpPool {
             let mut st = self.inner.lock().await;
             st.retiring_generation = st.retiring_generation.saturating_add(1);
             let idle = st.idle_by_session.drain().map(|(_, v)| v).collect();
-            let act = st.active_conns.drain().map(|(_, v)| v).collect();
+            let act = st.active_conns.drain().map(|(_, v)| v.conn).collect();
             (idle, act)
         };
         for mut entry in drained {
@@ -309,8 +358,8 @@ impl AcpPool {
                 entry.cancel_idle_reaper();
                 entry.conn.force_kill_process_group_sync();
             }
-            for (_, conn) in st.active_conns.drain() {
-                conn.force_kill_process_group_sync();
+            for (_, active) in st.active_conns.drain() {
+                active.conn.force_kill_process_group_sync();
             }
         }
     }

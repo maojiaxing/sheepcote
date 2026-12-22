@@ -2,7 +2,9 @@
 //! `Policy` / `Interactive` / `Hybrid`) and `PendingPermissionRegistry` supporting
 //! reconnect takeover and R5 `option_id`-first resolution.
 
-use crate::harness::{PermissionBroker, PermissionDecision, PermissionPrompt, TurnEventSink};
+use crate::harness::{
+    EventScope, PermissionBroker, PermissionDecision, PermissionPrompt, TurnEventSink,
+};
 use crate::security::WorkerLocalSandbox;
 use async_trait::async_trait;
 use sheepcote_proto::methods::{
@@ -18,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 pub const DEFAULT_PERMISSION_TIMEOUT_MS: u64 = 120_000;
 
 struct PendingEntry {
-    scope_tool_call_id: Option<String>,
+    scope: EventScope,
     prompt_event: AgentTurnStreamEvent,
     options: Vec<AgentPermissionOption>,
     tx: oneshot::Sender<ClientPermissionResolution>,
@@ -46,7 +48,7 @@ impl PendingPermissionRegistry {
     pub fn register(
         &self,
         request_id: String,
-        scope_tool_call_id: Option<String>,
+        scope: EventScope,
         prompt_event: AgentTurnStreamEvent,
         options: Vec<AgentPermissionOption>,
     ) -> oneshot::Receiver<ClientPermissionResolution> {
@@ -54,7 +56,7 @@ impl PendingPermissionRegistry {
         self.pending.lock().unwrap().insert(
             request_id,
             PendingEntry {
-                scope_tool_call_id,
+                scope,
                 prompt_event,
                 options,
                 tx,
@@ -67,14 +69,14 @@ impl PendingPermissionRegistry {
         self.pending.lock().unwrap().remove(request_id);
     }
 
-    /// Returns clones of all currently unresolved `(scope_tool_call_id, PermissionRequested)` events
+    /// Returns clones of all currently unresolved `(EventScope, PermissionRequested)` events
     /// (used to re-push pending prompts to a newly attached takeover subscriber).
-    pub fn pending_events(&self) -> Vec<(Option<String>, AgentTurnStreamEvent)> {
+    pub fn pending_events(&self) -> Vec<(EventScope, AgentTurnStreamEvent)> {
         self.pending
             .lock()
             .unwrap()
             .values()
-            .map(|e| (e.scope_tool_call_id.clone(), e.prompt_event.clone()))
+            .map(|e| (e.scope.clone(), e.prompt_event.clone()))
             .collect()
     }
 
@@ -326,9 +328,10 @@ impl PermissionBroker for CompositePermissionBroker {
             options: prompt.options.clone(),
         };
 
+        let scope = prompt.event_scope();
         // Always emit `permission_requested` to TurnEventLog for full auditability/replay.
         self.sink
-            .emit_scoped(prompt.scope_tool_call_id.clone(), req_event.clone())
+            .emit_scoped(scope.clone(), req_event.clone())
             .await;
 
         // Layer 1: SandboxGuardBroker (unconditional path ceiling + ReadOnly hard-deny).
@@ -337,7 +340,7 @@ impl PermissionBroker for CompositePermissionBroker {
             if is_readonly_denial {
                 self.sink
                     .emit_scoped(
-                        prompt.scope_tool_call_id.clone(),
+                        scope.clone(),
                         AgentTurnStreamEvent::Warning {
                             message: format!(
                                 "read_only access policy auto-denied permission request: {}",
@@ -348,7 +351,7 @@ impl PermissionBroker for CompositePermissionBroker {
                     .await;
             }
             let decision = self.reject_decision(&prompt, "sandbox_guard", reason);
-            self.emit_resolved(&prompt.request_id, prompt.scope_tool_call_id.clone(), &decision)
+            self.emit_resolved(&prompt.request_id, scope, &decision)
                 .await;
             return decision;
         }
@@ -370,7 +373,7 @@ impl PermissionBroker for CompositePermissionBroker {
             }
         };
 
-        self.emit_resolved(&prompt.request_id, prompt.scope_tool_call_id.clone(), &decision)
+        self.emit_resolved(&prompt.request_id, scope, &decision)
             .await;
         decision
     }
@@ -385,7 +388,7 @@ impl CompositePermissionBroker {
     ) -> PermissionDecision {
         let rx = self.pending.register(
             prompt.request_id.clone(),
-            prompt.scope_tool_call_id.clone(),
+            prompt.event_scope(),
             req_event,
             prompt.options.clone(),
         );
@@ -437,7 +440,7 @@ impl CompositePermissionBroker {
     async fn emit_resolved(
         &self,
         request_id: &str,
-        scope_tool_call_id: Option<String>,
+        scope: EventScope,
         decision: &PermissionDecision,
     ) {
         let (dec_str, decided_by, option_id) = match decision {
@@ -456,7 +459,7 @@ impl CompositePermissionBroker {
         };
         self.sink
             .emit_scoped(
-                scope_tool_call_id,
+                scope,
                 AgentTurnStreamEvent::PermissionResolved {
                     request_id: request_id.to_string(),
                     decision: dec_str,
@@ -531,6 +534,7 @@ mod tests {
                     request_id: "r1".into(),
                     tool_call_id: Some("tc1".into()),
                     scope_tool_call_id: None,
+                    scope_session_id: None,
                     title: "Read /etc/passwd".into(),
                     kind: Some("read".into()),
                     locations: vec![AgentToolCallLocation {
@@ -563,6 +567,7 @@ mod tests {
                     request_id: "r2".into(),
                     tool_call_id: Some("tc2".into()),
                     scope_tool_call_id: None,
+                    scope_session_id: None,
                     title: "Edit file".into(),
                     kind: Some("edit".into()),
                     locations: vec![AgentToolCallLocation {
@@ -614,6 +619,7 @@ mod tests {
                     request_id: "r_read".into(),
                     tool_call_id: None,
                     scope_tool_call_id: None,
+                    scope_session_id: None,
                     title: "Read hello.rs".into(),
                     kind: Some("read".into()),
                     locations: vec![AgentToolCallLocation {
@@ -660,6 +666,7 @@ mod tests {
                     request_id: "r_empty".into(),
                     tool_call_id: None,
                     scope_tool_call_id: None,
+                    scope_session_id: None,
                     title: "Read unknown path".into(),
                     kind: Some("read".into()),
                     locations: vec![],
@@ -727,6 +734,7 @@ mod tests {
                         request_id: format!("ro_deny_{i}"),
                         tool_call_id: Some(format!("tc_{i}")),
                         scope_tool_call_id: None,
+                        scope_session_id: None,
                         title: title.clone(),
                         kind: kind.map(str::to_string),
                         locations: vec![AgentToolCallLocation {
@@ -766,6 +774,7 @@ mod tests {
                         request_id: format!("ro_allow_{i}"),
                         tool_call_id: None,
                         scope_tool_call_id: None,
+                        scope_session_id: None,
                         title: format!("RO op {kind}"),
                         kind: Some(kind.to_string()),
                         locations: vec![AgentToolCallLocation {
@@ -797,6 +806,7 @@ mod tests {
                     request_id: "ws_edit".into(),
                     tool_call_id: None,
                     scope_tool_call_id: None,
+                    scope_session_id: None,
                     title: "Edit file".into(),
                     kind: Some("edit".into()),
                     locations: vec![AgentToolCallLocation {
