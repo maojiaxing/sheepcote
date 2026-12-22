@@ -524,6 +524,18 @@ pub enum AgentPromptBlock {
     },
 }
 
+/// Optional replay strategy when cold-resuming an ACP v2 session via `session/resume`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentResumeReplayMode {
+    /// Do not request history replay (default; warm or local-history callers).
+    #[default]
+    None,
+    /// Pass `replayFrom: { type: "start" }` to ACP v2 `session/resume` so the backend replays
+    /// prior subagent declarations and state on cold recovery.
+    Start,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentTurnStartParams {
     pub session_id: String,
@@ -542,6 +554,8 @@ pub struct AgentTurnStartParams {
     pub approval_mode: ApprovalMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_replay: Option<AgentResumeReplayMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -603,6 +617,37 @@ pub struct AgentSessionAttachResult {
     pub channel: u32,
     pub session_id: String,
     pub last_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentSubagentStatusParams {
+    /// Owning Sheepcote root session ID.
+    pub session_id: String,
+    /// ACP-native child session ID to inspect (read-only).
+    pub child_session_id: String,
+    /// When true, also query ACP `session/options` for the child session (if supported).
+    #[serde(default)]
+    pub include_options: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentSubagentStatusResult {
+    pub session_id: String,
+    pub child_session_id: String,
+    /// Lifecycle status reported by ACP `session/status` (`open` or `saved`).
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Vec<AgentBackgroundWork>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_options: Option<Vec<AgentConfigOption>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -827,11 +872,25 @@ pub enum AgentTurnStreamEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         background: Option<Vec<AgentBackgroundWork>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         additional_directories: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Map<String, serde_json::Value>>,
+    },
+    /// Upsert for a user message emitted on the session stream (e.g. subagent inbound task/prompt).
+    UserMessage {
+        message_id: String,
+        text: String,
+    },
+    /// Streamed content block appended to a user message (`user_message_chunk`).
+    UserMessageChunk {
+        message_id: String,
+        text: String,
     },
     /// Upsert for an ACP inter-session message (`session_message`).
     SessionMessage {

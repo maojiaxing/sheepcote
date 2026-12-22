@@ -847,6 +847,25 @@
       ],
       "type": "object"
     },
+    "AgentResumeReplayMode": {
+      "description": "Optional replay strategy when cold-resuming an ACP v2 session via `session/resume`.",
+      "oneOf": [
+        {
+          "description": "Do not request history replay (default; warm or local-history callers).",
+          "enum": [
+            "none"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Pass `replayFrom: { type: \"start\" }` to ACP v2 `session/resume` so the backend replays prior subagent declarations and state on cold recovery.",
+          "enum": [
+            "start"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "AgentSessionAttachParams": {
       "properties": {
         "after_seq": {
@@ -1308,6 +1327,90 @@
       ],
       "type": "string"
     },
+    "AgentSubagentStatusParams": {
+      "properties": {
+        "child_session_id": {
+          "description": "ACP-native child session ID to inspect (read-only).",
+          "type": "string"
+        },
+        "include_options": {
+          "default": false,
+          "description": "When true, also query ACP `session/options` for the child session (if supported).",
+          "type": "boolean"
+        },
+        "session_id": {
+          "description": "Owning Sheepcote root session ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "child_session_id",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "AgentSubagentStatusResult": {
+      "properties": {
+        "background": {
+          "items": {
+            "$ref": "#/schemas/AgentBackgroundWork"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "child_session_id": {
+          "type": "string"
+        },
+        "config_options": {
+          "items": {
+            "$ref": "#/schemas/AgentConfigOption"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error_message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "Lifecycle status reported by ACP `session/status` (`open` or `saved`).",
+          "type": "string"
+        },
+        "stop_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "child_session_id",
+        "session_id",
+        "status"
+      ],
+      "type": "object"
+    },
     "AgentTarget": {
       "description": "Target selector for `inbox.send` (1:1 by ID or label-based fanout).",
       "oneOf": [
@@ -1712,6 +1815,16 @@
             "$ref": "#/schemas/AgentPromptBlock"
           },
           "type": "array"
+        },
+        "resume_replay": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/AgentResumeReplayMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "session_id": {
           "type": "string"
@@ -2215,6 +2328,19 @@
                 "null"
               ]
             },
+            "error_message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "meta": {
+              "additionalProperties": true,
+              "type": [
+                "object",
+                "null"
+              ]
+            },
             "parent_session_id": {
               "type": "string"
             },
@@ -2249,6 +2375,52 @@
           "required": [
             "parent_session_id",
             "session_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Upsert for a user message emitted on the session stream (e.g. subagent inbound task/prompt).",
+          "properties": {
+            "message_id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "user_message"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "message_id",
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Streamed content block appended to a user message (`user_message_chunk`).",
+          "properties": {
+            "message_id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "user_message_chunk"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "message_id",
+            "text",
             "type"
           ],
           "type": "object"

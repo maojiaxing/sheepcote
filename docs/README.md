@@ -31,5 +31,5 @@
 | 总体架构 | [Cloud / Worker 与 ewe](designs/cloud_worker_ewe_architecture_design.md) → [早期运行时设计](designs/sheepcote_runtime.md) → [双栈协议原始规范](designs/rust_openrpc_dual_stack_spec.md) |
 | 监管与更新 | [Supervisor 生命周期](designs/supervisor_design.md) → [独立监管库与嵌入模式](designs/sheepcote_supervisor_crate_design.md) |
 | 终端 | [libghostty-vt 迁移与终端重绘](designs/vt_libghostty_migration_design.md) |
-| Agent | [ACP 后端与会话管理](designs/agent_harness_acp_design.md) → [UI 通知](designs/agent_ui_notice_design.md) · [MCP 跨机工作区方案](designs/mcp_on_acp_abstract_fs_design.md) |
+| Agent | [ACP 后端与会话管理](designs/agent_harness_acp_design.md) → [ACP Subagent 全链路设计](designs/acp_subagent_e2e_design.md) · [UI 通知](designs/agent_ui_notice_design.md) · [MCP 跨机工作区方案](designs/mcp_on_acp_abstract_fs_design.md) |
 | herdr | [兼容传输层](designs/herdr_compat_transport_design.md) → [协议拆分与独立演进](designs/herdr_protocol_split_design.md) |

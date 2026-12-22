@@ -186,30 +186,64 @@ pub fn prepare_events_for_stream(event: AgentTurnStreamEvent) -> Vec<AgentTurnSt
             ));
             events
         }
+        AgentTurnStreamEvent::UserMessageChunk { message_id, text }
+            if text.len() > MAX_DELTA_CHUNK_BYTES =>
+        {
+            split_utf8_chunks(&text, MAX_DELTA_CHUNK_BYTES)
+                .into_iter()
+                .map(|chunk| AgentTurnStreamEvent::UserMessageChunk {
+                    message_id: message_id.clone(),
+                    text: chunk,
+                })
+                .collect()
+        }
+        AgentTurnStreamEvent::UserMessage { message_id, text }
+            if text.len() > MAX_DELTA_CHUNK_BYTES =>
+        {
+            let mut events = vec![AgentTurnStreamEvent::UserMessage {
+                message_id: message_id.clone(),
+                text: String::new(),
+            }];
+            events.extend(prepare_events_for_stream(
+                AgentTurnStreamEvent::UserMessageChunk { message_id, text },
+            ));
+            events
+        }
         AgentTurnStreamEvent::SubagentUpdated {
             session_id,
             parent_session_id,
             title,
-            description: Some(description),
+            description,
             can_cancel,
             state,
             stop_reason,
+            error_message,
             background,
             cwd,
             additional_directories,
-        } if description.len() > MAX_TOOL_FIELD_BYTES => {
-            let (desc, _, _) = truncate_utf8(&description, MAX_TOOL_FIELD_BYTES);
+            meta,
+        } if description
+            .as_deref()
+            .is_some_and(|d| d.len() > MAX_TOOL_FIELD_BYTES)
+            || error_message
+                .as_deref()
+                .is_some_and(|e| e.len() > MAX_TOOL_FIELD_BYTES) =>
+        {
+            let description = description.map(|d| truncate_utf8(&d, MAX_TOOL_FIELD_BYTES).0);
+            let error_message = error_message.map(|e| truncate_utf8(&e, MAX_TOOL_FIELD_BYTES).0);
             vec![AgentTurnStreamEvent::SubagentUpdated {
                 session_id,
                 parent_session_id,
                 title,
-                description: Some(desc),
+                description,
                 can_cancel,
                 state,
                 stop_reason,
+                error_message,
                 background,
                 cwd,
                 additional_directories,
+                meta,
             }]
         }
         AgentTurnStreamEvent::ToolCall {
@@ -837,9 +871,11 @@ mod tests {
             can_cancel: true,
             state: Some("running".into()),
             stop_reason: None,
+            error_message: None,
             background: None,
             cwd: Some("/repo".into()),
             additional_directories: None,
+            meta: None,
         });
         for i in 0..80 {
             log.push(AgentTurnStreamEvent::Warning {

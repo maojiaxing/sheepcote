@@ -474,6 +474,50 @@
           "$ref": "./components.json#/errors/not_found"
         },
         {
+          "$ref": "./components.json#/errors/unsupported_mode"
+        },
+        {
+          "$ref": "./components.json#/errors/unavailable"
+        },
+        {
+          "$ref": "./components.json#/errors/internal"
+        }
+      ],
+      "name": "agent.subagent_status",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "./components.json#/schemas/AgentSubagentStatusParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "./components.json#/schemas/AgentSubagentStatusResult"
+        }
+      },
+      "summary": "Query read-only ACP v2 session/status (and optional session/options) for a registered subagent child session",
+      "x-notification": false
+    },
+    {
+      "errors": [
+        {
+          "$ref": "./components.json#/errors/invalid_params"
+        },
+        {
+          "$ref": "./components.json#/errors/unauthorized"
+        },
+        {
+          "$ref": "./components.json#/errors/forbidden"
+        },
+        {
+          "$ref": "./components.json#/errors/not_found"
+        },
+        {
           "$ref": "./components.json#/errors/conflict"
         },
         {

@@ -31,8 +31,8 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sheepcote_core::config::{AgentModelStrategy, AgentProfileConfig};
 use sheepcote_proto::methods::{
-    AgentHarnessCapabilities, AgentProfileInfo, AgentProfileSource, AgentTurnPhase,
-    AgentTurnStreamEvent, McpServerSpec,
+    AgentHarnessCapabilities, AgentProfileInfo, AgentProfileSource, AgentResumeReplayMode,
+    AgentSubagentStatusResult, AgentTurnPhase, AgentTurnStreamEvent, McpServerSpec,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -197,6 +197,9 @@ impl AcpHarness {
                 ));
             }
             self.update_probe_from_initialize(&agent_info);
+            self.pool
+                .set_active_agent_info(session_id, agent_info.clone())
+                .await;
             return Ok(PooledAcpEntry {
                 launch_key,
                 session_id: session_id.into(),
@@ -978,6 +981,13 @@ impl Harness for AcpHarness {
                             &ev,
                             AgentTurnStreamEvent::SubagentUpdated { .. }
                                 | AgentTurnStreamEvent::StateUpdated { .. }
+                                | AgentTurnStreamEvent::SessionMessage { .. }
+                                | AgentTurnStreamEvent::SessionMessageChunk { .. }
+                        )
+                        || matches!(
+                            &ev,
+                            AgentTurnStreamEvent::ToolCall { session_refs, .. }
+                                if !session_refs.is_empty()
                         );
                     if mirror
                         && !matches!(
@@ -1066,17 +1076,41 @@ impl Harness for AcpHarness {
                 })
                 .await;
 
+                // Pre-bind root cwd/extra_dirs before `session/resume` / `session/load` so
+                // replay-time `subagent_update` notifications resolve inherited cwd & dirs.
+                mapper_state.lock().unwrap().bind_root_session(
+                    sid.clone(),
+                    Some(req.cwd.to_string_lossy().into_owned()),
+                    req.extra_dirs
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
+                );
+
                 // Try `session/resume` first if advertised
                 let mut resume = setup.clone();
                 resume["sessionId"] = json!(sid);
                 let mut tried_resume = false;
                 if entry.agent_info.capabilities.supports_resume {
                     tried_resume = true;
-                    match entry
-                        .conn
-                        .request("session/resume", resume.clone())
-                        .await
+                    let mut v2_resume = resume.clone();
+                    if entry.agent_info.protocol_version == 2
+                        && req.resume_replay == AgentResumeReplayMode::Start
                     {
+                        v2_resume["replayFrom"] = json!({ "type": "start" });
+                    }
+                    let resume_res = entry.conn.request("session/resume", v2_resume).await;
+                    let resume_res = match resume_res {
+                        // Older v2 servers that reject `replayFrom` fall back cleanly to plain resume.
+                        Err((-32602, _))
+                            if entry.agent_info.protocol_version == 2
+                                && req.resume_replay == AgentResumeReplayMode::Start =>
+                        {
+                            entry.conn.request("session/resume", resume.clone()).await
+                        }
+                        other => other,
+                    };
+                    match resume_res {
                         Ok(val) => return Ok(parse_session_meta(&val, Some(sid))),
                         Err((-32601, _)) if entry.agent_info.protocol_version == 1 => {
                             // MethodNotFound -> fall through to session/load
@@ -1327,20 +1361,9 @@ impl Harness for AcpHarness {
             idle_session.map(|idle| {
                 let (idle_ev_tx, idle_ev_rx) =
                     tokio::sync::mpsc::unbounded_channel::<(EventScope, AgentTurnStreamEvent)>();
-                let mut idle_mapper = AcpEventMapper::with_subagents(
-                    None,
-                    Arc::clone(&entry.subagents),
-                );
-                idle_mapper.bind_root_session(
-                    native_sid.clone(),
-                    Some(req.cwd.to_string_lossy().into_owned()),
-                    req.extra_dirs
-                        .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect(),
-                );
-                idle_mapper.start_turn_capture();
-                let idle_mapper = Arc::new(Mutex::new(idle_mapper));
+                let idle_mapper = Arc::new(Mutex::new(
+                    mapper_state.lock().unwrap().into_idle_mapper(),
+                ));
                 let idle_mapper_cb = Arc::clone(&idle_mapper);
                 let idle_bg_flag = Arc::clone(&entry.has_active_background);
                 let idle_notif: codec::NotificationHandler =
@@ -1442,7 +1465,7 @@ impl Harness for AcpHarness {
         session_id: &str,
         child_native_session_id: &str,
     ) -> Result<bool, HarnessError> {
-        let Some((conn, subagents)) = self.pool.live_handle(session_id).await else {
+        let Some((conn, subagents, _)) = self.pool.live_handle(session_id).await else {
             return Err(HarnessError::NotFound(format!(
                 "no live ACP session `{session_id}`"
             )));
@@ -1470,6 +1493,107 @@ impl Harness for AcpHarness {
         )
         .await?;
         Ok(true)
+    }
+
+    async fn subagent_status(
+        &self,
+        session_id: &str,
+        child_native_session_id: &str,
+        include_options: bool,
+    ) -> Result<AgentSubagentStatusResult, HarnessError> {
+        let Some((conn, subagents, agent_info)) = self.pool.live_handle(session_id).await else {
+            return Err(HarnessError::NotFound(format!(
+                "no live ACP session `{session_id}`"
+            )));
+        };
+        let (known, effective_cwd) = {
+            let reg = subagents.lock().unwrap();
+            (
+                reg.contains(child_native_session_id),
+                reg.effective_cwd(child_native_session_id),
+            )
+        };
+        if !known {
+            return Err(HarnessError::NotFound(format!(
+                "subagent session `{child_native_session_id}` is not registered"
+            )));
+        }
+        if agent_info.protocol_version < 2 || !agent_info.supports_status {
+            return Err(HarnessError::Unsupported(
+                "ACP agent does not advertise session/status".into(),
+            ));
+        }
+
+        let res = conn
+            .request(
+                "session/status",
+                json!({ "sessionId": child_native_session_id }),
+            )
+            .await
+            .map_err(|(code, msg)| match code {
+                -32601 => HarnessError::Unsupported(format!(
+                    "ACP session/status not supported ({msg})"
+                )),
+                -32002 => HarnessError::NotFound(format!(
+                    "subagent session `{child_native_session_id}` not found: {msg}"
+                )),
+                _ => HarnessError::Protocol(format!("ACP session/status failed ({code}): {msg}")),
+            })?;
+
+        let status = res
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| HarnessError::Protocol("ACP session/status missing `status`".into()))?
+            .to_string();
+        let parsed_state = res
+            .get("state")
+            .and_then(Value::as_object)
+            .and_then(mapper::parse_state_update);
+        if let Some(ref st) = parsed_state {
+            subagents
+                .lock()
+                .unwrap()
+                .apply_child_state_update(child_native_session_id, st.clone());
+        }
+
+        let config_options = if include_options && agent_info.supports_options {
+            if let Some(ref cwd) = effective_cwd {
+                match conn
+                    .request(
+                        "session/options",
+                        json!({ "cwd": cwd, "sessionId": child_native_session_id }),
+                    )
+                    .await
+                {
+                    Ok(opt_val) => Some(parse_session_meta(&opt_val, None).config_options),
+                    Err((_, msg)) => {
+                        tracing::debug!(
+                            session_id,
+                            child_session_id = child_native_session_id,
+                            error = %msg,
+                            "ACP session/options for subagent failed"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(AgentSubagentStatusResult {
+            session_id: session_id.to_string(),
+            child_session_id: child_native_session_id.to_string(),
+            status,
+            state: parsed_state.as_ref().map(|s| s.state.clone()),
+            stop_reason: parsed_state.as_ref().and_then(|s| s.stop_reason.clone()),
+            error_message: parsed_state.as_ref().and_then(|s| s.error_message.clone()),
+            background: parsed_state.as_ref().and_then(|s| s.background.clone()),
+            cwd: effective_cwd,
+            config_options,
+        })
     }
 
     async fn close_session(&self, session_id: &str) {

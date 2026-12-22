@@ -14,8 +14,9 @@ use crate::harness::manager::HarnessManager;
 #[cfg(feature = "cloud")]
 use crate::harness::{
     ForkSessionResult, WorkerProfileListParams, WorkerSessionAttachParams,
-    WorkerSessionCloseParams, WorkerSessionForkParams, WorkerTurnAttachParams,
-    WorkerTurnCancelParams, WorkerTurnGetParams, WorkerTurnStartParams, WorkerTurnSteerParams,
+    WorkerSessionCloseParams, WorkerSessionForkParams, WorkerSubagentStatusParams,
+    WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnGetParams, WorkerTurnStartParams,
+    WorkerTurnSteerParams,
 };
 #[cfg(feature = "worker")]
 use crate::holder::{HolderClient, HolderEnsurer};
@@ -1365,6 +1366,11 @@ impl CloudRuntime {
                     (_, Err(e)) => RpcResponse::err(Some(req.id), e),
                 }
             }
+            "agent.subagent_status" => match parse_params::<AgentSubagentStatusParams>(&req.params)
+            {
+                Ok(p) => self.handle_agent_subagent_status(ctx, req.id, p).await,
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
             "agent.turn_cancel" => match parse_params::<AgentTurnCancelParams>(&req.params) {
                 Ok(p) => self.handle_agent_turn_cancel(ctx, req.id, p).await,
                 Err(e) => RpcResponse::err(Some(req.id), e),
@@ -2282,6 +2288,7 @@ impl CloudRuntime {
             parent_turn_id: sess_rec.parent_turn_id.clone(),
             parent_tool_call_id: sess_rec.parent_tool_call_id.clone(),
             role_label: sess_rec.role_label.clone(),
+            resume_replay: params.resume_replay.unwrap_or_default(),
         };
 
         let worker_req = RpcRequest::new(
@@ -2504,6 +2511,64 @@ impl CloudRuntime {
         let (resp, dur) = self
             .relay
             .forward_rpc(Some(session), &sess_rec.machine_id, worker_req)
+            .await;
+        self.record_forward_latency(dur);
+        resp
+    }
+
+    async fn handle_agent_subagent_status(
+        &self,
+        ctx: &CallContext,
+        req_id: sheepcote_proto::rpc::RpcId,
+        params: AgentSubagentStatusParams,
+    ) -> RpcResponse {
+        let sess_rec = match self.storage.get_agent_session(&params.session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        format!("agent session `{}` not found", params.session_id),
+                    ),
+                );
+            }
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+        if let Err(e) = self.policy.check_agent_session_owner_with_user(
+            &ctx.principal,
+            &sess_rec.owner_principal_id,
+            sess_rec.owner_user_id.as_deref(),
+        ) {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_machine_allowed(&ctx.principal, &sess_rec.machine_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        if let Err(e) = self
+            .policy
+            .check_agent_profile_allowed(&ctx.principal, &sess_rec.profile_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+
+        let worker_payload = WorkerSubagentStatusParams {
+            session_id: params.session_id,
+            profile_id: sess_rec.profile_id,
+            child_session_id: params.child_session_id,
+            include_options: params.include_options,
+        };
+        let worker_req = RpcRequest::new(
+            req_id,
+            "agent._worker_subagent_status",
+            serde_json::to_value(&worker_payload).unwrap_or(Value::Null),
+        );
+        let (resp, dur) = self
+            .relay
+            .forward_rpc(None, &sess_rec.machine_id, worker_req)
             .await;
         self.record_forward_latency(dur);
         resp
@@ -4566,6 +4631,7 @@ impl WorkerRuntime {
                                     parent_turn_id: rec.parent_turn_id,
                                     parent_tool_call_id: rec.parent_tool_call_id,
                                     role_label: rec.role_label,
+                                    resume_replay: p.resume_replay.unwrap_or_default(),
                                 })
                                 .await
                             {
@@ -4660,6 +4726,43 @@ impl WorkerRuntime {
                     (_, Err(e)) => RpcResponse::err(Some(req.id), e),
                 }
             }
+            "agent.subagent_status" => match parse_params::<AgentSubagentStatusParams>(&req.params)
+            {
+                Ok(p) => match self.local_sessions.get(&p.session_id) {
+                    None => RpcResponse::err(
+                        Some(req.id),
+                        RpcError::from_kind(
+                            ErrorKind::NotFound,
+                            format!("session `{}` not found", p.session_id),
+                        ),
+                    ),
+                    Some(rec) => {
+                        if !local_session_owned_by(&ctx.principal, &rec) {
+                            return RpcResponse::err(
+                                Some(req.id),
+                                RpcError::from_kind(
+                                    ErrorKind::Forbidden,
+                                    "agent session belongs to another principal",
+                                ),
+                            );
+                        }
+                        match self
+                            .harness
+                            .subagent_status(crate::harness::WorkerSubagentStatusParams {
+                                session_id: p.session_id,
+                                profile_id: rec.profile_id,
+                                child_session_id: p.child_session_id,
+                                include_options: p.include_options,
+                            })
+                            .await
+                        {
+                            Ok(r) => ok_json(req.id, r),
+                            Err(e) => RpcResponse::err(Some(req.id), e),
+                        }
+                    }
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
             "agent.turn_cancel" => match parse_params::<AgentTurnCancelParams>(&req.params) {
                 Ok(p) => match self
                     .harness
@@ -4769,6 +4872,13 @@ impl WorkerRuntime {
                     RpcError::from_kind(ErrorKind::UnsupportedMode, "requires framed session"),
                 ),
                 (_, Err(e)) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent._worker_subagent_status" => match parse_params(&req.params) {
+                Ok(p) => match self.harness.subagent_status(p).await {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                },
+                Err(e) => RpcResponse::err(Some(req.id), e),
             },
             "agent._worker_turn_cancel" => match parse_params(&req.params) {
                 Ok(p) => match self.harness.turn_cancel(p).await {

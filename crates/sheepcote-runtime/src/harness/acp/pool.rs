@@ -120,6 +120,7 @@ impl PooledAcpEntry {
 struct ActiveAcpHandle {
     conn: Arc<AcpConn>,
     subagents: Arc<std::sync::Mutex<SubagentRegistry>>,
+    agent_info: NegotiatedAgentInfo,
 }
 
 struct PoolInner {
@@ -177,6 +178,7 @@ impl AcpPool {
                     ActiveAcpHandle {
                         conn: Arc::clone(&entry.conn),
                         subagents: Arc::clone(&entry.subagents),
+                        agent_info: entry.agent_info.clone(),
                     },
                 );
                 (Some(entry), None, gen)
@@ -201,23 +203,48 @@ impl AcpPool {
     ) {
         self.inner.lock().await.active_conns.insert(
             session_id.to_string(),
-            ActiveAcpHandle { conn, subagents },
+            ActiveAcpHandle {
+                conn,
+                subagents,
+                agent_info: NegotiatedAgentInfo::default(),
+            },
         );
     }
 
-    /// Returns the live ACP connection and subagent registry for a session (active OR idle warm).
+    /// Updates the negotiated `NegotiatedAgentInfo` on an active handle once `initialize` finishes.
+    pub async fn set_active_agent_info(&self, session_id: &str, agent_info: NegotiatedAgentInfo) {
+        if let Some(h) = self.inner.lock().await.active_conns.get_mut(session_id) {
+            h.agent_info = agent_info;
+        }
+    }
+
+    /// Returns the live ACP connection, subagent registry, and negotiated agent info (active OR idle warm).
     pub async fn live_handle(
         &self,
         session_id: &str,
-    ) -> Option<(Arc<AcpConn>, Arc<std::sync::Mutex<SubagentRegistry>>)> {
+    ) -> Option<(
+        Arc<AcpConn>,
+        Arc<std::sync::Mutex<SubagentRegistry>>,
+        NegotiatedAgentInfo,
+    )> {
         let st = self.inner.lock().await;
         if let Some(h) = st.active_conns.get(session_id) {
-            return Some((Arc::clone(&h.conn), Arc::clone(&h.subagents)));
+            return Some((
+                Arc::clone(&h.conn),
+                Arc::clone(&h.subagents),
+                h.agent_info.clone(),
+            ));
         }
         st.idle_by_session
             .get(session_id)
             .filter(|e| !e.conn.is_closed())
-            .map(|e| (Arc::clone(&e.conn), Arc::clone(&e.subagents)))
+            .map(|e| {
+                (
+                    Arc::clone(&e.conn),
+                    Arc::clone(&e.subagents),
+                    e.agent_info.clone(),
+                )
+            })
     }
 
     /// Returns a healthy entry back to the idle pool or terminates it if tainted/retired.

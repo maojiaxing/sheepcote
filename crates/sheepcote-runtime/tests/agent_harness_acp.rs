@@ -12,7 +12,8 @@ use sheepcote_core::ports::{
 };
 use sheepcote_proto::frame::{Frame, FrameKind};
 use sheepcote_proto::methods::{
-    AgentAccessLevel, AgentProfileListResult, AgentPromptBlock, AgentSessionRecord,
+    AgentAccessLevel, AgentProfileListResult, AgentPromptBlock, AgentResumeReplayMode,
+    AgentSessionRecord, AgentSubagentStatusResult,
     AgentTurnAttachResult, AgentTurnClientFrame, AgentTurnStartResult, AgentTurnState,
     AgentTurnStreamEnvelope, AgentTurnStreamEvent, ApprovalMode, EventPayload, FeatureFlag,
     InboxMessage, InboxState, McpServerSpec, NamespaceAccess,
@@ -587,6 +588,7 @@ rl.on('line', line => {
                     args: vec![],
                     env: BTreeMap::new(),
                 }],
+                resume_replay: AgentResumeReplayMode::None,
             };
             let cancel = CancellationToken::new();
             let turn = harness.run_turn(
@@ -716,6 +718,7 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
                 access: AgentAccessLevel::Workspace,
                 env: base_env.clone(),
                 mcp_servers: vec![],
+                resume_replay: AgentResumeReplayMode::None,
             },
             CancellationToken::new(),
             sink1,
@@ -794,6 +797,7 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
                 access: AgentAccessLevel::Workspace,
                 env: base_env.clone(),
                 mcp_servers: vec![],
+                resume_replay: AgentResumeReplayMode::None,
             },
             CancellationToken::new(),
             sink2,
@@ -847,6 +851,7 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
                 access: AgentAccessLevel::Workspace,
                 env: base_env.clone(),
                 mcp_servers: vec![],
+                resume_replay: AgentResumeReplayMode::None,
             },
             CancellationToken::new(),
             sink3,
@@ -933,6 +938,7 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
                 access: AgentAccessLevel::Workspace,
                 env: base_env.clone(),
                 mcp_servers: vec![],
+                resume_replay: AgentResumeReplayMode::None,
             },
             CancellationToken::new(),
             sink_img,
@@ -975,6 +981,7 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
                 access: AgentAccessLevel::Workspace,
                 env: base_env.clone(),
                 mcp_servers: vec![],
+                resume_replay: AgentResumeReplayMode::None,
             },
             CancellationToken::new(),
             sink_big,
@@ -1023,6 +1030,7 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
                 access: AgentAccessLevel::Workspace,
                 env: env_load,
                 mcp_servers: vec![],
+                resume_replay: AgentResumeReplayMode::None,
             },
             CancellationToken::new(),
             sink_load,
@@ -1117,6 +1125,7 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
                 access: AgentAccessLevel::Workspace,
                 env: hang_env,
                 mcp_servers: vec![],
+                resume_replay: AgentResumeReplayMode::None,
             },
             cancel,
             sink_hang,
@@ -2364,6 +2373,7 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             parent_turn_id: None,
             parent_tool_call_id: None,
             role_label: None,
+            resume_replay: AgentResumeReplayMode::None,
         })
         .await
         .unwrap_err();
@@ -2399,6 +2409,7 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             parent_turn_id: None,
             parent_tool_call_id: None,
             role_label: None,
+            resume_replay: AgentResumeReplayMode::None,
         })
         .await
         .unwrap_err();
@@ -2436,6 +2447,7 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             parent_turn_id: None,
             parent_tool_call_id: None,
             role_label: None,
+            resume_replay: AgentResumeReplayMode::None,
         })
         .await
         .unwrap();
@@ -2469,6 +2481,7 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             parent_turn_id: None,
             parent_tool_call_id: None,
             role_label: None,
+            resume_replay: AgentResumeReplayMode::None,
         })
         .await
         .unwrap();
@@ -2511,6 +2524,7 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             parent_turn_id: None,
             parent_tool_call_id: None,
             role_label: None,
+            resume_replay: AgentResumeReplayMode::None,
         })
         .await
         .unwrap();
@@ -2600,6 +2614,7 @@ async fn worker_turn_steer_supersedes_running_turn_instead_of_busy() {
         parent_turn_id: None,
         parent_tool_call_id: None,
         role_label: None,
+        resume_replay: AgentResumeReplayMode::None,
     };
 
     // 1) Steer with no running turn behaves like `turn_start`.
@@ -2751,6 +2766,7 @@ async fn worker_turn_steer_queue_waits_for_running_turn() {
         parent_turn_id: None,
         parent_tool_call_id: None,
         role_label: None,
+        resume_replay: AgentResumeReplayMode::None,
     };
 
     mgr.turn_start(start("agt_q1", "CMD:SLOW")).await.unwrap();
@@ -4085,6 +4101,7 @@ async fn hosted_subagent_semaphore_isolation_depth_access_guard_and_cascade_canc
         parent_turn_id: None,
         parent_tool_call_id: None,
         role_label: None,
+        resume_replay: AgentResumeReplayMode::None,
     })
     .await
     .unwrap();
@@ -4114,6 +4131,7 @@ async fn hosted_subagent_semaphore_isolation_depth_access_guard_and_cascade_canc
             parent_turn_id: None,
             parent_tool_call_id: None,
             role_label: None,
+            resume_replay: AgentResumeReplayMode::None,
         })
         .await
         .unwrap_err();
@@ -4145,6 +4163,7 @@ async fn hosted_subagent_semaphore_isolation_depth_access_guard_and_cascade_canc
         parent_turn_id: Some("t_root".into()),
         parent_tool_call_id: Some("tc_spawn_1".into()),
         role_label: Some("Explorer".into()),
+        resume_replay: AgentResumeReplayMode::None,
     })
     .await
     .unwrap();
@@ -4377,6 +4396,7 @@ rl.on("line", async (line) => {
                 access: AgentAccessLevel::Workspace,
                 env: BTreeMap::new(),
                 mcp_servers: vec![],
+                resume_replay: AgentResumeReplayMode::None,
             },
             CancellationToken::new(),
             sink,
@@ -4620,6 +4640,7 @@ rl.on("line", (line) => {
         parent_turn_id: None,
         parent_tool_call_id: None,
         role_label: None,
+        resume_replay: AgentResumeReplayMode::None,
     })
     .await
     .unwrap();
@@ -4656,6 +4677,7 @@ rl.on("line", (line) => {
         parent_turn_id: None,
         parent_tool_call_id: None,
         role_label: None,
+        resume_replay: AgentResumeReplayMode::None,
     })
     .await
     .unwrap();
@@ -4867,6 +4889,34 @@ rl.on("line", async (line) => {{
       params: {{
         sessionId: "v2_bg_root",
         update: {{
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_bg_spawn",
+          title: "Spawn background watcher",
+          status: "in_progress",
+          content: [{{ type: "session", sessionId: "bg_child_1" }}]
+        }}
+      }}
+    }});
+    send({{
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {{
+        sessionId: "v2_bg_root",
+        update: {{
+          sessionUpdate: "session_message",
+          messageId: "m_out_bg",
+          senderSessionId: "v2_bg_root",
+          recipientSessionId: "bg_child_1",
+          content: [{{ type: "text", text: "watch logs in background" }}]
+        }}
+      }}
+    }});
+    send({{
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {{
+        sessionId: "v2_bg_root",
+        update: {{
           sessionUpdate: "agent_message_chunk",
           messageId: "rm_1",
           content: {{ type: "text", text: "foreground-finished" }}
@@ -4924,6 +4974,18 @@ rl.on("line", async (line) => {{
             sessionUpdate: "agent_message_chunk",
             messageId: "bgm_2",
             content: {{ type: "text", text: `bg-after-perm:${{perm.outcome.optionId}}` }}
+          }}
+        }}
+      }});
+      send({{
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {{
+          sessionId: "v2_bg_root",
+          update: {{
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_bg_spawn",
+            status: "completed"
           }}
         }}
       }});
@@ -5089,6 +5151,9 @@ rl.on("line", async (line) => {{
     let mut sess_rx = client.register_channel(sess_att.channel, 64);
 
     let mut saw_subagent_announcement = false;
+    let mut saw_mirrored_session_ref_tool = false;
+    let mut saw_mirrored_root_session_msg = false;
+    let mut saw_post_idle_tool_title_preserved = false;
     let mut saw_post_idle_text = false;
     let mut saw_after_perm_text = false;
     let mut saw_child_cancelled = false;
@@ -5106,6 +5171,30 @@ rl.on("line", async (line) => {{
                         ..
                     } if session_id == "bg_child_1" => {
                         saw_subagent_announcement = true;
+                    }
+                    AgentTurnStreamEvent::ToolCall {
+                        tool_call_id,
+                        title,
+                        status,
+                        session_refs,
+                        ..
+                    } if env.scope_session_id.is_none() && tool_call_id == "tc_bg_spawn" => {
+                        if session_refs.iter().any(|s| s == "bg_child_1") {
+                            saw_mirrored_session_ref_tool = true;
+                        }
+                        if status == "completed" && title == "Spawn background watcher" {
+                            saw_post_idle_tool_title_preserved = true;
+                        }
+                    }
+                    AgentTurnStreamEvent::SessionMessage {
+                        message_id,
+                        recipient_session_id,
+                        ..
+                    } if env.scope_session_id.is_none()
+                        && message_id == "m_out_bg"
+                        && recipient_session_id.as_deref() == Some("bg_child_1") =>
+                    {
+                        saw_mirrored_root_session_msg = true;
                     }
                     AgentTurnStreamEvent::TextDelta { text }
                         if env.scope_session_id.as_deref() == Some("bg_child_1") =>
@@ -5178,6 +5267,18 @@ rl.on("line", async (line) => {{
 
     assert!(saw_subagent_announcement, "must see SubagentUpdated on session_attach");
     assert!(
+        saw_mirrored_session_ref_tool,
+        "must mirror root ToolCall carrying session_refs onto session_attach"
+    );
+    assert!(
+        saw_mirrored_root_session_msg,
+        "must mirror root SessionMessage onto session_attach"
+    );
+    assert!(
+        saw_post_idle_tool_title_preserved,
+        "post-idle tool_call_update must preserve original parent tool title"
+    );
+    assert!(
         saw_post_idle_text,
         "detached subagent must survive >1s idle timeout and stream post-idle output"
     );
@@ -5212,6 +5313,374 @@ rl.on("line", async (line) => {{
     .await
     .unwrap_or(false);
     assert!(saw_close, "agent.session_close must cleanly close session_attach channel");
+
+    worker.shutdown();
+    cloud.shutdown();
+}
+
+#[tokio::test]
+async fn acp_v2_subagent_status_rpc_and_cold_resume_replay_start_e2e() {
+    use sheepcote_proto::methods::AgentSessionAttachResult;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path().join("workspace");
+    let child_wt = workdir.join("wt_child");
+    std::fs::create_dir_all(&child_wt).unwrap();
+    let canon_workdir = dunce::canonicalize(&workdir).unwrap();
+    let canon_child_wt = dunce::canonicalize(&child_wt).unwrap();
+
+    let script = dir.path().join("mock-acp-v2-status-replay.cjs");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/usr/bin/env node
+const readline = require("readline");
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function send(obj) {{ process.stdout.write(JSON.stringify(obj) + "\n"); }}
+
+const CHILD_CWD = {};
+
+rl.on("line", (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const {{ id, method, params }} = msg;
+  if (method === "initialize") {{
+    send({{
+      jsonrpc: "2.0",
+      id,
+      result: {{
+        protocolVersion: 2,
+        info: {{ name: "mock-v2-status", version: "2.0.0" }},
+        capabilities: {{ session: {{ status: {{}}, options: {{}} }} }}
+      }}
+    }});
+    return;
+  }}
+  if (method === "session/resume") {{
+    if (params.replayFrom && params.replayFrom.type === "start") {{
+      send({{
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {{
+          sessionId: params.sessionId,
+          update: {{
+            sessionUpdate: "subagent_update",
+            sessionId: "replayed_child_1",
+            title: "Cold Replayed Explorer",
+            description: "Recovered from replayFrom.start",
+            cwd: CHILD_CWD,
+            capabilities: {{ cancel: {{}} }},
+            state: {{ state: "running" }}
+          }}
+        }}
+      }});
+      send({{
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {{
+          sessionId: params.sessionId,
+          update: {{ sessionUpdate: "replay_complete" }}
+        }}
+      }});
+    }}
+    send({{ jsonrpc: "2.0", id, result: {{ configOptions: [] }} }});
+    return;
+  }}
+  if (method === "session/status") {{
+    if (params.sessionId === "replayed_child_1") {{
+      send({{
+        jsonrpc: "2.0",
+        id,
+        result: {{
+          status: "open",
+          state: {{
+            state: "idle",
+            stopReason: "error",
+            error: {{ code: -32000, message: "lint failed" }},
+            background: [{{ type: "subagent", sessionId: "grand_bg_1" }}]
+          }}
+        }}
+      }});
+    }} else {{
+      send({{ jsonrpc: "2.0", id, error: {{ code: -32002, message: "Session not found" }} }});
+    }}
+    return;
+  }}
+  if (method === "session/options") {{
+    if (params.sessionId === "replayed_child_1" && params.cwd === CHILD_CWD) {{
+      send({{
+        jsonrpc: "2.0",
+        id,
+        result: {{
+          configOptions: [
+            {{
+              configId: "model",
+              type: "select",
+              name: "Model",
+              category: "model",
+              currentValue: "anthropic/claude-opus-5",
+              options: [{{ value: "anthropic/claude-opus-5", name: "Claude Opus 5" }}]
+            }}
+          ]
+        }}
+      }});
+    }} else {{
+      send({{ jsonrpc: "2.0", id, result: {{ configOptions: [] }} }});
+    }}
+    return;
+  }}
+  if (method === "session/prompt") {{
+    send({{ jsonrpc: "2.0", id, result: {{ messageId: "um_1" }} }});
+    send({{
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {{
+        sessionId: params.sessionId,
+        update: {{
+          sessionUpdate: "agent_message_chunk",
+          messageId: "am_1",
+          content: {{ type: "text", text: "resumed-ok" }}
+        }}
+      }}
+    }});
+    send({{
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {{
+        sessionId: params.sessionId,
+        update: {{ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" }}
+      }}
+    }});
+  }}
+}});
+"#,
+            serde_json::to_string(&canon_child_wt.to_string_lossy().into_owned()).unwrap()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let alice_rec = PrincipalRecord::local_admin();
+    let mut bob_rec = PrincipalRecord::local_admin();
+    bob_rec.id = "bob".into();
+    bob_rec.roles = vec!["member".into()];
+    bob_rec.owner_user_id = Some("user_bob".into());
+    let cloud = CloudRuntime::start(
+        CloudConfig {
+            state_dir: dir.path().join("cloud_status_state"),
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert("v2stat".into(), make_mock_profile(&script));
+    let worker = WorkerRuntime::new(
+        "local".into(),
+        WorkerConfig {
+            state_dir: dir.path().join("worker_status_state"),
+            machine_allowed_roots: vec![canon_workdir.clone()],
+            agent_profiles: profiles,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    let (cloud_side, worker_side) =
+        InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
+    cloud
+        .accept_session(PrincipalRecord::local_admin(), cloud_side)
+        .await;
+    let _worker_sess = worker
+        .register_over_framed_transport(worker_side, Some("local"))
+        .await
+        .unwrap();
+
+    let client = connect_framed_client(&cloud, alice_rec.clone());
+    let bob_client = connect_framed_client(&cloud, bob_rec);
+
+    // Open session pointing at an existing native_session_id so Turn 1 performs a cold `session/resume`.
+    let sess_rec: AgentSessionRecord = serde_json::from_value(
+        client
+            .call_rpc(
+                "agent.session_open",
+                json!({
+                    "machine": "local",
+                    "profile_id": "v2stat",
+                    "native_session_id": "persisted_root_42",
+                    "cwd": canon_workdir.to_string_lossy(),
+                }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Start turn with `resume_replay: "start"` so ACP v2 `session/resume` receives `replayFrom: { type: "start" }`.
+    let started: AgentTurnStartResult = serde_json::from_value(
+        client
+            .call_rpc(
+                "agent.turn_start",
+                json!({
+                    "session_id": sess_rec.session_id,
+                    "prompt": [{ "type": "text", "text": "continue" }],
+                    "resume_replay": "start",
+                }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+
+    let turn_att: AgentTurnAttachResult = serde_json::from_value(
+        client
+            .call_rpc(
+                "agent.turn_attach",
+                json!({ "session_id": sess_rec.session_id, "turn_id": started.turn_id }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let mut turn_rx = client.register_channel(turn_att.channel, 64);
+    let mut saw_replayed_subagent = false;
+    let mut saw_completed = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(f) = turn_rx.recv().await {
+            if f.kind == FrameKind::Data {
+                client.send_credit(turn_att.channel, f.payload.len() as u32);
+                let env: AgentTurnStreamEnvelope = serde_json::from_slice(&f.payload).unwrap();
+                match &env.event {
+                    AgentTurnStreamEvent::SubagentUpdated {
+                        session_id,
+                        parent_session_id,
+                        title,
+                        cwd,
+                        can_cancel: true,
+                        ..
+                    } if session_id == "replayed_child_1"
+                        && parent_session_id == "persisted_root_42"
+                        && title.as_deref() == Some("Cold Replayed Explorer")
+                        && cwd.as_deref() == Some(canon_child_wt.to_string_lossy().as_ref()) =>
+                    {
+                        saw_replayed_subagent = true;
+                    }
+                    AgentTurnStreamEvent::TurnCompleted { final_text, .. } => {
+                        assert_eq!(final_text, "resumed-ok");
+                        saw_completed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for resumed turn");
+    assert!(
+        saw_replayed_subagent,
+        "session/resume(replayFrom: start) must emit replayed SubagentUpdated"
+    );
+    assert!(saw_completed);
+
+    // `session_attach` also receives the mirrored replayed SubagentUpdated!
+    let sess_att: AgentSessionAttachResult = serde_json::from_value(
+        client
+            .call_rpc(
+                "agent.session_attach",
+                json!({ "session_id": sess_rec.session_id }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(sess_att.last_seq >= 1);
+
+    // Query `agent.subagent_status` with `include_options: true` on the warm pooled connection.
+    let status: AgentSubagentStatusResult = serde_json::from_value(
+        client
+            .call_rpc(
+                "agent.subagent_status",
+                json!({
+                    "session_id": sess_rec.session_id,
+                    "child_session_id": "replayed_child_1",
+                    "include_options": true,
+                }),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status.session_id, sess_rec.session_id);
+    assert_eq!(status.child_session_id, "replayed_child_1");
+    assert_eq!(status.status, "open");
+    assert_eq!(status.state.as_deref(), Some("idle"));
+    assert_eq!(status.stop_reason.as_deref(), Some("error"));
+    assert_eq!(status.error_message.as_deref(), Some("lint failed"));
+    assert_eq!(
+        status.background,
+        Some(vec![sheepcote_proto::methods::AgentBackgroundWork::Subagent {
+            session_id: "grand_bg_1".into()
+        }])
+    );
+    assert_eq!(
+        status.cwd.as_deref(),
+        Some(canon_child_wt.to_string_lossy().as_ref())
+    );
+    let opts = status.config_options.expect("include_options should return config_options");
+    assert_eq!(opts.len(), 1);
+    assert_eq!(opts[0].id, "model");
+    assert_eq!(opts[0].current_value, "anthropic/claude-opus-5");
+
+    // Unregistered child_session_id returns NotFound (does not probe arbitrary backend sessions).
+    let missing_r = client
+        .call_rpc(
+            "agent.subagent_status",
+            json!({
+                "session_id": sess_rec.session_id,
+                "child_session_id": "unknown_child",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        missing_r.error.as_ref().map(|e| e.kind()),
+        Some(ErrorKind::NotFound)
+    );
+
+    // Cross-owner call returns Forbidden.
+    let forbidden_r = bob_client
+        .call_rpc(
+            "agent.subagent_status",
+            json!({
+                "session_id": sess_rec.session_id,
+                "child_session_id": "replayed_child_1",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        forbidden_r.error.as_ref().map(|e| e.kind()),
+        Some(ErrorKind::Forbidden)
+    );
 
     worker.shutdown();
     cloud.shutdown();

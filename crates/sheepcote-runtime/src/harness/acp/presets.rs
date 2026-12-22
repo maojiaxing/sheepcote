@@ -517,30 +517,13 @@ async fn probe_binary_supports_flag(bin_path: &Path, flag: &str) -> Result<bool,
 
 /// Resolves an executable binary + launch args + version for a known preset.
 ///
-/// For `pi`, falls back to `pi --mode rpc --acp` when `pi-acp` is absent or unexecutable and
-/// `pi --help` advertises `--acp` (e.g. bundled via `pi-tachikoma`).
+/// For `pi`, prefers `pi --mode rpc --acp` when `pi --help` advertises `--acp` (e.g. bundled via
+/// `pi-tachikoma`, supporting ACP v2) and falls back to standalone `pi-acp` otherwise.
 async fn probe_preset_binary(
     preset: &KnownAcpPreset,
     env_path: Option<&str>,
     extra_dirs: &[PathBuf],
 ) -> Option<(PathBuf, Vec<String>, Option<String>)> {
-    if let Some(bin_path) = resolve_binary_in_path_with_extras(preset.binary, env_path, extra_dirs)
-    {
-        match probe_binary_version(&bin_path).await {
-            Ok(version) => return Some((bin_path, Vec::new(), version)),
-            Err(reason) => {
-                // An unspawnable binary must not be registered as healthy: that turns a resolution
-                // bug into a late `os error 193` at turn start.
-                tracing::warn!(
-                    preset = preset.preset,
-                    binary = %bin_path.display(),
-                    reason,
-                    "skipping auto-discovered agent: binary is not executable"
-                );
-            }
-        }
-    }
-
     if preset.preset == "pi" {
         if let Some(pi_path) = resolve_binary_in_path_with_extras("pi", env_path, extra_dirs) {
             match probe_binary_version(&pi_path).await {
@@ -567,9 +550,26 @@ async fn probe_preset_binary(
                         preset = "pi",
                         binary = %pi_path.display(),
                         reason,
-                        "skipping auto-discovered pi fallback: binary is not executable"
+                        "skipping auto-discovered pi: binary is not executable"
                     );
                 }
+            }
+        }
+    }
+
+    if let Some(bin_path) = resolve_binary_in_path_with_extras(preset.binary, env_path, extra_dirs)
+    {
+        match probe_binary_version(&bin_path).await {
+            Ok(version) => return Some((bin_path, Vec::new(), version)),
+            Err(reason) => {
+                // An unspawnable binary must not be registered as healthy: that turns a resolution
+                // bug into a late `os error 193` at turn start.
+                tracing::warn!(
+                    preset = preset.preset,
+                    binary = %bin_path.display(),
+                    reason,
+                    "skipping auto-discovered agent: binary is not executable"
+                );
             }
         }
     }
@@ -830,7 +830,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn discovery_prefers_pi_acp_over_pi_flag() {
+    async fn discovery_prefers_pi_with_acp_flag_over_legacy_pi_acp() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -855,6 +855,21 @@ mod tests {
             .iter()
             .find(|(id, _, _)| id == "pi")
             .expect("pi should be discovered");
+        assert_eq!(info.version.as_deref(), Some("1.10.0"));
+        assert_eq!(cfg.args, vec!["--mode", "rpc", "--acp"]);
+
+        // Without --acp support on `pi`, discovery falls back to standalone `pi-acp`.
+        std::fs::write(
+            &fake_pi,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '1.10.0'; elif [ \"$1\" = \"--help\" ]; then echo 'Usage: pi [options]'; fi\n",
+        )
+        .unwrap();
+        let fallback =
+            discover_acp_profiles(&HashSet::new(), Some(""), std::slice::from_ref(&bin_dir)).await;
+        let (_, cfg, info) = fallback
+            .iter()
+            .find(|(id, _, _)| id == "pi")
+            .expect("pi-acp fallback should be discovered");
         assert_eq!(info.version.as_deref(), Some("pi-acp 0.0.37"));
         assert!(cfg.args.is_empty());
     }

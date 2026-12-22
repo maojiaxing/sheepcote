@@ -14,7 +14,8 @@ use crate::harness::{
     now_unix_ms, ForkSessionRequest, ForkSessionResult, Harness, HarnessError, HostBridges,
     IdleSessionListener, ResolvedPromptBlock, TurnOutcome, TurnRequest, WorkerActiveTurnsResult,
     WorkerSessionAttachParams, WorkerSessionCloseParams, WorkerSessionForkParams,
-    WorkerTurnAttachParams, WorkerTurnCancelParams, WorkerTurnStartParams, WorkerTurnSteerParams,
+    WorkerSubagentStatusParams, WorkerTurnAttachParams, WorkerTurnCancelParams,
+    WorkerTurnStartParams, WorkerTurnSteerParams,
 };
 use crate::local_sessions::WeakLocalSessionStore;
 use crate::security::WorkerLocalSandbox;
@@ -23,10 +24,11 @@ use sheepcote_core::config::{AgentProfileConfig, WorkerConfig};
 use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind};
 use sheepcote_proto::methods::{
     AgentAccessLevel, AgentProfileInfo, AgentProfileListResult, AgentPromptBlock,
-    AgentSessionAttachResult, AgentSessionCloseResult, AgentTurnAttachResult,
-    AgentTurnCancelResult, AgentTurnClientFrame, AgentTurnDelivery, AgentTurnGetResult,
-    AgentTurnStartResult, AgentTurnState, AgentTurnSteerMode, AgentTurnSteerResult,
-    AgentTurnStreamEnvelope, AgentTurnStreamEvent, ApprovalMode, McpServerSpec, WorkerEvent,
+    AgentResumeReplayMode, AgentSessionAttachResult, AgentSessionCloseResult,
+    AgentSubagentStatusResult, AgentTurnAttachResult, AgentTurnCancelResult, AgentTurnClientFrame,
+    AgentTurnDelivery, AgentTurnGetResult, AgentTurnStartResult, AgentTurnState,
+    AgentTurnSteerMode, AgentTurnSteerResult, AgentTurnStreamEnvelope, AgentTurnStreamEvent,
+    ApprovalMode, McpServerSpec, WorkerEvent,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -1066,6 +1068,7 @@ impl HarnessManager {
             access: effective_access,
             env,
             mcp_servers,
+            resume_replay: params.resume_replay,
         };
 
         tokio::spawn(async move {
@@ -1722,6 +1725,23 @@ impl HarnessManager {
         })
     }
 
+    /// Queries read-only ACP `session/status` (and optional `session/options`) for a registered
+    /// subagent child session (`agent._worker_subagent_status`).
+    pub async fn subagent_status(
+        &self,
+        params: WorkerSubagentStatusParams,
+    ) -> Result<AgentSubagentStatusResult, RpcError> {
+        let (_, harness) = self.get_profile(&params.profile_id)?;
+        harness
+            .subagent_status(
+                &params.session_id,
+                &params.child_session_id,
+                params.include_options,
+            )
+            .await
+            .map_err(|e| e.to_rpc_error())
+    }
+
     /// Emits `AgentTurnStreamEvent::SubagentLinked` into the parent session's active turn log.
     pub fn emit_subagent_linked(
         &self,
@@ -2068,6 +2088,7 @@ impl HarnessManager {
             access: effective_access,
             env,
             mcp_servers,
+            resume_replay: AgentResumeReplayMode::None,
         };
 
         let mut outcome = harness

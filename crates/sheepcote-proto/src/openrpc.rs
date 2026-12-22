@@ -442,6 +442,20 @@ fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) 
                 Unavailable,
             ],
         ),
+        desc::<AgentSubagentStatusParams, AgentSubagentStatusResult>(
+            &mut gen,
+            "agent.subagent_status",
+            "Query read-only ACP v2 session/status (and optional session/options) for a registered subagent child session",
+            vec![
+                InvalidParams,
+                Unauthorized,
+                Forbidden,
+                NotFound,
+                UnsupportedMode,
+                Unavailable,
+                Internal,
+            ],
+        ),
         desc::<AgentTurnStartParams, AgentTurnStartResult>(
             &mut gen,
             "agent.turn_start",

@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use sheepcote_proto::methods::{
     AgentAccessLevel, AgentConfigOption, AgentHarnessCapabilities, AgentModeState, AgentModelState,
     AgentPermissionOption, AgentProfileInfo, AgentPromptBlock, AgentRefusedAction,
-    AgentToolCallLocation, AgentTurnDelivery, AgentTurnStreamEvent, AgentUsageInfo, ApprovalMode,
-    McpServerSpec,
+    AgentResumeReplayMode, AgentSubagentStatusResult, AgentToolCallLocation, AgentTurnDelivery,
+    AgentTurnStreamEvent, AgentUsageInfo, ApprovalMode, McpServerSpec,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use std::collections::BTreeMap;
@@ -75,6 +75,7 @@ pub struct TurnRequest {
     pub access: AgentAccessLevel,
     pub env: BTreeMap<String, String>,
     pub mcp_servers: Vec<McpServerSpec>,
+    pub resume_replay: AgentResumeReplayMode,
 }
 
 /// Immediate session fork request (corresponding to `agent.session_fork`).
@@ -304,6 +305,19 @@ pub trait Harness: Send + Sync {
         ))
     }
 
+    /// Queries read-only ACP `session/status` (and optional `session/options`) for a registered
+    /// subagent child session (default: `Unsupported`).
+    async fn subagent_status(
+        &self,
+        _session_id: &str,
+        _child_native_session_id: &str,
+        _include_options: bool,
+    ) -> Result<AgentSubagentStatusResult, HarnessError> {
+        Err(HarnessError::Unsupported(
+            "subagent status not supported by this harness".into(),
+        ))
+    }
+
     /// Releases any pooled persistent process associated with `session_id`.
     async fn close_session(&self, session_id: &str);
 
@@ -424,6 +438,7 @@ impl WorkerTurnSteerParams {
             parent_turn_id: self.parent_turn_id,
             parent_tool_call_id: self.parent_tool_call_id,
             role_label: self.role_label,
+            resume_replay: AgentResumeReplayMode::None,
         }
     }
 }
@@ -475,6 +490,8 @@ pub struct WorkerTurnStartParams {
     pub parent_tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_label: Option<String>,
+    #[serde(default)]
+    pub resume_replay: AgentResumeReplayMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,6 +513,15 @@ pub struct WorkerSessionAttachParams {
     pub session_id: String,
     #[serde(default)]
     pub after_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerSubagentStatusParams {
+    pub session_id: String,
+    pub profile_id: String,
+    pub child_session_id: String,
+    #[serde(default)]
+    pub include_options: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
