@@ -83,6 +83,20 @@ impl AcpHarness {
         }
     }
 
+    pub(super) async fn probe_commands(
+        &self,
+        refresh: bool,
+    ) -> Option<Vec<sheepcote_proto::methods::AgentAvailableCommand>> {
+        model_catalog::cached_command_catalog(
+            self.profile.preset.as_deref(),
+            self.profile.env.get("PATH").map(String::as_str),
+            &gui_extra_search_dirs(),
+            &self.profile.env,
+            refresh,
+        )
+        .await
+    }
+
     pub fn pool(&self) -> &AcpPool {
         &self.pool
     }
@@ -131,8 +145,15 @@ impl AcpHarness {
                 collect_mcp_secrets(servers),
             )?;
             let subagents = Arc::new(Mutex::new(SubagentRegistry::default()));
+            let commands = mapper::CommandSnapshot::default();
             self.pool
-                .register_active(session_id, conn.clone(), Arc::clone(&subagents))
+                .register_active(
+                    session_id,
+                    conn.clone(),
+                    Arc::clone(&subagents),
+                    cwd,
+                    Arc::clone(&commands),
+                )
                 .await;
             if let Some(sink) = sink {
                 sink.emit(AgentTurnStreamEvent::PhaseChanged {
@@ -203,13 +224,14 @@ impl AcpHarness {
             return Ok(PooledAcpEntry {
                 launch_key,
                 session_id: session_id.into(),
+                cwd: cwd.to_owned(),
                 conn,
                 agent_info,
                 loaded_native_session_id: None,
                 models: None,
                 modes: None,
                 config_options: Vec::new(),
-                available_commands: Vec::new(),
+                commands,
                 applied_options: AppliedSessionOptions::default(),
                 subagents,
                 has_active_background: Arc::new(AtomicBool::new(false)),
@@ -744,13 +766,7 @@ impl Harness for AcpHarness {
             &self.profile.env,
         )
         .await;
-        let available_commands = model_catalog::cached_command_catalog(
-            self.profile.preset.as_deref(),
-            env_path,
-            &extra_dirs,
-            &self.profile.env,
-        )
-        .await;
+        let available_commands = self.probe_commands(false).await;
         let (available, version, capabilities) = {
             let mut cache = self.probe_cache.lock().unwrap();
             let valid = cache
@@ -963,10 +979,9 @@ impl Harness for AcpHarness {
 
         // Install per-turn mapper & handlers BEFORE session/load|new (with capturing_turn = false
         // so history replay and startup banners are cleanly filtered!).
-        let mapper_state = Arc::new(Mutex::new(AcpEventMapper::with_subagents(
-            None,
-            Arc::clone(&entry.subagents),
-        )));
+        let mut mapper = AcpEventMapper::with_subagents(None, Arc::clone(&entry.subagents));
+        mapper.command_snapshot = Arc::clone(&entry.commands);
+        let mapper_state = Arc::new(Mutex::new(mapper));
         let mapper_cb = Arc::clone(&mapper_state);
         let sink_cb = Arc::clone(&sink);
         let session_tee = idle_session.as_ref().map(|i| Arc::clone(&i.sink));
@@ -1264,18 +1279,14 @@ impl Harness for AcpHarness {
 
         // 4) Emit `SessionBound` and trigger immediate Cloud `AgentSessionUpdated` write-back
         sink.on_session_bound(&native_sid);
-        let bound_commands = mapper_state
-            .lock()
-            .unwrap()
-            .latest_available_commands()
-            .unwrap_or_else(|| entry.available_commands.clone());
+        let available_commands = entry.commands.lock().unwrap().clone().unwrap_or_default();
         sink.emit(AgentTurnStreamEvent::SessionBound {
             native_session_id: native_sid.clone(),
             capabilities: entry.agent_info.capabilities.clone(),
             models: entry.models.clone(),
             modes: entry.modes.clone(),
             config_options: entry.config_options.clone(),
-            available_commands: bound_commands,
+            available_commands,
         })
         .await;
         // Re-emit reusable subagent snapshots from prior turns on the same warm root session.
@@ -1414,7 +1425,7 @@ impl Harness for AcpHarness {
             });
         }
 
-        let (final_text, usage, latest_commands) = {
+        let (final_text, usage) = {
             let mut m = mapper_state.lock().unwrap();
             if let Some(options) = m.latest_config.take() {
                 entry.models = mapper::models_from_options(&options).or(entry.models);
@@ -1422,15 +1433,8 @@ impl Harness for AcpHarness {
                 entry.config_options = options;
                 entry.applied_options = AppliedSessionOptions::default();
             }
-            (
-                m.take_final_text(),
-                m.latest_usage(),
-                m.latest_available_commands(),
-            )
+            (m.take_final_text(), m.latest_usage())
         };
-        if let Some(cmds) = latest_commands {
-            entry.available_commands = cmds;
-        }
 
         // Release connection back to pool (or destroy if tainted)
         self.pool.release(entry, gen, tainted).await;

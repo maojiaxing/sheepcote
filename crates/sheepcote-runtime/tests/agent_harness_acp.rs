@@ -281,6 +281,19 @@ rl.on("line", async (line) => {
     const text = blocks.filter(b => b.type === "text").map(b => b.text).join("\n");
     const hasImage = blocks.some(b => b.type === "image");
 
+    const updateCommands = availableCommands => send({
+      jsonrpc: "2.0", method: "session/update",
+      params: { sessionId: sid, update: { sessionUpdate: "available_commands_update", availableCommands } },
+    });
+    if (text === "hello-2") updateCommands([]);
+    if (text === "hello-1") {
+      updateCommands([
+        { name: "review", source: "workspace" },
+        { name: "session-tool", source: "mcp", kind: "mcp_prompt" },
+        { name: "agent-only" },
+      ]);
+    }
+
     if (text.includes("CMD:HUGE")) {
       // Emit > 32 KiB UTF-8 delta + > 12 KiB tool output
       const hugeText = "中".repeat(15000); // 45,000 bytes
@@ -327,6 +340,7 @@ rl.on("line", async (line) => {
     }
 
     if (text.includes("CMD:PERM")) {
+      updateCommands([{ name: "while-waiting", kind: "builtin" }]);
       try {
         const dec = await requestClient("session/request_permission", {
           sessionId: sid,
@@ -341,6 +355,7 @@ rl.on("line", async (line) => {
             { optionId: "opt_no", name: "Reject Once", kind: "reject_once" },
           ],
         });
+        updateCommands([]);
         const chosen = dec?.outcome?.optionId || dec?.outcome?.outcome || "unknown";
         send({
           jsonrpc: "2.0",
@@ -742,6 +757,19 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
         .to_string();
     let nsid1 = out1.native_session_id.clone().unwrap();
 
+    let pool = harness.pool();
+    let same = pool.session_commands("s1", Some(&workdir)).await.unwrap();
+    assert_eq!(same.len(), 3);
+    let shared = pool.workspace_commands(&workdir).await;
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].name, "review");
+    assert!(pool.workspace_commands(dir.path()).await.is_empty());
+    assert!(pool
+        .session_commands("s1", Some(dir.path()))
+        .await
+        .is_none());
+    assert!(pool.session_commands("s2", Some(&workdir)).await.is_none());
+
     // Probe cache now has backfilled version 1.2.3 & capabilities
     let p1 = harness.probe().await;
     assert_eq!(p1.version.as_deref(), Some("1.2.3"));
@@ -819,6 +847,11 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
     assert!(out2.final_text.contains("model=mock/model-b"));
     assert!(out2.final_text.contains("thought=high"));
     assert!(out2.final_text.contains("mode=fast"));
+    assert_eq!(
+        pool.session_commands("s1", Some(&workdir)).await,
+        Some(vec![])
+    );
+    assert!(pool.workspace_commands(&workdir).await.is_empty());
 
     // 4) Huge delta (>32KiB UTF-8) + huge tool output (>12KiB) + usage_update(used/size)
     let log3 = TurnEventLog::new(512 * 1024, 512, None);
@@ -1046,6 +1079,7 @@ async fn mock_acp_phase1_core_harness_and_pool_invariants() {
         .unwrap()
         .to_string();
     assert_ne!(pid_load, pid1, "env change must spawn new process");
+    assert!(pool.session_commands("s1", Some(&workdir)).await.is_none());
     assert!(
         !out_load.final_text.contains("HISTORICAL_REPLAY_NOISE"),
         "session/load history replay must not leak into final_text"
@@ -1427,6 +1461,32 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
         .await
         .unwrap();
 
+    // Command lookup uses the stored session even when the caller supplies no target.
+    let list = |params| RpcRequest::new(RpcId::Number(100), "agent.command_list", params);
+    let sid = &sess_rec.session_id;
+    let by_session = || list(json!({ "session_id": sid }));
+    let listed = cloud.dispatch(&alice_ctx, by_session()).await;
+    let target = listed.result.unwrap();
+    assert_eq!(target["machine_id"], "local");
+    assert_eq!(target["profile_id"], "mock");
+    let mut revoked = alice_ctx.clone();
+    revoked.principal.allowed_agent_profiles = Some(vec![]);
+    let mut no_machines = alice_ctx.clone();
+    no_machines.principal.allowed_machines.clear();
+    for ctx in [&bob_ctx, &revoked, &no_machines] {
+        let denied = cloud.dispatch(ctx, by_session()).await;
+        assert_eq!(denied.error.unwrap().kind(), ErrorKind::Forbidden);
+    }
+    for key in ["machine", "profile_id", "cwd"] {
+        let request = list(json!({ "session_id": sid, (key): "other" }));
+        let conflict = cloud.dispatch(&alice_ctx, request).await;
+        assert_eq!(conflict.error.unwrap().kind(), ErrorKind::InvalidParams);
+    }
+    let missing = cloud
+        .dispatch(&alice_ctx, list(json!({ "session_id": "missing" })))
+        .await;
+    assert_eq!(missing.error.unwrap().kind(), ErrorKind::NotFound);
+
     // Subscribe to Cloud EventBus as Alice (owner) & Bob (non-owner) to verify EventBus visibility
     let mut alice_events = cloud.events.subscribe(alice_rec.clone(), None, vec![]);
     let mut bob_events = cloud.events.subscribe(bob_rec.clone(), None, vec![]);
@@ -1562,6 +1622,8 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
         }
     }
     assert!(!perm_req_id.is_empty());
+    let live = cloud.dispatch(&alice_ctx, by_session()).await;
+    assert_eq!(live.result.unwrap()["items"][0]["name"], "while-waiting");
 
     // Now client2 takes over with `after_seq = last_seq1` (ALREADY PAST PermissionRequested!):
     // - client1 MUST be closed with Conflict ("superseded by new attach")
@@ -1683,6 +1745,8 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
     assert!(updated_sess.native_session_id.is_some());
     assert!(updated_sess.cwd.is_some());
     assert!(updated_sess.active_turn_id.is_none());
+    let cleared = cloud.dispatch(&alice_ctx, by_session()).await;
+    assert_eq!(cleared.result.unwrap()["items"], json!([]));
     assert_eq!(
         updated_sess.last_turn_id.as_deref(),
         Some(started.turn_id.as_str())
@@ -2182,6 +2246,77 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
     );
 
     cloud.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_list_refresh_replaces_pi_cache_and_preserves_same_name_kinds() {
+    use sheepcote_proto::methods::{AgentCommandListParams, AgentCommandReadParams};
+    use sheepcote_runtime::HarnessManager;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin = root.join("pi");
+    std::fs::write(&bin, r##"#!/bin/sh
+read -r request
+read -r name < "$0.name"
+printf '{"type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"%s"},{"name":"review","kind":"builtin"}]}}\n' "$name"
+"##).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(root.join(".agents/skills/review")).unwrap();
+    std::fs::write(root.join(".agents/skills/review/SKILL.md"), "Review skill").unwrap();
+    std::fs::create_dir_all(root.join(".claude/commands")).unwrap();
+    std::fs::write(root.join(".claude/commands/review.md"), "Review command").unwrap();
+    let mut cfg = WorkerConfig::default();
+    cfg.agent_profiles.insert(
+        "mock-pi".into(),
+        AgentProfileConfig {
+            preset: Some("pi".into()),
+            env: BTreeMap::from([("PATH".into(), root.display().to_string())]),
+            ..Default::default()
+        },
+    );
+    let sandbox = WorkerLocalSandbox::new(vec![root.to_owned()], vec![], vec![]);
+    let manager = HarnessManager::new("local".into(), &cfg, Arc::new(RwLock::new(sandbox)));
+    let cwd = Some(root.display().to_string());
+    for (advertised, refresh, expected) in [
+        ("old", false, "old"),
+        ("new", false, "old"),
+        ("new", true, "new"),
+        ("other", false, "new"),
+    ] {
+        std::fs::write(root.join("pi.name"), format!("{advertised}\n")).unwrap();
+        let result = manager
+            .command_list(AgentCommandListParams {
+                profile_id: Some("mock-pi".into()),
+                cwd: cwd.clone(),
+                refresh,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.items.len(), 4);
+        assert_eq!(result.items[0].name, expected);
+        let kinds: Vec<_> = result
+            .items
+            .iter()
+            .filter(|c| c.name == "review")
+            .map(|c| c.kind.as_deref().unwrap())
+            .collect();
+        assert_eq!(kinds, ["builtin", "command", "skill"]);
+        assert!(result.items[1].path.is_none());
+    }
+    let read = manager
+        .command_read(AgentCommandReadParams {
+            machine: None,
+            cwd,
+            name: "review".into(),
+            kind: Some("skill".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(read.content, "Review skill");
 }
 
 /// Real `pi` CLI model-catalog probe (runs automatically when `pi` is installed).
@@ -3534,6 +3669,23 @@ async fn ewe_p1_session_mcp_servers_r6_defense_isolation_and_cleanup() {
     };
     assert_eq!(find_handle(&out1).as_deref(), Some("handle_secret_A"));
     assert_eq!(find_handle(&out2).as_deref(), Some("handle_secret_B"));
+
+    let commands = || {
+        RpcRequest::new(
+            RpcId::Number(98),
+            "agent.command_list",
+            json!({ "session_id": sid1 }),
+        )
+    };
+    let own = worker.dispatch(&local_ctx, commands()).await;
+    assert_eq!(own.result.unwrap()["profile_id"], "mock");
+    let mut revoked = local_ctx.clone();
+    revoked.principal.roles = vec!["member".into()];
+    revoked.principal.allowed_agent_profiles = Some(vec![]);
+    for ctx in [&remote_member_ctx, &revoked] {
+        let denied = worker.dispatch(ctx, commands()).await;
+        assert_eq!(denied.error.unwrap().kind(), ErrorKind::Forbidden);
+    }
 
     // 7) `agent.session_close` cleans up session MCP binding
     assert!(!worker.harness.get_session_mcp_servers(&sid1).is_empty());

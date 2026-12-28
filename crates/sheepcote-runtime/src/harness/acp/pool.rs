@@ -2,13 +2,13 @@
 //! tainted-never-reused enforcement, idle reaping, and warm-session option snapshot tracking.
 
 use crate::harness::acp::codec::AcpConn;
-use crate::harness::acp::mapper::{NegotiatedAgentInfo, SubagentRegistry};
+use crate::harness::acp::mapper::{CommandSnapshot, NegotiatedAgentInfo, SubagentRegistry};
 use sha2::{Digest, Sha256};
 use sheepcote_proto::methods::{
     AgentAvailableCommand, AgentConfigOption, AgentModeState, AgentModelState, McpServerSpec,
 };
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -92,13 +92,14 @@ pub struct AppliedSessionOptions {
 pub struct PooledAcpEntry {
     pub launch_key: String,
     pub session_id: String,
+    pub(super) cwd: PathBuf,
     pub conn: Arc<AcpConn>,
     pub agent_info: NegotiatedAgentInfo,
     pub loaded_native_session_id: Option<String>,
     pub models: Option<AgentModelState>,
     pub modes: Option<AgentModeState>,
     pub config_options: Vec<AgentConfigOption>,
-    pub available_commands: Vec<AgentAvailableCommand>,
+    pub(super) commands: CommandSnapshot,
     pub applied_options: AppliedSessionOptions,
     /// Persistent registry of ACP-native child sessions on this warm connection.
     pub subagents: Arc<std::sync::Mutex<SubagentRegistry>>,
@@ -121,6 +122,8 @@ struct ActiveAcpHandle {
     conn: Arc<AcpConn>,
     subagents: Arc<std::sync::Mutex<SubagentRegistry>>,
     agent_info: NegotiatedAgentInfo,
+    cwd: PathBuf,
+    commands: CommandSnapshot,
 }
 
 struct PoolInner {
@@ -179,6 +182,8 @@ impl AcpPool {
                         conn: Arc::clone(&entry.conn),
                         subagents: Arc::clone(&entry.subagents),
                         agent_info: entry.agent_info.clone(),
+                        cwd: entry.cwd.clone(),
+                        commands: Arc::clone(&entry.commands),
                     },
                 );
                 (Some(entry), None, gen)
@@ -195,11 +200,13 @@ impl AcpPool {
     }
 
     /// Registers a newly spawned connection as active for `session_id`.
-    pub async fn register_active(
+    pub(super) async fn register_active(
         &self,
         session_id: &str,
         conn: Arc<AcpConn>,
         subagents: Arc<std::sync::Mutex<SubagentRegistry>>,
+        cwd: &Path,
+        commands: CommandSnapshot,
     ) {
         self.inner.lock().await.active_conns.insert(
             session_id.to_string(),
@@ -207,6 +214,8 @@ impl AcpPool {
                 conn,
                 subagents,
                 agent_info: NegotiatedAgentInfo::default(),
+                cwd: cwd.to_owned(),
+                commands,
             },
         );
     }
@@ -245,6 +254,48 @@ impl AcpPool {
                     e.agent_info.clone(),
                 )
             })
+    }
+
+    /// None means no snapshot yet; Some([]) is an authoritative removal, not a cache miss.
+    pub async fn session_commands(
+        &self,
+        sid: &str,
+        cwd: Option<&Path>,
+    ) -> Option<Vec<AgentAvailableCommand>> {
+        let st = self.inner.lock().await;
+        let (conn, dir, commands) = if let Some(e) = st.active_conns.get(sid) {
+            (&e.conn, &e.cwd, &e.commands)
+        } else {
+            let e = st.idle_by_session.get(sid)?;
+            (&e.conn, &e.cwd, &e.commands)
+        };
+        if conn.is_closed() || cwd.is_some_and(|p| p != dir) {
+            return None;
+        }
+        let snapshot = commands.lock().unwrap().clone();
+        snapshot
+    }
+
+    /// New sessions may only inherit explicit workspace commands, never another session's MCPs.
+    pub async fn workspace_commands(&self, cwd: &Path) -> Vec<AgentAvailableCommand> {
+        let st = self.inner.lock().await;
+        let Some(entry) = st
+            .idle_by_session
+            .values()
+            .filter(|e| !e.conn.is_closed() && e.cwd == cwd)
+            .max_by_key(|e| e.last_used)
+        else {
+            return Vec::new();
+        };
+        let commands = entry.commands.lock().unwrap();
+        commands
+            .iter()
+            .flatten()
+            .filter(|c| {
+                c.source.as_deref() == Some("workspace") && c.kind.as_deref() != Some("mcp_prompt")
+            })
+            .cloned()
+            .collect()
     }
 
     /// Returns a healthy entry back to the idle pool or terminates it if tainted/retired.

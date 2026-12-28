@@ -1000,6 +1000,9 @@ fn format_content_block_summary(block: &Value) -> Option<String> {
     }
 }
 
+/// A root session may explicitly advertise an empty command list.
+pub(super) type CommandSnapshot = Arc<Mutex<Option<Vec<AgentAvailableCommand>>>>;
+
 /// Stateful per-turn mapper converting ACP `session/update` notifications into normalized
 /// `AgentTurnStreamEvent`s while aggregating full `final_text` and `usage`.
 #[derive(Debug, Default)]
@@ -1014,7 +1017,7 @@ pub struct AcpEventMapper {
     pub(super) session_id: Option<String>,
     pub(super) latest_config: Option<Vec<AgentConfigOption>>,
     latest_usage: Option<AgentUsageInfo>,
-    latest_available_commands: Option<Vec<AgentAvailableCommand>>,
+    pub(super) command_snapshot: CommandSnapshot,
     tool_calls: HashMap<String, TrackedToolCall>,
     /// Shared connection-level registry of ACP-native child sessions (survives across warm turns).
     subagents: Arc<Mutex<SubagentRegistry>>,
@@ -1073,7 +1076,7 @@ impl AcpEventMapper {
     }
 
     pub fn latest_available_commands(&self) -> Option<Vec<AgentAvailableCommand>> {
-        self.latest_available_commands.clone()
+        self.command_snapshot.lock().unwrap().clone()
     }
 
     /// Creates a post-idle mapper that inherits tracked tool call titles and legacy child scope
@@ -1083,6 +1086,7 @@ impl AcpEventMapper {
             capturing_turn: true,
             session_id: self.session_id.clone(),
             tool_calls: self.tool_calls.clone(),
+            command_snapshot: Arc::clone(&self.command_snapshot),
             subagents: Arc::clone(&self.subagents),
             child_session_scopes: self.child_session_scopes.clone(),
             scoped_tool_calls: self.scoped_tool_calls.clone(),
@@ -1707,7 +1711,7 @@ impl AcpEventMapper {
                 // so always forward it to clients rather than gating on `capturing_turn`.
                 let commands = parse_available_commands(update);
                 if scope.is_root() {
-                    self.latest_available_commands = Some(commands.clone());
+                    *self.command_snapshot.lock().unwrap() = Some(commands.clone());
                 }
                 vec![AgentTurnStreamEvent::AvailableCommandsUpdated { commands }]
             }
@@ -1909,10 +1913,32 @@ fn parse_available_commands(update: &serde_json::Map<String, Value>) -> Vec<Agen
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string);
+                    let kind = obj
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let source = obj
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| Some("agent".to_string()));
+                    let path = obj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
                     Some(AgentAvailableCommand {
                         name,
                         description,
                         input_hint,
+                        kind,
+                        source,
+                        path,
                     })
                 })
                 .collect()
@@ -2011,6 +2037,17 @@ mod tests {
             other => panic!("expected AvailableCommandsUpdated, got {other:?}"),
         }
         assert_eq!(mapper.latest_available_commands().unwrap().len(), 2);
+        mapper.session_id = Some("s1".into());
+        let mut idle = mapper.into_idle_mapper();
+        let clear = |sid| {
+            json!({ "sessionId": sid, "update": {
+                "sessionUpdate": "available_commands_update", "availableCommands": []
+            } })
+        };
+        idle.map_session_update(&clear("child"));
+        assert_eq!(mapper.latest_available_commands().unwrap().len(), 2);
+        idle.map_session_update(&clear("s1"));
+        assert_eq!(mapper.latest_available_commands(), Some(vec![]));
     }
 
     #[test]

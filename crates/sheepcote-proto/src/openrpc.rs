@@ -388,6 +388,18 @@ fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) 
             "List configured managed agent profiles and probed capabilities on a target machine",
             vec![InvalidParams, Unauthorized, Forbidden, NotFound, Unavailable],
         ),
+        desc::<AgentCommandListParams, AgentCommandListResult>(
+            &mut gen,
+            "agent.command_list",
+            "List available slash commands and skills for a target machine, profile, session, and cwd",
+            vec![InvalidParams, Unauthorized, Forbidden, NotFound, QuotaExceeded, Unavailable],
+        ),
+        desc::<AgentCommandReadParams, AgentCommandReadResult>(
+            &mut gen,
+            "agent.command_read",
+            "Read the markdown instruction body of a discovered file-backed skill or slash command on a target machine",
+            vec![InvalidParams, Unauthorized, Forbidden, NotFound, QuotaExceeded, Unavailable],
+        ),
         desc::<AgentSessionOpenParams, AgentSessionRecord>(
             &mut gen,
             "agent.session_open",

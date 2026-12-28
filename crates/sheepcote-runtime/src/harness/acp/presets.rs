@@ -613,6 +613,7 @@ pub async fn discover_acp_profiles(
             env_path,
             extra_dirs,
             &Default::default(),
+            false,
         )
         .await;
         let cfg = AgentProfileConfig {

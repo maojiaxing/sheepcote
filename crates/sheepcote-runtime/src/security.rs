@@ -1,8 +1,62 @@
 //! Authoritative `CloudPolicyEngine` (single ACL source of truth) and `WorkerLocalSandbox`
 //! (unconditional local capability ceiling even against a compromised Cloud).
 
+use sheepcote_proto::methods::PrincipalRecord;
+use sheepcote_proto::rpc::{ErrorKind, RpcError};
+
+fn pattern_list_matches(patterns: &[String], value: &str) -> bool {
+    for pat in patterns {
+        if pat == "*" || pat == value {
+            return true;
+        }
+        if let Some(prefix) = pat.strip_suffix('*') {
+            if value.starts_with(prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn check_machine_allowed(
+    principal: &PrincipalRecord,
+    machine_id: &str,
+) -> Result<(), RpcError> {
+    if principal.is_admin() || pattern_list_matches(&principal.allowed_machines, machine_id) {
+        return Ok(());
+    }
+    Err(RpcError::from_kind(
+        ErrorKind::Forbidden,
+        format!(
+            "principal `{}` is not authorized for machine `{machine_id}`",
+            principal.id
+        ),
+    ))
+}
+
+pub(crate) fn check_agent_profile_allowed(
+    principal: &PrincipalRecord,
+    profile_id: &str,
+) -> Result<(), RpcError> {
+    if principal.is_admin() {
+        return Ok(());
+    }
+    match principal.allowed_agent_profiles.as_deref() {
+        None => Ok(()),
+        Some(list) if pattern_list_matches(list, profile_id) => Ok(()),
+        Some(_) => Err(RpcError::from_kind(
+            ErrorKind::Forbidden,
+            format!(
+                "principal `{}` is not authorized for agent profile `{profile_id}`",
+                principal.id
+            ),
+        )),
+    }
+}
+
 #[cfg(feature = "cloud")]
 mod cloud_policy {
+    use super::pattern_list_matches;
     use sheepcote_proto::methods::{EventPayload, InboxMessage, NamespaceAccess, PrincipalRecord};
     use sheepcote_proto::rpc::{ErrorKind, RpcError};
     use sheepcote_storage::StoredAgentRecord;
@@ -94,20 +148,7 @@ mod cloud_policy {
             principal: &PrincipalRecord,
             machine_id: &str,
         ) -> Result<(), RpcError> {
-            if principal.is_admin() {
-                return Ok(());
-            }
-            if pattern_list_matches(&principal.allowed_machines, machine_id) {
-                Ok(())
-            } else {
-                Err(RpcError::from_kind(
-                    ErrorKind::Forbidden,
-                    format!(
-                        "principal `{}` is not authorized for machine `{machine_id}`",
-                        principal.id
-                    ),
-                ))
-            }
+            super::check_machine_allowed(principal, machine_id)
         }
 
         /// Checks whether `principal` has `Read` or `ReadWrite` on `namespace`.
@@ -192,20 +233,7 @@ mod cloud_policy {
             principal: &PrincipalRecord,
             profile_id: &str,
         ) -> Result<(), RpcError> {
-            if principal.is_admin() {
-                return Ok(());
-            }
-            match principal.allowed_agent_profiles.as_deref() {
-                None => Ok(()),
-                Some(list) if pattern_list_matches(list, profile_id) => Ok(()),
-                Some(_) => Err(RpcError::from_kind(
-                    ErrorKind::Forbidden,
-                    format!(
-                        "principal `{}` is not authorized for agent profile `{profile_id}`",
-                        principal.id
-                    ),
-                )),
-            }
+            super::check_agent_profile_allowed(principal, profile_id)
         }
 
         /// Checks whether `principal` owns (or is admin for) a managed agent session.
@@ -367,20 +395,6 @@ mod cloud_policy {
                     }
                 }
                 _ => {}
-            }
-        }
-        false
-    }
-
-    fn pattern_list_matches(patterns: &[String], value: &str) -> bool {
-        for pat in patterns {
-            if pat == "*" || pat == value {
-                return true;
-            }
-            if let Some(prefix) = pat.strip_suffix('*') {
-                if value.starts_with(prefix) {
-                    return true;
-                }
             }
         }
         false

@@ -2,6 +2,9 @@
 //! per-session lock, retention-window idempotency dedup, global concurrency cap, `TurnEventLog`
 //! global budget eviction, and reconnectable takeover `stream_pump` for `agent._worker_turn_attach`.
 
+use crate::harness::acp::model_catalog::{
+    command_key, discover_filesystem_commands, read_filesystem_command,
+};
 use crate::harness::acp::presets::{discover_acp_profiles, gui_extra_search_dirs};
 use crate::harness::acp::AcpHarness;
 use crate::harness::event_log::{
@@ -23,8 +26,9 @@ use crate::session::SessionHandle;
 use sheepcote_core::config::{AgentProfileConfig, WorkerConfig};
 use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind};
 use sheepcote_proto::methods::{
-    AgentAccessLevel, AgentProfileInfo, AgentProfileListResult, AgentPromptBlock,
-    AgentResumeReplayMode, AgentSessionAttachResult, AgentSessionCloseResult,
+    AgentAccessLevel, AgentAvailableCommand, AgentCommandListParams, AgentCommandListResult,
+    AgentCommandReadParams, AgentCommandReadResult, AgentProfileInfo, AgentProfileListResult,
+    AgentPromptBlock, AgentResumeReplayMode, AgentSessionAttachResult, AgentSessionCloseResult,
     AgentSubagentStatusResult, AgentTurnAttachResult, AgentTurnCancelResult, AgentTurnClientFrame,
     AgentTurnDelivery, AgentTurnGetResult, AgentTurnStartResult, AgentTurnState,
     AgentTurnSteerMode, AgentTurnSteerResult, AgentTurnStreamEnvelope, AgentTurnStreamEvent,
@@ -578,6 +582,132 @@ impl HarnessManager {
             ErrorKind::NotFound,
             format!("agent profile `{profile_id}` is not configured or discovered on this worker"),
         ))
+    }
+
+    /// Lists available slash commands and skills for the requested profile / session / cwd,
+    /// combining live/cached ACP commands, probed profile commands, and Worker filesystem skills.
+    pub async fn command_list(
+        &self,
+        params: AgentCommandListParams,
+    ) -> Result<AgentCommandListResult, RpcError> {
+        let profile = params
+            .profile_id
+            .as_deref()
+            .map(|pid| self.get_profile(pid))
+            .transpose()?;
+        let sandbox = self.inner.sandbox.read().unwrap().clone();
+        let cwd = params.cwd;
+        let (validated_cwd, files) = tokio::task::spawn_blocking(move || {
+            let cwd = Self::command_cwd(&sandbox, cwd.as_deref())?;
+            let files = discover_filesystem_commands(&sandbox, cwd.as_deref())?;
+            Ok::<_, RpcError>((cwd, files))
+        })
+        .await
+        .map_err(|e| RpcError::from_kind(ErrorKind::Internal, e.to_string()))??;
+
+        let mut commands = Vec::new();
+        if let Some((_, harness)) = profile {
+            let pool = harness.pool();
+            let session = match params.session_id.as_deref() {
+                Some(sid) => pool.session_commands(sid, validated_cwd.as_deref()).await,
+                None => None,
+            };
+            let needs_probe = params.refresh || session.is_none();
+            let cleared = session.as_ref().is_some_and(Vec::is_empty);
+            if let Some(snapshot) = session {
+                commands = snapshot;
+            } else if let Some(cwd) = &validated_cwd {
+                commands = pool.workspace_commands(cwd).await;
+            }
+            if needs_probe {
+                let probed = harness.probe_commands(params.refresh).await;
+                if !cleared {
+                    commands.extend(probed.into_iter().flatten());
+                }
+            }
+        }
+
+        let mut positions = HashMap::new();
+        let mut merged: Vec<AgentAvailableCommand> = Vec::new();
+        for incoming in commands.into_iter().chain(files) {
+            let key = command_key(&incoming.name, incoming.kind.as_deref());
+            if key.0.is_empty() {
+                continue;
+            }
+            let pos = *positions.entry(key).or_insert(merged.len());
+            if let Some(existing) = merged.get_mut(pos) {
+                if existing.description.is_empty() {
+                    existing.description = incoming.description;
+                }
+                existing.input_hint = existing.input_hint.take().or(incoming.input_hint);
+                if existing.path.is_none() && incoming.path.is_some() {
+                    existing.source = incoming.source;
+                    existing.path = incoming.path;
+                }
+            } else {
+                merged.push(incoming);
+            }
+        }
+
+        Ok(AgentCommandListResult {
+            machine_id: self.inner.machine_id.clone(),
+            profile_id: params.profile_id,
+            cwd: validated_cwd.map(|p| p.display().to_string()),
+            items: merged,
+        })
+    }
+
+    fn command_cwd(
+        sandbox: &WorkerLocalSandbox,
+        cwd: Option<&str>,
+    ) -> Result<Option<PathBuf>, RpcError> {
+        let Some(raw) = cwd.filter(|s| !s.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let path = sandbox.validate_path(raw, false)?;
+        if !path.is_dir() {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                format!("cwd `{raw}` is not a directory"),
+            ));
+        }
+        Ok(Some(path))
+    }
+
+    /// Reads the markdown body of a discovered skill/command on this Worker (strictly allowlisted
+    /// to scanned skill/command roots within sandbox; never accepts arbitrary paths).
+    pub async fn command_read(
+        &self,
+        params: AgentCommandReadParams,
+    ) -> Result<AgentCommandReadResult, RpcError> {
+        let name = params.name.trim().trim_start_matches('/').to_owned();
+        if name.is_empty() {
+            return Err(RpcError::from_kind(
+                ErrorKind::InvalidParams,
+                "command name must not be empty",
+            ));
+        }
+        let sandbox = self.inner.sandbox.read().unwrap().clone();
+        let (cmd, content) = tokio::task::spawn_blocking(move || {
+            let cwd = Self::command_cwd(&sandbox, params.cwd.as_deref())?;
+            read_filesystem_command(&sandbox, cwd.as_deref(), &name, params.kind.as_deref())?
+                .ok_or_else(|| {
+                    RpcError::from_kind(
+                        ErrorKind::NotFound,
+                        format!("skill/command `{name}` not found"),
+                    )
+                })
+        })
+        .await
+        .map_err(|e| RpcError::from_kind(ErrorKind::Internal, e.to_string()))??;
+        Ok(AgentCommandReadResult {
+            machine_id: self.inner.machine_id.clone(),
+            name: cmd.name,
+            kind: cmd.kind,
+            source: cmd.source,
+            path: cmd.path,
+            content,
+        })
     }
 
     fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {

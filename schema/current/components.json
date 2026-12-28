@@ -105,7 +105,7 @@
       "type": "string"
     },
     "AgentAvailableCommand": {
-      "description": "ACP slash command advertised by an agent (via profile probe or `available_commands_update`).",
+      "description": "ACP slash command advertised by an agent (via profile probe, `available_commands_update`, or Worker skill/command discovery).",
       "properties": {
         "description": {
           "default": "",
@@ -117,8 +117,29 @@
             "null"
           ]
         },
+        "kind": {
+          "description": "Optional semantic kind (`\"skill\"`, `\"command\"`, `\"mcp_prompt\"`, `\"builtin\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "type": "string"
+        },
+        "path": {
+          "description": "Optional file path on the Worker for file-backed skills / markdown commands.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "Optional origin (`\"agent\"`, `\"user\"`, `\"workspace\"`, `\"mcp\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -202,6 +223,135 @@
           "type": "object"
         }
       ]
+    },
+    "AgentCommandListParams": {
+      "properties": {
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refresh": {
+          "default": false,
+          "type": "boolean"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AgentCommandListResult": {
+      "properties": {
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "items": {
+          "default": [],
+          "items": {
+            "$ref": "#/schemas/AgentAvailableCommand"
+          },
+          "type": "array"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "profile_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "machine_id"
+      ],
+      "type": "object"
+    },
+    "AgentCommandReadParams": {
+      "properties": {
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "machine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "AgentCommandReadResult": {
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "content",
+        "machine_id",
+        "name"
+      ],
+      "type": "object"
     },
     "AgentConfigOption": {
       "description": "ACP-negotiated config option (e.g. `model`, `thought_level`, `mode`).",

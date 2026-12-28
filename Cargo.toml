@@ -102,6 +102,7 @@ serde_json = "1"
 schemars = { version = "0.8", features = ["preserve_order"] }
 toml = "0.8"
 toml_edit = "0.22"
+yaml_serde = "0.10"
 base64 = "0.22"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

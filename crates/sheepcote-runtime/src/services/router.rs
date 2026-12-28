@@ -310,6 +310,31 @@ fn ok_json<T: Serialize>(id: sheepcote_proto::rpc::RpcId, val: T) -> RpcResponse
     }
 }
 
+fn bind_command_session(
+    params: &mut AgentCommandListParams,
+    rec: AgentSessionRecord,
+) -> Result<(), RpcError> {
+    if params
+        .machine
+        .as_ref()
+        .is_some_and(|m| m != &rec.machine_id)
+        || params
+            .profile_id
+            .as_ref()
+            .is_some_and(|p| p != &rec.profile_id)
+        || (params.cwd.is_some() && params.cwd != rec.cwd)
+    {
+        return Err(RpcError::from_kind(
+            ErrorKind::InvalidParams,
+            "machine, profile_id and cwd must match the requested session",
+        ));
+    }
+    params.machine = Some(rec.machine_id);
+    params.profile_id = Some(rec.profile_id);
+    params.cwd = rec.cwd;
+    Ok(())
+}
+
 /// Builds the Worker-side steer payload from the OpenRPC params plus the session record.
 #[cfg(feature = "worker")]
 fn worker_turn_steer_params(
@@ -1247,6 +1272,14 @@ impl CloudRuntime {
                 Ok(p) => self.handle_agent_profile_list(ctx, req.id, p).await,
                 Err(e) => RpcResponse::err(Some(req.id), e),
             },
+            "agent.command_list" => match parse_params::<AgentCommandListParams>(&req.params) {
+                Ok(p) => self.handle_agent_command_list(ctx, req.id, p).await,
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
+            "agent.command_read" => match parse_params::<AgentCommandReadParams>(&req.params) {
+                Ok(p) => self.handle_agent_command_read(ctx, req.id, p).await,
+                Err(e) => RpcResponse::err(Some(req.id), e),
+            },
             "agent.session_open" => match parse_params::<AgentSessionOpenParams>(&req.params) {
                 Ok(p) => {
                     if !p.mcp_servers.is_empty()
@@ -1984,6 +2017,112 @@ impl CloudRuntime {
                 .check_agent_profile_allowed(&ctx.principal, &p.profile_id)
                 .is_ok()
         });
+        ok_json(req_id, parsed)
+    }
+
+    async fn handle_agent_command_list(
+        &self,
+        ctx: &CallContext,
+        req_id: sheepcote_proto::rpc::RpcId,
+        mut params: AgentCommandListParams,
+    ) -> RpcResponse {
+        if let Some(session_id) = params.session_id.clone() {
+            let record = self
+                .agents
+                .session_get(&ctx.principal, AgentSessionGetParams { session_id });
+            if let Err(e) = record.and_then(|rec| bind_command_session(&mut params, rec)) {
+                return RpcResponse::err(Some(req_id), e);
+            }
+        }
+        if let Some(ref pid) = params.profile_id {
+            if let Err(e) = self.policy.check_agent_profile_allowed(&ctx.principal, pid) {
+                return RpcResponse::err(Some(req_id), e);
+            }
+        }
+        let machine_id = match self.resolve_target_machine(params.machine.as_deref()) {
+            Ok(m) => m,
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+        if let Err(e) = self
+            .policy
+            .check_machine_allowed(&ctx.principal, &machine_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        let payload = match serde_json::to_value(params) {
+            Ok(value) => value,
+            Err(e) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::from_kind(ErrorKind::Internal, format!("encode command list: {e}")),
+                );
+            }
+        };
+        let worker_req = RpcRequest::new(req_id.clone(), "agent._worker_command_list", payload);
+        let (resp, _) = self.relay.forward_rpc(None, &machine_id, worker_req).await;
+        if resp.error.is_some() {
+            return resp;
+        }
+        let Some(res_val) = resp.result else {
+            return RpcResponse::err(
+                Some(req_id),
+                RpcError::from_kind(ErrorKind::Internal, "empty worker command list response"),
+            );
+        };
+        let mut parsed: AgentCommandListResult = match serde_json::from_value(res_val) {
+            Ok(v) => v,
+            Err(e) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::from_kind(ErrorKind::Internal, format!("decode command list: {e}")),
+                );
+            }
+        };
+        parsed.machine_id = machine_id;
+        ok_json(req_id, parsed)
+    }
+
+    async fn handle_agent_command_read(
+        &self,
+        ctx: &CallContext,
+        req_id: sheepcote_proto::rpc::RpcId,
+        params: AgentCommandReadParams,
+    ) -> RpcResponse {
+        let machine_id = match self.resolve_target_machine(params.machine.as_deref()) {
+            Ok(m) => m,
+            Err(e) => return RpcResponse::err(Some(req_id), e),
+        };
+        if let Err(e) = self
+            .policy
+            .check_machine_allowed(&ctx.principal, &machine_id)
+        {
+            return RpcResponse::err(Some(req_id), e);
+        }
+        let worker_req = RpcRequest::new(
+            req_id.clone(),
+            "agent._worker_command_read",
+            serde_json::to_value(&params).unwrap_or_else(|_| serde_json::json!({})),
+        );
+        let (resp, _) = self.relay.forward_rpc(None, &machine_id, worker_req).await;
+        if resp.error.is_some() {
+            return resp;
+        }
+        let Some(res_val) = resp.result else {
+            return RpcResponse::err(
+                Some(req_id),
+                RpcError::from_kind(ErrorKind::Internal, "empty worker command read response"),
+            );
+        };
+        let mut parsed: AgentCommandReadResult = match serde_json::from_value(res_val) {
+            Ok(v) => v,
+            Err(e) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::from_kind(ErrorKind::Internal, format!("decode command read: {e}")),
+                );
+            }
+        };
+        parsed.machine_id = machine_id;
         ok_json(req_id, parsed)
     }
 
@@ -3929,6 +4068,30 @@ impl WorkerRuntime {
         }
     }
 
+    fn resolve_local_command_list(
+        &self,
+        principal: &PrincipalRecord,
+        params: &mut AgentCommandListParams,
+    ) -> Result<(), RpcError> {
+        if let Some(sid) = &params.session_id {
+            let rec = self.local_sessions.get(sid).ok_or_else(|| {
+                RpcError::from_kind(ErrorKind::NotFound, "agent session not found")
+            })?;
+            if !local_session_owned_by(principal, &rec) {
+                return Err(RpcError::from_kind(
+                    ErrorKind::Forbidden,
+                    "agent session belongs to another principal",
+                ));
+            }
+            bind_command_session(params, rec)?;
+        }
+        crate::security::check_machine_allowed(principal, &self.machine_id)?;
+        if let Some(pid) = params.profile_id.as_deref() {
+            crate::security::check_agent_profile_allowed(principal, pid)?;
+        }
+        Ok(())
+    }
+
     async fn dispatch_inner(
         self: &Arc<Self>,
         session: Option<&SessionHandle>,
@@ -4313,6 +4476,38 @@ impl WorkerRuntime {
                     req.id,
                     self.harness.profile_list_with_refresh(refresh).await,
                 )
+            }
+            "agent.command_list" | "agent._worker_command_list" => {
+                let mut p = match parse_params::<AgentCommandListParams>(&req.params) {
+                    Ok(p) => p,
+                    Err(e) => return RpcResponse::err(Some(req.id), e),
+                };
+                // Cloud has already resolved its own sessions; never reinterpret them as local.
+                if method == "agent.command_list" {
+                    if let Err(e) = self.resolve_local_command_list(&ctx.principal, &mut p) {
+                        return RpcResponse::err(Some(req.id), e);
+                    }
+                }
+                match self.harness.command_list(p).await {
+                    Ok(r) => ok_json(req.id, r),
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                }
+            }
+            "agent.command_read" | "agent._worker_command_read" => {
+                if method == "agent.command_read" {
+                    if let Err(e) =
+                        crate::security::check_machine_allowed(&ctx.principal, &self.machine_id)
+                    {
+                        return RpcResponse::err(Some(req.id), e);
+                    }
+                }
+                match parse_params::<AgentCommandReadParams>(&req.params) {
+                    Ok(p) => match self.harness.command_read(p).await {
+                        Ok(r) => ok_json(req.id, r),
+                        Err(e) => RpcResponse::err(Some(req.id), e),
+                    },
+                    Err(e) => RpcResponse::err(Some(req.id), e),
+                }
             }
             "agent.session_open" => match parse_params::<AgentSessionOpenParams>(&req.params) {
                 Ok(p) => {
