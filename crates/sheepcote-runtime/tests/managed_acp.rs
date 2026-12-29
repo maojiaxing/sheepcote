@@ -2,58 +2,21 @@
 #![cfg(unix)]
 use serde_json::{json, Value};
 use sheepcote_core::config::{AgentProfileConfig, WorkerConfig};
-use sheepcote_core::ports::{CallContext, PrincipalRecord, RpcDispatcher, TransportKind};
+use sheepcote_core::ports::{
+    CallContext, InMemoryTransport, PrincipalRecord, RpcDispatcher, SessionAcceptor, TransportKind,
+};
+use sheepcote_proto::frame::{Frame, FrameKind};
 use sheepcote_proto::{RpcId, RpcRequest};
-use sheepcote_runtime::WorkerRuntime;
+use sheepcote_runtime::{
+    spawn_framed_session, SessionConfig, SessionHandle, SessionHandler, SessionRegistry,
+    WorkerRuntime,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const ACP: &str = r#"
-const fs = require('fs');
-const rl = require('readline').createInterface({ input: process.stdin });
-const root = process.env.FIXTURE_ROOT;
-const stage = process.env.FIXTURE_STAGE;
-const event = (kind, extra = {}) => fs.appendFileSync(root+'/trace', JSON.stringify({kind,pid:process.pid,...extra})+'\n');
-const send = x => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...x})+'\n');
-let sid, text;
-const idle = reason => send({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'state_update',state:'idle',stopReason:reason,background:[]}}});
-process.on('SIGTERM', () => {
-  event('term');
-  if (fs.existsSync(root+'/hold_release')) {
-    const timer = setInterval(() => { if (!fs.existsSync(root+'/hold_release')) {clearInterval(timer);process.exit(0)} },10);
-  } else process.exit(0);
-});
-event('spawn');
-rl.on('line', line => {
-  const m = JSON.parse(line), p = m.params || {};
-  if (!m.method) {
-    event('permission_answer',{outcome:m.result?.outcome});
-    if (m.result?.outcome?.optionId === 'once') fs.appendFileSync(root+'/writes','x');
-    return idle('end_turn');
-  }
-  event(m.method);
-  const reply = result => send({id:m.id,result});
-  if (stage === m.method) return;
-  if (m.method === 'initialize') return reply({protocolVersion:2,info:{name:'fixture'},capabilities:{session:{additionalDirectories:true}}});
-  if (m.method === 'session/new' || m.method === 'session/resume') {
-    sid = p.sessionId || 'fixture-native-'+process.pid;
-    return reply({sessionId:sid});
-  }
-  if (m.method === 'session/set_config_option') return reply({});
-  if (m.method === 'session/prompt') {
-    text = p.prompt.map(b=>b.text||'').join('');
-    event('prompt',{text,sid});
-    reply({messageId:'msg-'+process.pid});
-    if (text === 'permission') return send({id:900,method:'session/request_permission',params:{sessionId:sid,subject:{type:'tool_call',toolCall:{toolCallId:'tool',title:'secret full command',kind:'edit',locations:[{path:process.cwd()+'/file'}]}},options:[{optionId:'once',kind:'allow_once',name:'Allow once'},{optionId:'forever',kind:'allow_always',name:'Always'}]}});
-    if (text === 'done') return idle('end_turn');
-    return;
-  }
-  if (m.method === 'session/cancel') return idle('cancelled');
-  if (m.id !== undefined) reply({});
-});
-"#;
+const ACP: &str = include_str!("fixtures/managed_acp.cjs");
 
 fn id() -> Value {
     static NEXT: AtomicI64 = AtomicI64::new(1);
@@ -63,8 +26,54 @@ fn id() -> Value {
     ))
 }
 
+struct Client;
+
+#[async_trait::async_trait]
+impl SessionHandler for Client {
+    async fn handle_request(
+        &self,
+        _: SessionHandle,
+        _: RpcRequest,
+    ) -> sheepcote_proto::RpcResponse {
+        panic!("unexpected reverse RPC")
+    }
+}
+
+async fn connect(worker: &WorkerRuntime, principal: PrincipalRecord) -> SessionHandle {
+    let (client, server) = InMemoryTransport::pair(TransportKind::Local, TransportKind::Local, 256);
+    worker.accept_session(principal.clone(), server).await;
+    spawn_framed_session(
+        principal,
+        client,
+        Arc::new(Client),
+        SessionRegistry::new(),
+        SessionConfig::client_default(),
+    )
+}
+
+struct Subscription {
+    channel: u32,
+    rx: tokio::sync::mpsc::Receiver<Frame>,
+}
+
+impl Subscription {
+    async fn recv(&mut self) -> Frame {
+        tokio::time::timeout(Duration::from_secs(5), self.rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn event(&mut self) -> Value {
+        let frame = self.recv().await;
+        assert_eq!(frame.kind, FrameKind::Data, "{frame:?}");
+        serde_json::from_slice(&frame.payload).unwrap()
+    }
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
+    client: SessionHandle,
     worker: Arc<WorkerRuntime>,
     ctx: CallContext,
     scope: Value,
@@ -122,6 +131,9 @@ impl Fixture {
                 )]
                 .into(),
                 max_concurrent_agent_turns: limit,
+                agent_turn_event_buffer: "384KiB".into(),
+                agent_total_event_buffer: "384KiB".into(),
+                agent_attach_stall_timeout_s: 1,
                 agent_cancel_grace_s: 1,
                 agent_max_turn_duration_s: 20,
                 ..Default::default()
@@ -132,6 +144,7 @@ impl Fixture {
         let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 1);
         let mut f = Self {
             dir,
+            client: connect(&worker, ctx.principal.clone()).await,
             worker,
             ctx,
             scope: Value::Null,
@@ -149,7 +162,7 @@ impl Fixture {
             .as_array()
             .unwrap()
             .contains(&json!("release_evidence")));
-        assert!(!caps["features"]
+        assert!(caps["features"]
             .as_array()
             .unwrap()
             .contains(&json!("replay")));
@@ -171,13 +184,18 @@ impl Fixture {
 
     async fn call(&self, method: &str, params: Value) -> Value {
         let r = self
-            .worker
-            .dispatch(
-                &self.ctx,
-                RpcRequest::new(RpcId::Number(42), format!("agent.exec.{method}"), params),
-            )
-            .await;
+            .client
+            .call_rpc(format!("agent.exec.{method}"), params)
+            .await
+            .unwrap();
         serde_json::to_value(r).unwrap()
+    }
+
+    async fn subscribe(&self, method: &str, params: Value) -> (Value, Subscription) {
+        let result = self.ok(method, params).await;
+        let channel = result["channel"].as_u64().unwrap() as u32;
+        let rx = self.client.register_channel(channel, 64);
+        (result, Subscription { channel, rx })
     }
 
     async fn ok(&self, method: &str, params: Value) -> Value {
@@ -261,6 +279,298 @@ impl Fixture {
         .await
         .unwrap_or_else(|_| panic!("state {key}={value}: {:?}", self.events()))
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_replays_commits_and_follows_live_permissions_until_handoff() {
+    let Some(f) = Fixture::new("", 2).await else {
+        return;
+    };
+    let mut member = PrincipalRecord::local_admin();
+    member.roles = vec!["member".into()];
+    member.allowed_methods = [
+        "capabilities",
+        "control_*",
+        "start",
+        "cancel",
+        "session_*",
+        "inspect_session",
+        "get_operation",
+        "ack",
+        "list_unsettled",
+        "watch",
+    ]
+    .map(|m| format!("agent.exec.{m}"))
+    .into();
+    let limited = connect(&f.worker, member).await;
+    let caps = limited
+        .call_rpc(
+            "agent.exec.capabilities",
+            json!({"machine_id":"test-worker","profile_id":"fixture"}),
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let features = caps["features"].as_array().unwrap();
+    assert!(features.contains(&json!("managed_session")) && !features.contains(&json!("replay")));
+    limited.close();
+    let snapshot = f.ok("list_unsettled", json!({"scope":f.scope})).await;
+    assert_eq!(snapshot["snapshot_cursor"], "0");
+    let watch = |after: &str| json!({"scope": f.scope, "after_cursor":after});
+    f.denied("watch", watch("1"), "cursor_gap").await;
+    f.denied("watch", watch("18446744073709551616"), "cursor_gap")
+        .await;
+    let (_, mut live) = f.subscribe("watch", watch("0")).await;
+    let mut start = f.request("start_a");
+    start["access"] = json!("workspace");
+    start["prompt"] = json!([{"type":"text","text":"permission"}]);
+    let a = f.ok("start", start).await;
+    let mut events = vec![];
+    loop {
+        let event = live.event().await;
+        assert_eq!(event["cursor"], (events.len() + 1).to_string());
+        assert_eq!(event["domain_id"], f.scope["domain_id"]);
+        assert_eq!(event["worker_store_id"], f.scope["worker_store_id"]);
+        assert_eq!(event["payload"]["start_id"], a["operation_id"]);
+        let pending = event["kind"] == "permission_changed";
+        events.push(event);
+        if pending {
+            break;
+        }
+    }
+    assert_eq!(events[0]["payload"]["phase"], "preparing");
+    let snapshot = f
+        .ok(
+            "inspect_session",
+            json!({"scope":f.scope,"binding":f.binding}),
+        )
+        .await;
+    assert_eq!(
+        snapshot["pending_permissions"][0],
+        events.last().unwrap()["payload"]
+    );
+    let (_, mut replay) = f.subscribe("watch", watch("1")).await;
+    for event in &events[1..] {
+        assert_eq!(replay.event().await, *event);
+    }
+    f.ok("control_renew", json!({"scope":f.scope,"request_id":id()}))
+        .await;
+    f.ok("cancel", f.request("cancel_a")).await;
+    let mut kinds = Vec::new();
+    loop {
+        let event = live.event().await;
+        assert_eq!(event, replay.event().await);
+        assert_eq!(event["cursor"], (events.len() + 1).to_string());
+        let kind = event["kind"].as_str().unwrap().to_owned();
+        if kind == "permission_changed" {
+            assert_eq!(event["payload"]["state"], "revoked");
+        }
+        events.push(event);
+        if kind == "execution_released" {
+            break;
+        }
+        if kind != "execution_changed" {
+            kinds.push(kind);
+        }
+    }
+    assert_eq!(kinds, ["permission_changed", "turn_finished"]);
+    assert_eq!(events.last().unwrap()["payload"]["released"], true);
+    let mut last = 0;
+    for event in &events {
+        if event["kind"] != "permission_changed" {
+            let state = &event["payload"];
+            let seq = state["last_seq"].as_str().unwrap().parse::<u64>().unwrap();
+            assert!(seq >= last);
+            if state["phase"] == "waiting_permission" {
+                assert!(seq > 0);
+            }
+            last = seq;
+        }
+    }
+    assert_eq!(last.to_string(), f.get().await["execution"]["last_seq"]);
+    let latest = f.ok("list_unsettled", json!({"scope":f.scope})).await;
+    assert_eq!(latest["snapshot_cursor"], events.len().to_string());
+    let other = connect(&f.worker, PrincipalRecord::local_admin()).await;
+    let denied = other
+        .call_rpc("agent.exec.watch", watch("0"))
+        .await
+        .unwrap();
+    assert_eq!(
+        denied.error.unwrap().data.unwrap().details.unwrap()["reason"],
+        "stale_control"
+    );
+    f.ok(
+        "control_release",
+        json!({"scope":f.scope,"request_id":id()}),
+    )
+    .await;
+    for mut reader in [live, replay] {
+        let close = reader.recv().await.parse_close().unwrap().unwrap();
+        assert_eq!(close.reason.as_deref(), Some("stale_control"));
+    }
+    let mut acquire = f.scope.clone();
+    acquire
+        .as_object_mut()
+        .unwrap()
+        .remove("control_generation");
+    acquire["runtime_id"] = id();
+    acquire["request_id"] = id();
+    let grant = other
+        .call_rpc("agent.exec.control_acquire", acquire.clone())
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    acquire.as_object_mut().unwrap().remove("request_id");
+    acquire["control_generation"] = grant["control_generation"].clone();
+    let result = other
+        .call_rpc(
+            "agent.exec.watch",
+            json!({"scope":acquire,"after_cursor":"0"}),
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let channel = result["channel"].as_u64().unwrap() as u32;
+    let mut reconnected = Subscription {
+        channel,
+        rx: other.register_channel(channel, 64),
+    };
+    for event in events {
+        assert_eq!(reconnected.event().await, event);
+    }
+    other.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn output_readers_are_independent_read_only_and_report_evicted_prefix() {
+    let Some(f) = Fixture::new("", 2).await else {
+        return;
+    };
+    let attach =
+        |start: &Value, after: &str| json!({"scope":f.scope,"start_id":start,"after_seq":after});
+    f.denied("output_attach", attach(&id(), "0"), "not_found")
+        .await;
+    let a = f.ok("start", f.request("start_a")).await;
+    let start = &a["operation_id"];
+    let (headers, mut first) = f.subscribe("output_attach", attach(start, "0")).await;
+    assert_eq!(headers["earliest_seq"], "1");
+    assert_eq!(headers["truncated"], false);
+    let (_, mut second) = f.subscribe("output_attach", attach(start, "0")).await;
+    assert_ne!(first.channel, second.channel);
+    let mut seen = vec![];
+    loop {
+        let frame = first.event().await;
+        assert_eq!(second.event().await, frame);
+        assert_eq!(frame["seq"], (seen.len() + 1).to_string());
+        let answer = frame["event"]["text"] == "answer";
+        seen.push(frame);
+        if answer {
+            break;
+        }
+    }
+    assert_eq!(
+        f.get().await["execution"]["last_seq"],
+        seen.len().to_string()
+    );
+    let snapshot = f.ok("list_unsettled", json!({"scope":f.scope})).await;
+    let item = snapshot["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["operation_id"] == *start)
+        .unwrap();
+    assert_eq!(item["execution"]["last_seq"], seen.len().to_string());
+    f.client
+        .send_frame(Frame::data(first.channel, br#"{"type":"cancel"}"#.to_vec()));
+    let close = first.recv().await.parse_close().unwrap().unwrap();
+    assert_eq!(close.reason.as_deref(), Some("access_denied"));
+    f.client.send_close(second.channel, None);
+    assert_eq!(second.recv().await.kind, FrameKind::Close);
+    assert_eq!(f.get().await["execution"]["cancel_requested"], false);
+    f.ok("cancel", f.request("cancel_a")).await;
+    f.released(start).await;
+    let (headers, mut replay) = f.subscribe("output_attach", attach(start, "1")).await;
+    for event in &seen[1..] {
+        assert_eq!(replay.event().await, *event);
+    }
+    let last: usize = headers["last_seq"].as_str().unwrap().parse().unwrap();
+    for seq in seen.len() + 1..=last {
+        assert_eq!(replay.event().await["seq"], seq.to_string());
+    }
+    assert_eq!(replay.recv().await.kind, FrameKind::Close);
+    f.denied(
+        "output_attach",
+        attach(start, &(last + 1).to_string()),
+        "cursor_gap",
+    )
+    .await;
+    let mut b = f.request("start_b");
+    b["prompt"] = json!([{"type":"text","text":"flood"}]);
+    let b = f.ok("start", b).await;
+    f.released(&b["operation_id"]).await;
+    let (headers, mut tail) = f
+        .subscribe("output_attach", attach(&b["operation_id"], "0"))
+        .await;
+    assert_eq!(headers["truncated"], true);
+    let earliest: u64 = headers["earliest_seq"].as_str().unwrap().parse().unwrap();
+    let last: u64 = headers["last_seq"].as_str().unwrap().parse().unwrap();
+    assert!(earliest > 1 && earliest <= last);
+    for seq in earliest..=last {
+        let frame = tail.recv().await;
+        assert_eq!(frame.kind, FrameKind::Data);
+        f.client
+            .send_credit(tail.channel, frame.payload.len() as u32);
+        let event: Value = serde_json::from_slice(&frame.payload).unwrap();
+        assert_eq!(event["seq"], seq.to_string());
+    }
+    assert_eq!(tail.recv().await.kind, FrameKind::Close);
+    assert_eq!(
+        f.events().iter().filter(|e| e["kind"] == "prompt").count(),
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn output_stall_and_global_eviction_do_not_lose_terminal_evidence() {
+    let Some(f) = Fixture::new("", 2).await else {
+        return;
+    };
+    let flood = |name| {
+        let mut p = f.request(name);
+        p["prompt"] = json!([{"type":"text","text":"flood"}]);
+        p
+    };
+    let a = f.ok("start", flood("start_a")).await;
+    f.released(&a["operation_id"]).await;
+    let query = json!({"scope":f.scope,"start_id":a["operation_id"],"after_seq":"0"});
+    let (headers, mut slow) = f.subscribe("output_attach", query.clone()).await;
+    let last = headers["last_seq"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    // Withhold Credit. The unsent tail is smaller than a full scheduler queue.
+    loop {
+        let frame = slow.recv().await;
+        if frame.kind == FrameKind::Close {
+            let close = frame.parse_close().unwrap().unwrap();
+            assert_eq!(close.reason.as_deref(), Some("slow_consumer"));
+            break;
+        }
+    }
+    let b = f.ok("start", flood("start_b")).await;
+    f.released(&b["operation_id"]).await;
+    let (evicted, mut empty) = f.subscribe("output_attach", query).await;
+    assert_eq!(evicted["truncated"], true);
+    assert_eq!(evicted["earliest_seq"], (last + 1).to_string());
+    assert_eq!(evicted["last_seq"], last.to_string());
+    assert_eq!(empty.recv().await.kind, FrameKind::Close);
+    let state = &f.get().await["execution"];
+    assert_eq!(state["last_seq"], last.to_string());
+    assert_eq!(state["released"], true);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -468,11 +778,27 @@ async fn scoped_permissions_are_revision_bound_and_revoked_by_cancel_or_handoff(
             f.denied("permission_reply", reply, "permission_stale")
                 .await;
         } else if action == "handoff" {
+            let (_, mut output) = f
+                .subscribe(
+                    "output_attach",
+                    json!({
+                        "scope":f.scope, "start_id":a["operation_id"], "after_seq":"0"
+                    }),
+                )
+                .await;
             f.ok(
                 "control_release",
                 json!({"scope":f.scope,"request_id":id()}),
             )
             .await;
+            loop {
+                let frame = output.recv().await;
+                if frame.kind == FrameKind::Close {
+                    let close = frame.parse_close().unwrap().unwrap();
+                    assert_eq!(close.reason.as_deref(), Some("stale_control"));
+                    break;
+                }
+            }
             f.denied("permission_reply", reply.clone(), "stale_control")
                 .await;
             let mut acquire = f.scope.clone();

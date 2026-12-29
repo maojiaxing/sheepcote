@@ -39,6 +39,7 @@ pub(crate) struct Worker<'a> {
     pub sandbox: &'a WorkerLocalSandbox,
     pub draining: bool,
     pub harness: Option<&'a HarnessManager>,
+    pub session: Option<&'a crate::session::SessionHandle>,
 }
 
 struct Lease {
@@ -50,6 +51,7 @@ struct Lease {
     generation: ExecCounter,
     expires: Instant,
     expiry: tokio::sync::watch::Sender<Instant>,
+    changes: tokio::sync::watch::Sender<()>,
     windows: HashMap<ExecId, Window>,
     snapshot: Option<receipts::Snapshot>,
 }
@@ -72,6 +74,20 @@ impl Lease {
         self.windows
             .values()
             .any(|w| w.id == *id && w.expires > now)
+    }
+}
+
+async fn lease_ended(mut expiry: tokio::sync::watch::Receiver<Instant>) {
+    loop {
+        let deadline = *expiry.borrow_and_update();
+        if deadline <= Instant::now()
+            || !matches!(
+                tokio::time::timeout_at(deadline.into(), expiry.changed()).await,
+                Ok(Ok(()))
+            )
+        {
+            return;
+        }
     }
 }
 
@@ -193,21 +209,38 @@ impl LocalSessionStore {
                     .get_mut(&domain)
                     .filter(|l| l.valid(ctx, &scope, now))
                     .ok_or_else(|| fail(Reason::StaleControl))?;
+                if method == "agent.exec.watch" {
+                    return receipts::streams::watch(self, db, worker, lease, parse(&params)?);
+                }
+                if method == "agent.exec.output_attach" {
+                    return receipts::streams::output_attach(db, worker, lease, parse(&params)?);
+                }
                 if method == "agent.exec.inspect_session" {
                     let query: ExecInspectSessionParams = parse(&params)?;
                     let (session, mut result) = receipts::inspect(db, key, &query.binding)?;
                     drop(inner);
                     session.authorize(ctx)?;
                     result.healthy &= session.healthy(worker);
+                    if let Some(state) = &mut result.execution {
+                        worker.refresh_output_seq(state)?;
+                    }
                     return Ok(json!(result));
                 }
                 if method == "agent.exec.list_unsettled" {
                     let query: ExecListUnsettledParams = parse(&params)?;
-                    return receipts::list(db, key, lease, query.page_token);
+                    return receipts::list(db, key, lease, &control.active, query.page_token);
                 }
                 if method == "agent.exec.get_operation" {
                     let query: ExecGetOperationParams = parse(&params)?;
-                    return receipts::get(db, key, &query.operation_id, lease, now);
+                    let mut receipt = receipts::get(db, key, &query.operation_id, lease, now)?;
+                    if let ExecGetOperationResult::Accepted {
+                        execution: Some(state),
+                        ..
+                    } = &mut receipt
+                    {
+                        worker.refresh_output_seq(state)?;
+                    }
+                    return Ok(json!(receipt));
                 }
                 if !matches!(
                     method,
@@ -273,18 +306,17 @@ impl LocalSessionStore {
                         let scope = job.scope.clone();
                         let reservation = harness.reserve_execution(scope.clone(), false)?;
                         let run = Execution::new(self.clone(), owner, p, turn.clone());
-                        launch = Some((job, run, reservation));
+                        launch = Some((harness, job, run, reservation));
                         Ok(scope)
                     },
                 )?;
                 // The store lock spans commit and registration, not process startup or cleanup.
-                if let Some((job, run, reservation)) = launch {
-                    control.active.insert(
-                        run.key.clone(),
-                        receipts::Active::new(reservation, run.cancel.clone()),
-                    );
-                    drop(inner);
-                    tokio::spawn(job.run(run));
+                lease.changes.send_replace(());
+                if let Some((harness, job, run, reservation)) = launch {
+                    let key = run.key.clone();
+                    let mut active = receipts::Active::new(reservation, run.cancel.clone());
+                    active.output = harness.launch_execution(job, run);
+                    control.active.insert(key, active);
                 }
                 return Ok(result);
             }
@@ -408,6 +440,7 @@ impl Control {
                 generation: generation.into(),
                 expires,
                 expiry: tokio::sync::watch::channel(expires).0,
+                changes: tokio::sync::watch::channel(()).0,
                 windows: HashMap::new(),
                 snapshot: None,
             })

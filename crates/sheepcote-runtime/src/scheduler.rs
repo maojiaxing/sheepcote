@@ -157,6 +157,32 @@ impl OutboundScheduler {
         }
     }
 
+    /// Keep lease and timeout checks alive until even the last frame passes the credit gate.
+    /// Used by revocable streams with one producer per channel.
+    pub(crate) async fn enqueue_and_wait(&self, frame: Frame) -> bool {
+        let channel = frame.channel;
+        if !self.enqueue(frame) {
+            return false;
+        }
+        loop {
+            let notified = self.space_notify.notified();
+            {
+                let st = self.state.lock().unwrap();
+                if st.closed {
+                    return false;
+                }
+                if st
+                    .channels
+                    .get(&channel)
+                    .is_none_or(|q| q.frames.is_empty())
+                {
+                    return true;
+                }
+            }
+            notified.await;
+        }
+    }
+
     /// Initializes a channel entry with implicit `INITIAL_CHANNEL_CREDIT` (256 KiB).
     pub fn open_channel(&self, channel: u32) {
         if channel == 0 {

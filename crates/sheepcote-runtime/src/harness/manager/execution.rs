@@ -263,13 +263,66 @@ impl HarnessManager {
     }
 }
 
-impl Prepared {
-    pub(crate) async fn run(self, execution: Execution) {
-        let log = TurnEventLog::new(
-            self.limits.agent_turn_event_buffer_bytes,
-            DEFAULT_MAX_LOG_ENTRIES,
-            None,
+pub(super) struct ManagedOutput {
+    profile: String,
+    pub(super) log: Arc<TurnEventLog>,
+    pub(super) completed_at: Option<Instant>,
+}
+
+impl HarnessManager {
+    // Called under the receipt lock after commit, so even the first attach can find the log.
+    pub(crate) fn launch_execution(
+        &self,
+        job: Prepared,
+        execution: Execution,
+    ) -> std::sync::Weak<TurnEventLog> {
+        let turn = job.request.turn_id.clone();
+        let weak = Arc::downgrade(&self.inner);
+        let log = TurnEventLog::managed(
+            job.limits.agent_turn_event_buffer_bytes,
+            Arc::new(move |delta| {
+                if let Some(inner) = weak.upgrade() {
+                    HarnessManager { inner }.adjust_global_budget(delta);
+                }
+            }),
         );
+        self.inner.exec_outputs.lock().unwrap().insert(
+            turn.clone(),
+            ManagedOutput {
+                profile: job.harness.profile_id().to_owned(),
+                log: log.clone(),
+                completed_at: None,
+            },
+        );
+        let output = Arc::downgrade(&log);
+        let manager = self.clone();
+        tokio::spawn(async move {
+            job.run(execution, log).await;
+            if let Some(output) = manager.inner.exec_outputs.lock().unwrap().get_mut(&turn) {
+                output.completed_at = Some(Instant::now());
+            }
+            manager.enforce_global_buffer_budget();
+        });
+        output
+    }
+
+    pub(crate) fn execution_output(
+        &self,
+        turn: &str,
+        principal: &sheepcote_core::ports::PrincipalRecord,
+    ) -> Result<Option<Arc<TurnEventLog>>, Reason> {
+        let outputs = self.inner.exec_outputs.lock().unwrap();
+        let Some(output) = outputs.get(turn) else {
+            return Ok(None);
+        };
+        crate::security::check_agent_profile_allowed(principal, &output.profile)
+            .map_err(|_| Reason::AccessDenied)?;
+        Ok(Some(output.log.clone()))
+    }
+}
+
+impl Prepared {
+    async fn run(self, execution: Execution, log: Arc<TurnEventLog>) {
         let permissions = ScopedPermissions::new(
             execution.clone(),
             self.sandbox,

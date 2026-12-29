@@ -169,6 +169,7 @@ struct ManagerInner {
     subagent_capacity: Capacity,
     session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     turns: Mutex<HashMap<String, Arc<ManagedTurn>>>,
+    exec_outputs: Mutex<HashMap<String, execution::ManagedOutput>>,
     /// Session-scoped event streams carrying detached/background ACP subagent updates & permissions
     /// continuously across turns and idle periods (`agent.session_attach`).
     session_streams: Mutex<HashMap<String, Arc<ManagedSessionStream>>>,
@@ -215,6 +216,7 @@ impl HarnessManager {
                 subagent_capacity: Capacity::new(cfg.max_concurrent_agent_turns),
                 session_locks: Mutex::new(HashMap::new()),
                 turns: Mutex::new(HashMap::new()),
+                exec_outputs: Mutex::new(HashMap::new()),
                 session_streams: Mutex::new(HashMap::new()),
                 steer_queue: Mutex::new(HashMap::new()),
                 turn_start_dedup: Mutex::new(HashMap::new()),
@@ -2269,24 +2271,37 @@ impl HarnessManager {
             return;
         }
 
-        let mut completed: Vec<(Instant, Arc<ManagedTurn>)> = {
+        let mut completed: Vec<(Instant, Arc<TurnEventLog>)> = {
             let map = self.inner.turns.lock().unwrap();
             map.values()
                 .filter_map(|t| {
                     let done_at = *t.completed_at.lock().unwrap();
                     done_at
                         .filter(|_| t.log.used_bytes() > 0)
-                        .map(|at| (at, Arc::clone(t)))
+                        .map(|at| (at, Arc::clone(&t.log)))
                 })
                 .collect()
         };
+        completed.extend(
+            self.inner
+                .exec_outputs
+                .lock()
+                .unwrap()
+                .values()
+                .filter_map(|output| {
+                    output
+                        .completed_at
+                        .filter(|_| output.log.used_bytes() > 0)
+                        .map(|at| (at, output.log.clone()))
+                }),
+        );
         completed.sort_by_key(|(at, _)| *at);
 
-        for (_, turn) in completed {
+        for (_, log) in completed {
             if self.inner.total_buffer_bytes.load(Ordering::Relaxed) <= cap {
                 break;
             }
-            let _ = turn.log.clear();
+            let _ = log.clear();
         }
     }
 
@@ -2304,6 +2319,11 @@ impl HarnessManager {
         {
             store.sweep_exec_leases(now);
         }
+        self.inner.exec_outputs.lock().unwrap().retain(|_, output| {
+            output
+                .completed_at
+                .is_none_or(|at| now.saturating_duration_since(at) < retention)
+        });
 
         {
             let mut map = self.inner.turns.lock().unwrap();

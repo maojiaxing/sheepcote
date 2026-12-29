@@ -1,6 +1,7 @@
 //! One redb write transaction per decision, including any target mutation and control event.
 mod execution;
 mod session;
+pub(in crate::local_sessions::exec) mod streams;
 pub(super) use self::session::inspect;
 pub(super) use self::session::Session;
 use super::{fail, new_exec_id, parse, Lease, Reason};
@@ -14,6 +15,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sheepcote_proto::methods::{ExecGetOperationResult as Receipt, *};
 use sheepcote_proto::{ExecErrorDetails, ExecOutcome};
+use std::collections::HashMap;
 use std::time::Instant;
 
 type Domain<'a> = (&'a str, &'a str);
@@ -82,7 +84,7 @@ pub(super) fn get(
     id: &ExecId,
     lease: &Lease,
     now: Instant,
-) -> Result<Value> {
+) -> Result<Receipt> {
     let tx = db.begin_write()?;
     let record = load(&tx, key, id)?.ok_or_else(|| fail(Reason::NotFound))?;
     if record.acknowledged
@@ -102,7 +104,7 @@ pub(super) fn get(
         tx.commit()?;
         return Err(fail(Reason::ReceiptRetired));
     }
-    Ok(json!(record.receipt))
+    Ok(record.receipt)
 }
 
 // One fixed read view per lease. A new scan or handoff invalidates the old token.
@@ -110,6 +112,7 @@ pub(super) struct Snapshot {
     tx: redb::ReadTransaction,
     token: ExecId,
     next_id: String,
+    sequences: HashMap<ExecId, ExecCounter>,
     pub(super) expires: Instant,
 }
 
@@ -117,10 +120,11 @@ pub(super) fn list(
     db: &Database,
     key: Domain,
     lease: &mut Lease,
+    active: &Runs,
     token: Option<String>,
 ) -> Result<Value> {
     const PAGE_SIZE: usize = 64;
-    let (tx, next_id, expires) = if let Some(token) = token {
+    let (tx, next_id, expires, sequences) = if let Some(token) = token {
         if !lease
             .snapshot
             .as_ref()
@@ -129,10 +133,16 @@ pub(super) fn list(
             return Err(fail(Reason::CursorGap));
         }
         let s = lease.snapshot.take().unwrap();
-        (s.tx, s.next_id, s.expires)
+        (s.tx, s.next_id, s.expires, s.sequences)
     } else {
         lease.snapshot = None;
-        (db.begin_read()?, String::new(), lease.expires)
+        // Freeze live counters once, not when each page happens to be read.
+        let sequences = active
+            .iter()
+            .filter(|((owner, domain, _), _)| (owner.as_str(), domain.as_str()) == key)
+            .filter_map(|((_, _, id), run)| Some((id.clone(), run.last_seq()?)))
+            .collect();
+        (db.begin_read()?, String::new(), lease.expires, sequences)
     };
     let cursor = tx.open_table(CURSORS)?.get(key)?.map_or(0, |v| v.value());
     let records = tx.open_table(OPERATIONS)?;
@@ -144,7 +154,7 @@ pub(super) fn list(
         if (owner, domain) != key {
             break;
         }
-        let record: Record = serde_json::from_slice(v.value())?;
+        let mut record: Record = serde_json::from_slice(v.value())?;
         if record.acknowledged {
             continue;
         }
@@ -155,9 +165,19 @@ pub(super) fn list(
                 tx,
                 token,
                 next_id: id.to_owned(),
+                sequences,
                 expires,
             });
             break;
+        }
+        if let Receipt::Accepted {
+            execution: Some(state),
+            ..
+        } = &mut record.receipt
+        {
+            if let Some(seq) = sequences.get(&state.start_id) {
+                state.last_seq = seq.clone();
+            }
         }
         items.push(record.receipt);
     }
@@ -284,7 +304,7 @@ pub(super) fn write(
     };
     let decision = match action {
         Some(Action::Start(p)) => start(&tx, key, p, admit)?,
-        Some(Action::Cancel(p)) => cancel(&tx, key, p)?,
+        Some(Action::Cancel(p)) => cancel(&tx, key, active, p)?,
         Some(Action::Ack(p)) => ack(&tx, key, p)?,
         Some(Action::Open { prepared, .. }) => {
             match *prepared.ok_or_else(|| fail(Reason::InvalidSpec))? {
@@ -364,7 +384,7 @@ fn start(
         turn_id,
         effective_access: p.access,
     };
-    let state = ExecExecution {
+    let mut state = ExecExecution {
         start_id: p.operation_id.clone(),
         binding: p.binding.clone(),
         turn_id: value.turn_id.clone(),
@@ -381,7 +401,7 @@ fn start(
     binding.bind_start(tx, p.operation_id.clone(), scope)?;
     tx.open_table(CLAIMS)?
         .insert(session, (key.0, key.1, p.operation_id.as_str()))?;
-    publish(tx, key, &state)?;
+    publish(tx, key, &mut state, None)?;
     Ok(Ok(Receipt::Accepted {
         operation_id: p.operation_id,
         value,
@@ -389,7 +409,12 @@ fn start(
     }))
 }
 
-fn cancel(tx: &WriteTransaction, key: Domain, p: ExecCancelParams) -> Result<Decision> {
+fn cancel(
+    tx: &WriteTransaction,
+    key: Domain,
+    active: &Runs,
+    p: ExecCancelParams,
+) -> Result<Decision> {
     use ExecCancelDisposition as Disposition;
     let target = &p.target_start_id;
     if target == &p.operation_id {
@@ -416,7 +441,8 @@ fn cancel(tx: &WriteTransaction, key: Domain, p: ExecCancelParams) -> Result<Dec
                         state.cancel_requested = true;
                         state.cancel_reason = Some(p.reason);
                         execution::revoke(tx, key, &mut record.pending)?;
-                        publish(tx, key, state)?;
+                        let live = active.get(&(key.0.into(), key.1.into(), target.clone()));
+                        publish(tx, key, state, live)?;
                         save(tx, key, target, &record)?;
                     }
                     Disposition::Requested
@@ -476,7 +502,16 @@ fn ack(tx: &WriteTransaction, key: Domain, p: ExecAckParams) -> Result<Decision>
     }))
 }
 
-fn publish(tx: &WriteTransaction, key: Domain, state: &ExecExecution) -> Result<()> {
+fn publish(
+    tx: &WriteTransaction,
+    key: Domain,
+    state: &mut ExecExecution,
+    live: Option<&Active>,
+) -> Result<()> {
+    // Persist the watermark with the control fact, never rewrite it during replay.
+    if let Some(seq) = live.and_then(Active::last_seq) {
+        state.last_seq = seq;
+    }
     let payload = if state.released {
         let mut claims = tx.open_table(CLAIMS)?;
         let session = state.binding.session_id.as_str();
@@ -503,10 +538,14 @@ fn publish_event(tx: &WriteTransaction, key: Domain, payload: ExecControlPayload
         .checked_add(1)
         .ok_or_else(|| fail(Reason::StorageUnavailable))?;
     cursors.insert(key, cursor)?;
-    tx.open_table(EVENTS)?.insert(
+    let mut events = tx.open_table(EVENTS)?;
+    events.insert(
         (key.0, key.1, cursor),
         serde_json::to_vec(&payload)?.as_slice(),
     )?;
+    if cursor > streams::HISTORY {
+        events.remove((key.0, key.1, cursor - streams::HISTORY))?;
+    }
     Ok(())
 }
 
@@ -517,6 +556,7 @@ fn transition(
     key: Domain,
     id: &ExecId,
     controller: Option<(&Lease, Instant)>,
+    live: Option<&Active>,
     update: impl FnOnce(&mut ExecExecution),
 ) -> Result<bool> {
     let mut record = load(tx, key, id)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
@@ -565,7 +605,7 @@ fn transition(
     if state.cancel_requested || matches!(state.phase, ExecPhase::Finished | ExecPhase::Unknown) {
         execution::revoke(tx, key, &mut record.pending)?;
     }
-    publish(tx, key, state)?;
+    publish(tx, key, state, live)?;
     save(tx, key, id, &record)?;
     Ok(true)
 }
@@ -575,12 +615,13 @@ pub(crate) fn recover(tx: &WriteTransaction) -> Result<()> {
     session::initialize(tx)?;
     tx.open_table(OPERATIONS)?;
     tx.open_table(CURSORS)?;
+    tx.open_table(EVENTS)?;
     let claims = tx.open_table(CLAIMS)?;
     for entry in claims.iter()? {
         let (_, claim) = entry?;
         let (owner, domain, id) = claim.value();
         let id = ExecId::try_from(id.to_owned()).map_err(anyhow::Error::msg)?;
-        transition(tx, (owner, domain), &id, None, |state| {
+        transition(tx, (owner, domain), &id, None, None, |state| {
             if !matches!(
                 state.phase,
                 ExecPhase::Preparing | ExecPhase::Finished | ExecPhase::Unknown

@@ -1,6 +1,7 @@
 //! Runtime handles are keyed like the durable receipts, never by a caller-supplied ID alone.
 use super::*;
 use crate::harness::acp::codec::AcpConn;
+use crate::harness::event_log::TurnEventLog;
 use crate::harness::manager::{HarnessManager, Reservation};
 use crate::harness::now_unix_ms;
 use crate::local_sessions::{exec::Control, LocalSessionStore};
@@ -17,6 +18,7 @@ pub(in crate::local_sessions::exec) struct Active {
     _reservation: Reservation,
     cancel: CancellationToken,
     connection: Weak<AcpConn>,
+    pub(in crate::local_sessions::exec) output: Weak<TurnEventLog>,
     tool_authorized: bool,
     waiting: HashMap<ExecId, (Instant, oneshot::Sender<bool>)>,
 }
@@ -30,9 +32,14 @@ impl Active {
             _reservation: reservation,
             cancel,
             connection: Weak::new(),
+            output: Weak::new(),
             tool_authorized: false,
             waiting: HashMap::new(),
         }
+    }
+
+    pub(super) fn last_seq(&self) -> Option<ExecCounter> {
+        self.output.upgrade().map(|log| log.latest_seq().into())
     }
 }
 
@@ -137,6 +144,9 @@ impl Execution {
                 .begin_write()?;
             let value = f(&run, &tx, control)?;
             tx.commit()?;
+            if let Some(lease) = control.leases.get(&run.domain) {
+                lease.changes.send_replace(());
+            }
             Ok(value)
         })
         .await?
@@ -152,7 +162,14 @@ impl Execution {
             .leases
             .get(&self.domain)
             .map(|l| (l, Instant::now()));
-        transition(tx, self.scope(), &self.key.2, lease, update)
+        transition(
+            tx,
+            self.scope(),
+            &self.key.2,
+            lease,
+            control.active.get(&self.key),
+            update,
+        )
     }
 
     pub(crate) fn track(&self, conn: &Arc<AcpConn>) {
@@ -292,6 +309,9 @@ impl Execution {
             if changed && exited {
                 inner.control.active.remove(&run.key);
             }
+            if let Some(lease) = inner.control.leases.get(&run.domain) {
+                lease.changes.send_replace(());
+            }
             Ok(())
         })
         .await?
@@ -301,7 +321,7 @@ impl Execution {
         let id = new_exec_id();
         let permission_id = id.clone();
         let deadline = Instant::now() + timeout;
-        let Ok((rx, mut lease)) = self
+        let Ok((rx, lease)) = self
             .transaction(move |run, tx, control| {
                 if !run.authorized(control) || Instant::now() >= deadline {
                     return Err(fail(Reason::PermissionStale));
@@ -344,7 +364,7 @@ impl Execution {
                 )?;
                 if state.phase != ExecPhase::WaitingPermission {
                     state.phase = ExecPhase::WaitingPermission;
-                    publish(tx, run.scope(), state)?;
+                    publish(tx, run.scope(), state, control.active.get(&run.key))?;
                 }
                 save(tx, run.scope(), &run.key.2, &record)?;
                 let (tx, rx) = oneshot::channel();
@@ -364,23 +384,24 @@ impl Execution {
             biased;
             _ = self.cancel.cancelled() => ExecPermissionState::Revoked,
             answer = rx => return answer.unwrap_or(false),
-            _ = async {
-                loop {
-                    let expires = *lease.borrow_and_update();
-                    if !matches!(tokio::time::timeout_at(expires.into(), lease.changed()).await, Ok(Ok(()))) {
-                        break;
-                    }
-                }
-            } => ExecPermissionState::Revoked,
+            _ = crate::local_sessions::exec::lease_ended(lease) => ExecPermissionState::Revoked,
             _ = tokio::time::sleep_until(deadline.into()) => ExecPermissionState::Expired,
         };
         let _ = self
             .transaction(move |run, tx, control| {
-                if let Some(active) = control.active.get_mut(&run.key) {
-                    active.waiting.remove(&id);
-                }
+                let live = control.active.get_mut(&run.key);
                 if let Some(mut record) = load_record(tx, run.scope(), &run.key.2)? {
-                    resolve(tx, run.scope(), &mut record, &id, resolution)?;
+                    resolve(
+                        tx,
+                        run.scope(),
+                        &mut record,
+                        &id,
+                        resolution,
+                        live.as_deref(),
+                    )?;
+                }
+                if let Some(active) = live {
+                    active.waiting.remove(&id);
                 }
                 Ok(())
             })
@@ -395,6 +416,7 @@ fn resolve(
     record: &mut Record,
     id: &ExecId,
     resolution: ExecPermissionState,
+    live: Option<&Active>,
 ) -> Result<()> {
     let Some(i) = record.pending.iter().position(|p| p.permission_id == *id) else {
         return Ok(());
@@ -410,7 +432,7 @@ fn resolve(
     {
         if record.pending.is_empty() && state.phase == ExecPhase::WaitingPermission {
             state.phase = ExecPhase::Running;
-            publish(tx, key, state)?;
+            publish(tx, key, state, live)?;
         }
     }
     save(tx, key, &start, record)
@@ -463,7 +485,7 @@ pub(super) fn reply(
             ExecPermissionDisposition::Denied,
         ),
     };
-    resolve(tx, key, &mut record, &p.permission_id, state)?;
+    resolve(tx, key, &mut record, &p.permission_id, state, live)?;
     Ok(Ok(Receipt::Committed {
         operation_id: p.operation_id,
         value: ExecCommittedValue::PermissionReply(ExecPermissionReplyValue {

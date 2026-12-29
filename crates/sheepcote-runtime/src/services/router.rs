@@ -4102,7 +4102,7 @@ impl WorkerRuntime {
         }
     }
 
-    fn exec_capabilities(&self, ctx: &CallContext, req: RpcRequest) -> RpcResponse {
+    fn exec_capabilities(&self, ctx: &CallContext, req: RpcRequest, framed: bool) -> RpcResponse {
         let Ok(p) = parse_params::<ExecCapabilitiesParams>(&req.params) else {
             return exec_rejected(
                 req,
@@ -4169,7 +4169,12 @@ impl WorkerRuntime {
                     )
                     .is_some()
                 {
-                    // SC5 replay is not available yet. Never advertise the complete v1 set.
+                    if framed
+                        && exec::authorized(ctx, "agent.exec.watch")
+                        && exec::authorized(ctx, "agent.exec.output_attach")
+                    {
+                        features.push(ExecFeature::Replay);
+                    }
                     features.extend([
                         ExecFeature::DurableReceipts,
                         ExecFeature::CancelByStart,
@@ -4631,7 +4636,7 @@ impl WorkerRuntime {
             },
 
             "agent.exec.capabilities" if ctx.transport_kind == TransportKind::Local => {
-                self.exec_capabilities(ctx, req)
+                self.exec_capabilities(ctx, req, session.is_some())
             }
             m if m.starts_with("agent.exec.") && exec::control_channel(ctx) => {
                 let control = self.control.clone();
@@ -4642,6 +4647,7 @@ impl WorkerRuntime {
                 let machine = self.machine_id.clone();
                 let ctx = ctx.clone();
                 let id = req.id.clone();
+                let session = session.cloned();
                 match tokio::task::spawn_blocking(move || {
                     let cfg = config.read().unwrap();
                     let sandbox = sandbox.read().unwrap();
@@ -4653,6 +4659,7 @@ impl WorkerRuntime {
                             sandbox: &sandbox,
                             draining: control.draining.load(AtomicOrdering::Acquire),
                             harness: Some(&harness),
+                            session: session.as_ref(),
                         },
                         &req,
                     )

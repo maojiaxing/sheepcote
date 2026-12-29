@@ -370,6 +370,7 @@ pub struct TurnEventLog {
     state: Mutex<LogState>,
     notify: Notify,
     on_bytes_delta: Option<BudgetDeltaCallback>,
+    immutable: bool,
 }
 
 impl TurnEventLog {
@@ -378,7 +379,22 @@ impl TurnEventLog {
         max_entries: usize,
         on_bytes_delta: Option<BudgetDeltaCallback>,
     ) -> Arc<Self> {
+        Self::build(max_bytes, max_entries, on_bytes_delta, false)
+    }
+
+    // v1 cursors must always identify the same output. Critical facts live in the receipt store.
+    pub(crate) fn managed(max_bytes: usize, budget: BudgetDeltaCallback) -> Arc<Self> {
+        Self::build(max_bytes, DEFAULT_MAX_LOG_ENTRIES, Some(budget), true)
+    }
+
+    fn build(
+        max_bytes: usize,
+        max_entries: usize,
+        on_bytes_delta: Option<BudgetDeltaCallback>,
+        immutable: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            immutable,
             state: Mutex::new(LogState {
                 next_seq: 1,
                 earliest_seq: 1,
@@ -435,6 +451,9 @@ impl TurnEventLog {
             + scope.session_id.as_ref().map_or(0, |s| s.len() + 24);
         let total_delta: isize = {
             let mut st = self.state.lock().unwrap();
+            if self.immutable && st.finished {
+                return;
+            }
             let before_bytes = st.used_bytes;
 
             for ev in prepared {
@@ -445,7 +464,7 @@ impl TurnEventLog {
                 let under_pressure = st.used_bytes.saturating_add(approx) > (st.max_bytes * 3) / 4
                     || st.entries.len() + 1 > (st.max_entries * 3) / 4;
 
-                if under_pressure {
+                if under_pressure && !self.immutable {
                     if let Some(last) = st.entries.back_mut() {
                         // Never coalesce across parent/subagent scopes (tool call or child session).
                         if last.envelope.scope_tool_call_id == scope.tool_call_id
@@ -482,6 +501,13 @@ impl TurnEventLog {
 
                 let seq = st.next_seq;
                 st.next_seq = st.next_seq.saturating_add(1);
+                if self.immutable && approx > MAX_EVENT_FRAME_BUDGET {
+                    // Escaping or backend metadata can exceed the frame budget even after slicing.
+                    st.entries.clear();
+                    st.used_bytes = 0;
+                    st.earliest_seq = st.next_seq;
+                    continue;
+                }
                 st.used_bytes = st.used_bytes.saturating_add(approx);
                 st.entries.push_back(LogEntry {
                     envelope: AgentTurnStreamEnvelope {
@@ -499,7 +525,7 @@ impl TurnEventLog {
                     let evict_idx = st
                         .entries
                         .iter()
-                        .position(|e| !is_critical_event(&e.envelope.event));
+                        .position(|e| self.immutable || !is_critical_event(&e.envelope.event));
                     let Some(idx) = evict_idx else {
                         break;
                     };
@@ -567,6 +593,21 @@ impl TurnEventLog {
             .map(|e| e.envelope.clone())
             .collect();
         (truncated, events, st.finished)
+    }
+
+    /// A managed log retains a contiguous suffix. Clone only one frame per reader;
+    /// an overtaken subscriber must reattach rather than silently skipping output.
+    pub(crate) async fn next_output(
+        &self,
+        after: u64,
+    ) -> Result<Option<AgentTurnStreamEnvelope>, ()> {
+        self.wait_for_update(after).await;
+        let st = self.state.lock().unwrap();
+        let offset = after
+            .saturating_add(1)
+            .checked_sub(st.earliest_seq)
+            .ok_or(())?;
+        Ok(st.entries.get(offset as usize).map(|e| e.envelope.clone()))
     }
 
     /// Waits until a new event arrives or the log is marked finished.
@@ -670,6 +711,43 @@ mod tests {
             output.extend(STANDARD.decode(data).unwrap());
         }
         assert_eq!(output, bytes);
+    }
+
+    #[tokio::test]
+    async fn managed_output_is_immutable_and_eviction_never_hides_a_gap() {
+        let log = TurnEventLog::managed(64 * 1024, Arc::new(|_| {}));
+        for _ in 0..52 {
+            log.push(AgentTurnStreamEvent::TextDelta {
+                text: "a".repeat(1024),
+            });
+        }
+        let last = log.latest_seq();
+        let before = log.next_output(last - 1).await.unwrap().unwrap();
+        log.push(AgentTurnStreamEvent::TextDelta { text: "b".into() });
+        assert_eq!(log.next_output(last - 1).await.unwrap(), Some(before));
+        assert_eq!(log.latest_seq(), last + 1);
+        for _ in 0..64 {
+            log.push(AgentTurnStreamEvent::Warning {
+                message: "x".repeat(2048),
+            });
+        }
+        let done = log.latest_seq();
+        log.mark_finished();
+        log.push(AgentTurnStreamEvent::Warning {
+            message: "late".into(),
+        });
+        let (last, first) = log.bounds();
+        assert_eq!(last, done);
+        let first = first.unwrap();
+        assert!(first > 1);
+        assert!(log.next_output(first - 2).await.is_err());
+        assert_eq!(
+            log.next_output(first - 1).await.unwrap().unwrap().seq,
+            first
+        );
+        assert!(log.next_output(last).await.unwrap().is_none());
+        log.clear();
+        assert!(log.next_output(last - 1).await.is_err());
     }
 
     #[test]

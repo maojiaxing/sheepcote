@@ -39,8 +39,20 @@ max_access = "workspace"
 
 `turn_start` 返回 `turn_id` 而非最终答案。用[支持流式通道的客户端](protocol.md)读取 `turn_attach` 返回的 `channel`，处理事件和审批请求。如果连接中断，重连后带上最后已处理的序号 `after_seq`，只请求后续事件。缓冲有上限，不能保证无限期重放。
 
+- 重连时收到 `events_truncated`（`seq=0`），表示部分历史已过期。提示用户并继续消费可用的尾部事件，不要把这个通知当作新的进度。
+- 若 `agent.turn_attach` 失败，可用相同的 `session_id` 和 `turn_id` 查询 `agent.turn_get`。`interrupted=true` 表示副作用是否发生尚不明确，应先核对文件或外部操作，不能自动重发 Prompt。
+
 ## 取消还是关闭？
 
 - 只想停止当前一轮：`agent.turn_cancel`，提供 `session_id` 和 `turn_id`。
 - 想继续同一会话：在上一轮结束后复用 `session_id` 调用 `agent.turn_start`。
 - 不再使用会话：`agent.session_close`，提供 `session_id`。需要恢复或分叉时，先检查后端能力，不要假设所有 ACP 后端都支持。
+
+## 受管执行的只读订阅（本机）
+
+[SC6 本机联调与验收记录](../tests/sc6/README.md)区分真实 Worker + 可控 ACP 回归和待执行的真实 Pi ACP 验收。
+
+仅当本机 framed 连接上的 `agent.exec.capabilities` 对目标 Profile 返回 `replay` 时，使用以下接口。两者都需要当前控制租约的 `scope`，允许多个读者；关闭通道只取消订阅。不要向通道发送取消或审批指令。
+
+- `agent.exec.watch`：用 `list_unsettled` 的 `snapshot_cursor` 或 `inspect_session` 的 `cursor` 作为 `after_cursor`，读取该所有者和域内后续控制事件。遇到 `cursor_gap` 重新取快照。终态和释放分别以 `turn_finished` 和 `execution_released` 为准。
+- `agent.exec.output_attach`：传 `start_id` 和最后已处理的 `after_seq`（从头读用 `"0"`）。数据帧沿用 `AgentTurnStreamEnvelope` 的字段，但 `seq` 与游标一样是十进制字符串。输出只保留有界的内存后缀；`truncated=true` 表示不能完整续读，仍可从 `earliest_seq` 读取剩余内容。无缓存时 `earliest_seq` 为 `last_seq + 1`。输出通道关闭不代表执行已结束或已释放。

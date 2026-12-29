@@ -86,6 +86,7 @@ impl Fixture {
                 sandbox: &sandbox,
                 draining: self.draining,
                 harness: None,
+                session: None,
             },
             &req,
             || self.now,
@@ -148,7 +149,7 @@ impl Fixture {
             .leases
             .get(&domain)
             .map(|lease| (lease, self.now));
-        let changed = transition(&tx, (OWNER, self.domain()), &id, lease, update)?;
+        let changed = transition(&tx, (OWNER, self.domain()), &id, lease, None, update)?;
         tx.commit()?;
         Ok(changed)
     }
@@ -305,6 +306,65 @@ fn v01_through_v08_real_transactions_fake_executor() {
             assert!(f.release(name));
         }
     }
+}
+
+#[test]
+fn watch_history_is_durable_bounded_and_domain_scoped() {
+    let mut f = Fixture::new();
+    let a = f.request("start_a")["result"].clone();
+    f.prompt("start_a");
+    assert!(f.finish("start_a"));
+    assert!(f.release("start_a"));
+    f.reopen(false);
+    f.acquire();
+    let key = (OWNER, f.domain());
+    {
+        let inner = f.store.inner.lock().unwrap();
+        let db = inner.db.as_ref().unwrap();
+        let events = streams::batch(db.begin_read().unwrap(), key, 0)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(events.last(), Some(ExecControlPayload::ExecutionReleased(e)) if json!(e.start_id) == a["operation_id"])
+        );
+        for other in [("other", key.1), (OWNER, "other")] {
+            assert!(streams::batch(db.begin_read().unwrap(), other, 0)
+                .unwrap()
+                .unwrap()
+                .is_empty());
+        }
+        let tx = db.begin_write().unwrap();
+        // Advance to the retention boundary without creating thousands of turns.
+        tx.open_table(CURSORS)
+            .unwrap()
+            .insert(key, streams::HISTORY)
+            .unwrap();
+        publish_event(&tx, key, events[0].clone()).unwrap();
+        tx.commit().unwrap();
+        let tx = db.begin_read().unwrap();
+        assert!(tx
+            .open_table(EVENTS)
+            .unwrap()
+            .get((key.0, key.1, 1))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            streams::batch(tx, key, streams::HISTORY).unwrap().unwrap(),
+            events[..1]
+        );
+    }
+    let gap = f.call(
+        "agent.exec.watch",
+        json!({"scope":f.scope,"after_cursor":"0"}),
+    );
+    assert_eq!(gap["error"]["data"]["details"]["reason"], "cursor_gap");
+    assert_eq!(gap["error"]["data"]["details"]["outcome"], "unknown");
+    let snapshot = f.call("agent.exec.list_unsettled", json!({"scope":f.scope}));
+    assert_eq!(
+        snapshot["result"]["snapshot_cursor"],
+        (streams::HISTORY + 1).to_string()
+    );
+    assert_eq!(f.request("get_a")["result"]["execution"]["released"], true);
 }
 
 #[test]
