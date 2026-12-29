@@ -3,6 +3,8 @@
 //! Stored in `<worker.state_dir>/worker_sessions.redb` (separate from Cloud's `state.redb`
 //! so standalone/local modes never contend on the same database lock).
 
+pub(crate) mod exec;
+
 use anyhow::{Context, Result};
 use redb::{Database, DatabaseError, ReadableTable, TableDefinition};
 use sheepcote_proto::methods::{AgentSessionRecord, AgentTurnState, ExecId};
@@ -30,6 +32,7 @@ struct LocalSessionStoreInner {
     db: Option<Database>,
     worker_store_id: Option<ExecId>,
     sessions: HashMap<String, AgentSessionRecord>,
+    control: exec::Control,
 }
 
 #[derive(Clone)]
@@ -80,6 +83,7 @@ impl LocalSessionStore {
                         db: None,
                         worker_store_id: None,
                         sessions: HashMap::new(),
+                        control: exec::Control::default(),
                     })),
                 });
             }
@@ -150,6 +154,7 @@ impl LocalSessionStore {
                     }
                 }
             }
+            exec::receipts::recover(&write_txn)?;
             write_txn.commit()?;
         }
 
@@ -158,6 +163,7 @@ impl LocalSessionStore {
                 db: Some(db),
                 worker_store_id: Some(worker_store_id),
                 sessions,
+                control: exec::Control::default(),
             })),
         })
     }

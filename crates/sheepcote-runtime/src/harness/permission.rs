@@ -176,6 +176,109 @@ fn is_hybrid_auto_read_kind(kind: Option<&str>) -> bool {
     )
 }
 
+/// Managed approvals never flow through attach frames or grant a persistent option.
+pub(super) struct ScopedPermissions {
+    execution: crate::local_sessions::exec::Execution,
+    sandbox: Arc<RwLock<WorkerLocalSandbox>>,
+    roots: Vec<std::path::PathBuf>,
+    access: AgentAccessLevel,
+    mode: ApprovalMode,
+    timeout: Duration,
+}
+
+impl ScopedPermissions {
+    pub(super) fn new(
+        execution: crate::local_sessions::exec::Execution,
+        sandbox: Arc<RwLock<WorkerLocalSandbox>>,
+        req: &super::TurnRequest,
+        mode: ApprovalMode,
+        timeout: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            execution,
+            sandbox,
+            roots: std::iter::once(req.cwd.clone())
+                .chain(req.extra_dirs.clone())
+                .collect(),
+            access: req.access,
+            mode,
+            timeout,
+        })
+    }
+
+    fn within_scope(&self, prompt: &PermissionPrompt) -> bool {
+        if self.access == AgentAccessLevel::ReadOnly && !is_readonly_kind(prompt.kind.as_deref()) {
+            return false;
+        }
+        let sandbox = self.sandbox.read().unwrap();
+        prompt.locations.iter().all(|loc| {
+            let path = self.roots[0].join(&loc.path);
+            path.to_str()
+                .and_then(|p| sandbox.validate_path(p, true).ok())
+                .is_some_and(|p| self.roots.iter().any(|root| p.starts_with(root)))
+        })
+    }
+}
+
+#[async_trait]
+impl PermissionBroker for ScopedPermissions {
+    async fn decide(
+        &self,
+        prompt: PermissionPrompt,
+        cancel: CancellationToken,
+    ) -> PermissionDecision {
+        let deny = || PermissionDecision::Cancelled {
+            decided_by: "worker".into(),
+            reason: "not authorized".into(),
+        };
+        let Some(option) = prompt
+            .options
+            .iter()
+            .find(|o| matches!(o.kind.as_str(), "allow_once" | "allow"))
+        else {
+            return deny();
+        };
+        if cancel.is_cancelled() || !self.within_scope(&prompt) {
+            return deny();
+        }
+        let auto = self.mode == ApprovalMode::Policy
+            || (self.mode == ApprovalMode::Hybrid
+                && !prompt.locations.is_empty()
+                && is_hybrid_auto_read_kind(prompt.kind.as_deref()));
+        if !auto {
+            // Agent-provided titles can contain complete commands, paths or secrets.
+            let summary = prompt
+                .kind
+                .as_deref()
+                .filter(|k| {
+                    matches!(
+                        *k,
+                        "read"
+                            | "search"
+                            | "edit"
+                            | "delete"
+                            | "move"
+                            | "execute"
+                            | "fetch"
+                            | "write"
+                    )
+                })
+                .unwrap_or("tool");
+            if !self.execution.ask(summary.to_owned(), self.timeout).await {
+                return deny();
+            }
+        }
+        if !self.within_scope(&prompt) || !self.execution.allow_tool().await {
+            return deny();
+        }
+        PermissionDecision::Selected {
+            option_id: option.option_id.clone(),
+            allowed: true,
+            decided_by: if auto { "policy" } else { "controller" }.into(),
+        }
+    }
+}
+
 /// Composite three-layer `PermissionBroker` used by `HarnessManager`.
 pub struct CompositePermissionBroker {
     sandbox: Arc<RwLock<WorkerLocalSandbox>>,

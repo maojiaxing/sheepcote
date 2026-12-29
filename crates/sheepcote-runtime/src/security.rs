@@ -4,7 +4,7 @@
 use sheepcote_proto::methods::PrincipalRecord;
 use sheepcote_proto::rpc::{ErrorKind, RpcError};
 
-fn pattern_list_matches(patterns: &[String], value: &str) -> bool {
+pub(crate) fn pattern_list_matches(patterns: &[String], value: &str) -> bool {
     for pat in patterns {
         if pat == "*" || pat == value {
             return true;

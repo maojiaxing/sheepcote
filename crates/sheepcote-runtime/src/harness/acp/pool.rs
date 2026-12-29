@@ -304,6 +304,10 @@ impl AcpPool {
             let mut st = self.inner.lock().await;
             st.active_conns.remove(&entry.session_id);
 
+            // The managed supervisor records the terminal result before it reaps its own tree.
+            if entry.conn.execution.get().is_some() {
+                return;
+            }
             if tainted
                 || entry.retiring
                 || entry.conn.is_closed()
@@ -338,9 +342,9 @@ impl AcpPool {
     }
 
     /// Removes an active tracking record when a newly spawned connection fails before creating a `PooledAcpEntry`.
-    pub async fn discard_active(&self, session_id: &str, conn: &Arc<AcpConn>) {
+    pub async fn discard_active(&self, session_id: &str, conn: &Arc<AcpConn>) -> bool {
         self.inner.lock().await.active_conns.remove(session_id);
-        conn.terminate_and_wait().await;
+        conn.terminate_and_wait().await
     }
 
     /// Returns `true` when the idle entry is still running detached background work and the

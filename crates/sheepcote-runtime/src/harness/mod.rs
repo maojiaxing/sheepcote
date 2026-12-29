@@ -11,6 +11,8 @@ pub mod event_log;
 pub mod manager;
 #[cfg(feature = "worker")]
 pub mod permission;
+#[cfg(feature = "worker")]
+pub(crate) mod workspace;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

@@ -117,16 +117,24 @@ async fn exec_v1_fails_closed_on_worker_and_cloud() {
         ("agent.exec.cancel", requests["cancel_a"]["params"].clone()),
     ] {
         let request = RpcRequest::new(RpcId::Number(42), method, params.clone());
-        for response in [
-            worker.dispatch(&ctx, request.clone()).await,
-            cloud.dispatch(&ctx, request).await,
+        for (response, kind, reason) in [
+            (
+                worker.dispatch(&ctx, request.clone()).await,
+                ErrorKind::Forbidden,
+                "access_denied",
+            ),
+            (
+                cloud.dispatch(&ctx, request).await,
+                ErrorKind::UnsupportedMode,
+                "unsupported",
+            ),
         ] {
             assert_eq!(response.id, Some(RpcId::Number(42)));
             assert!(response.result.is_none());
             let error = response.error.unwrap();
-            assert_eq!(error.kind(), ErrorKind::UnsupportedMode);
+            assert_eq!(error.kind(), kind);
             let details = error.data.unwrap().details.unwrap();
-            assert_eq!(details["reason"], "unsupported");
+            assert_eq!(details["reason"], reason);
             assert_eq!(details["outcome"], "unknown");
             for key in ["operation_id", "target_start_id"] {
                 assert_eq!(details.get(key), params.get(key));

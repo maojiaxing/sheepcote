@@ -1,0 +1,593 @@
+//! SC2 exercises real control and redb commits with a fake, barrier-driven executor.
+use super::*;
+use crate::local_sessions::{exec::Worker, LocalSessionStore};
+use crate::security::WorkerLocalSandbox;
+use sheepcote_core::config::{AgentProfileConfig, WorkerConfig};
+use sheepcote_core::ports::{CallContext, PrincipalRecord, TransportKind};
+use sheepcote_proto::{RpcId, RpcRequest};
+use std::collections::HashMap;
+use std::time::Duration;
+
+const OWNER: &str = "default";
+const MACHINE: &str = "test-worker";
+
+struct Fixture {
+    store: LocalSessionStore,
+    dir: tempfile::TempDir,
+    ctx: CallContext,
+    now: Instant,
+    scope: Value,
+    window: Value,
+    requests: Value,
+    pending: Vec<ExecStartParams>,
+    prompts: Vec<String>,
+    draining: bool,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../../../sheepcote-proto/tests/fixtures/turn_execution_v1_cases.json"
+        ))
+        .unwrap();
+        let mut f = Self {
+            store: LocalSessionStore::open_with_lock_policy(dir.path(), true).unwrap(),
+            dir,
+            ctx: CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 1),
+            now: Instant::now(),
+            scope: cases["requests"]["start_a"]["params"]["scope"].clone(),
+            window: Value::Null,
+            requests: cases["requests"].clone(),
+            pending: vec![],
+            prompts: vec![],
+            draining: false,
+        };
+        f.acquire();
+        let open = f.call("agent.exec.session_open", json!({
+            "scope": f.scope, "window_id": f.window, "operation_id": new_exec_id(),
+            "profile_id":"pi", "cwd":f.dir.path(), "access":"read_only", "extra_dirs":[], "mcp_servers":[]
+        }));
+        let binding = &open["result"]["value"]["binding"];
+        assert!(!binding.is_null(), "{open}");
+        for request in f.requests.as_object_mut().unwrap().values_mut() {
+            if request["params"].get("binding").is_some() {
+                request["params"]["binding"] = binding.clone();
+            }
+        }
+        f
+    }
+
+    fn domain(&self) -> &str {
+        self.scope["domain_id"].as_str().unwrap()
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let req = RpcRequest::new(RpcId::Number(1), method, params);
+        let config = WorkerConfig {
+            exec_domain_owners: [(self.domain().to_owned(), OWNER.to_owned())].into(),
+            agent_profiles: [(
+                "pi".into(),
+                AgentProfileConfig {
+                    preset: Some("pi".into()),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let sandbox = WorkerLocalSandbox::new(vec![self.dir.path().into()], vec![], vec![]);
+        let mut accepted = None;
+        match self.store.dispatch(
+            &Worker {
+                ctx: &self.ctx,
+                machine: MACHINE,
+                config: &config,
+                sandbox: &sandbox,
+                draining: self.draining,
+                harness: None,
+            },
+            &req,
+            || self.now,
+            |p| {
+                accepted = Some(p.clone());
+                Ok(())
+            },
+        ) {
+            Ok(result) => {
+                self.pending.extend(accepted);
+                json!({"result": result})
+            }
+            Err(error) => json!({"error": error}),
+        }
+    }
+
+    fn acquire(&mut self) {
+        self.scope["worker_store_id"] = json!(self.store.worker_store_id().unwrap());
+        self.scope["runtime_id"] = json!(new_exec_id());
+        let mut params = self.scope.clone();
+        params.as_object_mut().unwrap().remove("control_generation");
+        params["request_id"] = json!(new_exec_id());
+        let grant = self.call("agent.exec.control_acquire", params);
+        assert!(grant.get("error").is_none(), "{grant}");
+        self.scope["control_generation"] = grant["result"]["control_generation"].clone();
+        self.window = grant["result"]["window_id"].clone();
+    }
+
+    fn prepare(&self, name: &str) -> Value {
+        let mut req = self.requests[name].clone();
+        req["params"]["scope"] = self.scope.clone();
+        if req["params"].get("window_id").is_some() {
+            req["params"]["window_id"] = self.window.clone();
+        }
+        req
+    }
+
+    fn request(&mut self, name: &str) -> Value {
+        let req = self.prepare(name);
+        self.call(req["method"].as_str().unwrap(), req["params"].clone())
+    }
+
+    fn reopen(&mut self, rebuild: bool) {
+        let path = self.dir.path();
+        // Drop the last database handle before reopening the same store.
+        self.store = LocalSessionStore::open_with_lock_policy(path, false).unwrap();
+        if rebuild {
+            std::fs::remove_file(path.join("worker_sessions.redb")).unwrap();
+        }
+        self.store = LocalSessionStore::open_with_lock_policy(path, true).unwrap();
+    }
+
+    fn change(&self, name: &str, update: impl FnOnce(&mut ExecExecution)) -> Result<bool> {
+        let inner = self.store.inner.lock().unwrap();
+        let tx = inner.db.as_ref().unwrap().begin_write()?;
+        let domain: ExecId = parse(&self.scope["domain_id"])?;
+        let id = parse(&self.requests[name]["params"]["operation_id"])?;
+        let lease = inner
+            .control
+            .leases
+            .get(&domain)
+            .map(|lease| (lease, self.now));
+        let changed = transition(&tx, (OWNER, self.domain()), &id, lease, update)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    fn prompt(&mut self, name: &str) {
+        let id = &self.requests[name]["params"]["operation_id"];
+        let index = self
+            .pending
+            .iter()
+            .position(|p| json!(p.operation_id) == *id)
+            .unwrap();
+        let p = self.pending.remove(index);
+        if self
+            .change(name, |s| s.phase = ExecPhase::Invoking)
+            .unwrap()
+        {
+            let AgentPromptBlock::Text { text } = &p.prompt[0] else {
+                panic!()
+            };
+            self.prompts.push(text.clone());
+            assert!(self.change(name, |s| s.phase = ExecPhase::Running).unwrap());
+        }
+    }
+
+    fn finish(&self, name: &str) -> bool {
+        self.change(name, |s| {
+            s.phase = ExecPhase::Finished;
+            s.stop_reason = Some(if s.cancel_requested {
+                ExecStopReason::Cancelled
+            } else {
+                ExecStopReason::Completed
+            });
+            s.effects = ExecEffects::Confirmed;
+        })
+        .unwrap()
+    }
+
+    fn release(&self, name: &str) -> bool {
+        self.change(name, |s| s.released = true).unwrap()
+    }
+
+    fn claimed(&self) -> Option<String> {
+        let session = self.requests["start_a"]["params"]["binding"]["session_id"]
+            .as_str()
+            .unwrap();
+        let inner = self.store.inner.lock().unwrap();
+        let tx = inner.db.as_ref().unwrap().begin_read().unwrap();
+        tx.open_table(CLAIMS)
+            .unwrap()
+            .get(session)
+            .unwrap()
+            .map(|v| v.value().2.to_owned())
+    }
+}
+
+fn projection(expected: &Value, actual: &Value, turns: &mut HashMap<String, Value>) {
+    if let Some(map) = expected.as_object() {
+        for (k, v) in map {
+            let got = actual
+                .get(k)
+                .unwrap_or_else(|| panic!("missing {k} in {actual}"));
+            if k == "session_id" {
+                assert_eq!(got, &turns[v.as_str().unwrap()]);
+            } else if k == "turn_id" {
+                parse::<ExecId>(got).unwrap();
+                assert_eq!(
+                    turns
+                        .entry(v.as_str().unwrap().into())
+                        .or_insert_with(|| got.clone()),
+                    got
+                );
+            } else {
+                projection(v, got, turns);
+            }
+        }
+    } else {
+        assert_eq!(expected, actual);
+    }
+}
+
+#[test]
+fn v01_through_v08_real_transactions_fake_executor() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../../../sheepcote-proto/tests/fixtures/turn_execution_v1_cases.json"
+    ))
+    .unwrap();
+    for case in vectors["cases"].as_array().unwrap() {
+        let mut f = Fixture::new();
+        let requests: HashMap<_, _> = f
+            .requests
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|name| (name.clone(), f.prepare(name)))
+            .collect();
+        let sample = &vectors["requests"]["start_a"]["params"]["binding"];
+        let mut turns = HashMap::from([(
+            sample["session_id"].as_str().unwrap().to_owned(),
+            requests["start_a"]["params"]["binding"]["session_id"].clone(),
+        )]);
+        let mut b = "start_b";
+        for step in case["steps"].as_array().unwrap() {
+            if let Some(name) = step["request"].as_str() {
+                let req = &requests[name];
+                let actual = f.call(req["method"].as_str().unwrap(), req["params"].clone());
+                projection(&step["expect"], &actual, &mut turns);
+                if name == "retry_b" {
+                    b = "retry_b";
+                }
+                continue;
+            }
+            match step["harness"].as_str().unwrap() {
+                "prompt_a" => f.prompt("start_a"),
+                "prompt_b" => f.prompt(b),
+                "finish_a_hold_release" => assert!(f.finish("start_a")),
+                "release_a" => assert!(f.release("start_a")),
+                "replay_a_terminal" => {
+                    assert!(!f.finish("start_a"));
+                    assert!(!f.release("start_a"));
+                    assert_eq!(json!(f.claimed()), requests[b]["params"]["operation_id"]);
+                }
+                "replace_controller" => {
+                    f.now += Duration::from_secs(31);
+                    f.ctx.conn_id += 1;
+                    f.acquire();
+                }
+                "expire_window_keep_control" => {
+                    f.now += Duration::from_secs(10);
+                    let renewed = f.call(
+                        "agent.exec.control_renew",
+                        json!({"scope":f.scope, "request_id":new_exec_id()}),
+                    );
+                    assert!(renewed.get("result").is_some());
+                    f.now += Duration::from_secs(20);
+                }
+                "rebuild_worker_store" => f.reopen(true),
+                other => panic!("unknown barrier {other}"),
+            }
+        }
+        assert_eq!(
+            json!(f.prompts),
+            case["expected_prompt_texts"],
+            "{}",
+            case["id"]
+        );
+        assert!(f.pending.is_empty(), "unexpected additional admission");
+        if let Some(id) = f.claimed() {
+            let name = if requests[b]["params"]["operation_id"] == id {
+                b
+            } else {
+                "start_a"
+            };
+            assert!(f.finish(name));
+            assert!(f.release(name));
+        }
+    }
+}
+
+#[test]
+fn commit_failure_lost_response_and_restart_never_reinvoke() {
+    let mut f = Fixture::new();
+    ABORT_BEFORE_COMMIT.set(true);
+    let failure = f.request("cancel_a");
+    assert_eq!(
+        failure["error"]["data"]["details"]["reason"],
+        "storage_unavailable"
+    );
+    assert_eq!(
+        f.request("get_a")["error"]["data"]["details"]["reason"],
+        "not_found"
+    );
+    let accepted = f.request("start_a");
+    assert_eq!(f.request("start_a"), accepted);
+    assert_eq!(f.pending.len(), 1);
+    assert!(f
+        .change("start_a", |s| s.phase = ExecPhase::Invoking)
+        .unwrap());
+    f.reopen(false);
+    f.acquire();
+    let recovered = f.request("get_a");
+    let state = &recovered["result"]["execution"];
+    assert_eq!(state["phase"], "unknown");
+    assert_eq!(state["effects"], "unknown");
+    let snapshot = f.call(
+        "agent.exec.inspect_session",
+        json!({"scope":f.scope,"binding":state["binding"]}),
+    );
+    assert_eq!(snapshot["result"]["healthy"], false);
+    assert_eq!(snapshot["result"]["active_start_id"], state["start_id"]);
+    assert_eq!(state["released"], false);
+    assert_eq!(
+        f.request("start_b")["error"]["data"]["details"]["reason"],
+        "session_busy"
+    );
+    assert_eq!(
+        f.request("start_a")["error"]["data"]["details"]["reason"],
+        "operation_conflict"
+    );
+    assert_eq!(
+        f.request("cancel_a")["result"]["value"]["disposition"],
+        "requested"
+    );
+    assert!(!f
+        .change("start_a", |s| s.phase = ExecPhase::Invoking)
+        .unwrap());
+}
+
+#[test]
+fn draining_replays_open_and_persists_new_refusals() {
+    let mut f = Fixture::new();
+    let mut open = json!({"scope": f.scope, "window_id": f.window, "operation_id": new_exec_id(),
+        "profile_id":"pi", "cwd":f.dir.path(), "access":"read_only", "extra_dirs":[], "mcp_servers":[]});
+    let result = f.call("agent.exec.session_open", open.clone());
+    assert_eq!(result["result"]["status"], "committed");
+    f.draining = true;
+    assert_eq!(f.call("agent.exec.session_open", open.clone()), result);
+    open["operation_id"] = json!(new_exec_id());
+    let denied = f.call("agent.exec.session_open", open.clone());
+    assert_eq!(denied["error"]["data"]["details"]["reason"], "capacity");
+    f.draining = false;
+    assert_eq!(f.call("agent.exec.session_open", open), denied);
+}
+
+#[test]
+fn snapshot_holds_terminal_claim_until_release_and_follows_new_owner() {
+    let mut f = Fixture::new();
+    let a = f.request("start_a")["result"].clone();
+    let query = json!({"scope":f.scope, "binding":a["value"]["binding"]});
+    let mut close = query.clone();
+    close["window_id"] = f.window.clone();
+    close["operation_id"] = json!(new_exec_id());
+    f.prompt("start_a");
+    assert!(f.finish("start_a"));
+    let held = f.call("agent.exec.inspect_session", query.clone());
+    assert_eq!(held["result"]["active_start_id"], a["operation_id"]);
+    assert_eq!(held["result"]["execution"]["phase"], "finished");
+    assert_eq!(held["result"]["cursor"], "4");
+    let busy = f.call("agent.exec.session_close", close.clone());
+    assert_eq!(busy["error"]["data"]["details"]["reason"], "session_busy");
+    assert!(f.release("start_a"));
+    assert_eq!(f.call("agent.exec.session_close", close), busy);
+    let released = f.call("agent.exec.inspect_session", query.clone());
+    assert!(released["result"].get("active_start_id").is_none());
+    assert_eq!(released["result"]["execution"]["released"], true);
+    assert_eq!(released["result"]["cursor"], "5");
+    let b = f.request("start_b")["result"].clone();
+    assert!(!f.release("start_a"));
+    let current = f.call("agent.exec.inspect_session", query);
+    assert_eq!(current["result"]["active_start_id"], b["operation_id"]);
+    assert_eq!(
+        current["result"]["execution"]["turn_id"],
+        b["value"]["turn_id"]
+    );
+    assert!(f.finish("start_b"));
+    assert!(f.release("start_b"));
+}
+
+#[test]
+fn unsettled_pages_keep_the_original_snapshot_across_ack_and_new_start() {
+    let mut f = Fixture::new();
+    let mut cancel = f.prepare("cancel_a")["params"].clone();
+    for i in 0..33 {
+        // The ack target must be on page two, not an item the caller already saw.
+        cancel["operation_id"] = if i == 32 {
+            json!("ffffffff-ffff-4fff-bfff-ffffffffffff")
+        } else {
+            json!(new_exec_id())
+        };
+        cancel["target_start_id"] = json!(new_exec_id());
+        assert!(f
+            .call("agent.exec.cancel", cancel.clone())
+            .get("result")
+            .is_some());
+    }
+    let query = json!({"scope":f.scope});
+    let first = f.call("agent.exec.list_unsettled", query.clone());
+    let page = &first["result"];
+    assert_eq!(page["items"].as_array().unwrap().len(), 64);
+    assert_eq!(page["snapshot_cursor"], "0");
+    let next = json!({"scope":f.scope, "page_token":page["next_page_token"]});
+    let bad = f.call(
+        "agent.exec.list_unsettled",
+        json!({"scope":f.scope,"page_token":"invalid"}),
+    );
+    assert_eq!(bad["error"]["data"]["details"]["reason"], "cursor_gap");
+    let a = f.request("start_a")["result"].clone();
+    let ack = json!({"scope":f.scope,"operation_id":new_exec_id(),"window_id":f.window,"target_operation_id":cancel["operation_id"]});
+    assert!(f.call("agent.exec.ack", ack).get("result").is_some());
+    let second = f.call("agent.exec.list_unsettled", next.clone());
+    let tail = &second["result"];
+    assert_eq!(tail["snapshot_cursor"], "0");
+    assert!(tail.get("next_page_token").is_none());
+    let mut items = page["items"].as_array().unwrap().clone();
+    items.extend_from_slice(tail["items"].as_array().unwrap());
+    assert_eq!(items.len(), 67);
+    assert!(items
+        .windows(2)
+        .all(|pair| pair[0]["operation_id"].as_str() < pair[1]["operation_id"].as_str()));
+    assert!(items
+        .iter()
+        .any(|i| i["operation_id"] == cancel["operation_id"]));
+    assert!(!items.iter().any(|i| i["operation_id"] == a["operation_id"]));
+    let stale = f.call("agent.exec.list_unsettled", next);
+    assert_eq!(stale["error"]["data"]["details"]["reason"], "cursor_gap");
+    let new_page = f.call("agent.exec.list_unsettled", query);
+    assert_eq!(new_page["result"]["snapshot_cursor"], "1");
+    let token = &new_page["result"]["next_page_token"];
+    assert!(token.is_string());
+    f.now += Duration::from_secs(10);
+    let renew = f.call(
+        "agent.exec.control_renew",
+        json!({"scope":f.scope, "request_id":new_exec_id()}),
+    );
+    assert!(renew.get("result").is_some());
+    f.now += Duration::from_secs(20);
+    f.store.sweep_exec_leases(f.now);
+    let expired = f.call(
+        "agent.exec.list_unsettled",
+        json!({"scope":f.scope,"page_token":token}),
+    );
+    assert_eq!(expired["error"]["data"]["details"]["reason"], "cursor_gap");
+    assert!(f.finish("start_a"));
+    assert!(f.release("start_a"));
+}
+
+#[tokio::test]
+async fn unknown_tree_keeps_workspace_and_capacity_across_restart_and_reload() {
+    use crate::harness::manager::HarnessManager;
+    use std::sync::{Arc, RwLock};
+    let mut f = Fixture::new();
+    let cfg = WorkerConfig {
+        max_concurrent_agent_turns: 1,
+        ..Default::default()
+    };
+    let sandbox = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+        vec![f.dir.path().into()],
+        vec![],
+        vec![],
+    )));
+    let manager = HarnessManager::new(MACHINE.into(), &cfg, sandbox.clone());
+    let open = f.call("agent.exec.session_open", json!({
+        "scope": f.scope, "window_id": f.window, "operation_id": new_exec_id(),
+        "profile_id":"pi", "cwd":f.dir.path(), "access":"workspace", "extra_dirs":[], "mcp_servers":[]
+    }));
+    let mut start = f.prepare("start_a")["params"].clone();
+    start["access"] = json!("workspace");
+    start["binding"] = open["result"]["value"]["binding"].clone();
+    let accepted = f.call("agent.exec.start", start);
+    let turn = parse(&accepted["result"]["value"]["turn_id"]).unwrap();
+    let run = Execution::new(f.store.clone(), OWNER, &f.pending[0], turn);
+    let scope = WriteScope::resolve(f.dir.path(), &[]).unwrap();
+    let reservation = manager
+        .reserve_execution(Some(scope.clone()), false)
+        .unwrap();
+    f.store.inner.lock().unwrap().control.active.insert(
+        run.key.clone(),
+        Active::new(reservation, run.cancel.clone()),
+    );
+    assert!(run.enter(true).await);
+    run.running(false).await.unwrap();
+    assert!(!run.ask("edit".into(), Duration::from_millis(30)).await);
+    assert_eq!(
+        f.request("get_a")["result"]["execution"]["phase"],
+        "running"
+    );
+    assert!(run
+        .finish(ExecStopReason::Completed, None, 1, true)
+        .await
+        .unwrap());
+    run.settle(false).await.unwrap();
+    let state = &f.request("get_a")["result"]["execution"];
+    assert_eq!(state["phase"], "unknown");
+    assert_eq!(state["released"], false);
+    manager.update_config(&cfg);
+    assert!(matches!(
+        manager.reserve_execution(None, false),
+        Err(Reason::Capacity)
+    ));
+    assert!(matches!(
+        manager.reserve_execution(Some(scope.clone()), false),
+        Err(Reason::WorkspaceBusy)
+    ));
+    drop(run);
+    f.reopen(false);
+    let manager = HarnessManager::new(MACHINE.into(), &cfg, sandbox);
+    f.store.restore_reservations(&manager).unwrap();
+    assert!(matches!(
+        manager.reserve_execution(None, false),
+        Err(Reason::Capacity)
+    ));
+    assert!(matches!(
+        manager.reserve_execution(Some(scope), false),
+        Err(Reason::WorkspaceBusy)
+    ));
+}
+
+#[test]
+fn cancellation_precedes_prompt_and_ack_waits_for_release() {
+    let mut f = Fixture::new();
+    let accepted = f.request("start_a");
+    let mut bad = f.prepare("cancel_a")["params"].clone();
+    bad["operation_id"] = json!(new_exec_id());
+    bad["binding"] = accepted["result"]["value"]["binding"].clone();
+    bad["binding"]["binding_generation"] = json!("99");
+    assert_eq!(
+        f.call("agent.exec.cancel", bad)["error"]["data"]["details"]["reason"],
+        "binding_conflict"
+    );
+    assert_eq!(
+        f.request("get_a")["result"]["execution"]["cancel_requested"],
+        false
+    );
+    assert_eq!(
+        f.request("cancel_a")["result"]["value"]["disposition"],
+        "requested"
+    );
+    f.prompt("start_a");
+    assert!(f.prompts.is_empty());
+    assert!(f.finish("start_a"));
+    let mut ack = json!({"scope":f.scope,"operation_id":new_exec_id(),"window_id":f.window,"target_operation_id":accepted["result"]["operation_id"]});
+    assert_eq!(
+        f.call("agent.exec.ack", ack.clone())["error"]["data"]["details"]["reason"],
+        "execution_unknown"
+    );
+    assert!(f.release("start_a"));
+    ack["operation_id"] = json!(new_exec_id());
+    assert_eq!(
+        f.call("agent.exec.ack", ack)["result"]["value"]["acknowledged"],
+        true
+    );
+    assert_eq!(f.request("start_a"), accepted);
+    f.now += Duration::from_secs(31);
+    f.acquire();
+    assert_eq!(
+        f.request("get_a")["error"]["data"]["details"]["reason"],
+        "receipt_retired"
+    );
+    assert_eq!(
+        f.request("start_a")["error"]["data"]["details"]["reason"],
+        "receipt_retired"
+    );
+}

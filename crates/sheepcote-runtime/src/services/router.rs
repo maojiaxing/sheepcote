@@ -21,7 +21,7 @@ use crate::harness::{
 #[cfg(feature = "worker")]
 use crate::holder::{HolderClient, HolderEnsurer};
 #[cfg(feature = "worker")]
-use crate::local_sessions::LocalSessionStore;
+use crate::local_sessions::{exec, LocalSessionStore};
 use crate::runtime_record::{verify_record_matches_os, ServiceRuntimeRecord};
 #[cfg(feature = "cloud")]
 use crate::security::CloudPolicyEngine;
@@ -3428,6 +3428,7 @@ impl WorkerRuntime {
         let local_sessions =
             LocalSessionStore::open_with_lock_policy(&cfg.state_dir, strict_session_db_lock)?;
         harness.set_local_sessions(&local_sessions);
+        local_sessions.restore_reservations(&harness)?;
         let audit = AuditLogger::spawn(&cfg.state_dir, "worker");
         let (local_event_tx, _) = tokio::sync::broadcast::channel(512);
         let epoch_id = format!("wep_{}", ulid::Ulid::new());
@@ -3924,6 +3925,7 @@ impl WorkerRuntime {
     /// Hot-reloads Worker sandbox & terminal/staging quotas.
     pub fn apply_reloaded_config(&self, new_cfg: WorkerConfig) -> Result<Vec<String>> {
         new_cfg.validate()?;
+        let mut config = self.config.write().unwrap();
         *self.sandbox.write().unwrap() = WorkerLocalSandbox::new(
             new_cfg.machine_allowed_roots.clone(),
             new_cfg.allowed_exec_prefixes.clone(),
@@ -3941,7 +3943,9 @@ impl WorkerRuntime {
             new_cfg.max_terminals_per_node,
         );
         self.harness.update_config(&new_cfg);
-        *self.config.write().unwrap() = new_cfg;
+        self.local_sessions
+            .revoke_changed_domains(&config.exec_domain_owners, &new_cfg.exec_domain_owners);
+        *config = new_cfg;
         Ok(vec![
             "worker.machine_allowed_roots".into(),
             "worker.allowed_exec_prefixes".into(),
@@ -3951,6 +3955,7 @@ impl WorkerRuntime {
             "worker.vt_kitty_image_storage_bytes".into(),
             "worker.max_terminals_per_node".into(),
             "worker.agent_profiles".into(),
+            "worker.exec_domain_owners".into(),
         ])
     }
 
@@ -4105,7 +4110,8 @@ impl WorkerRuntime {
                 "invalid discovery parameters",
             );
         };
-        if crate::security::check_machine_allowed(&ctx.principal, &p.machine_id).is_err()
+        if !exec::authorized(ctx, &req.method)
+            || crate::security::check_machine_allowed(&ctx.principal, &p.machine_id).is_err()
             || crate::security::check_agent_profile_allowed(&ctx.principal, &p.profile_id).is_err()
         {
             return exec_rejected(req, ExecErrorReason::AccessDenied, "target not authorized");
@@ -4120,15 +4126,77 @@ impl WorkerRuntime {
                 "no durable Worker store",
             );
         };
+        let config = self.config.read().unwrap();
+        let mut features = Vec::new();
+        if exec::control_channel(ctx)
+            && [
+                "agent.exec.control_acquire",
+                "agent.exec.control_renew",
+                "agent.exec.control_release",
+            ]
+            .iter()
+            .all(|m| exec::authorized(ctx, m))
+            && ctx
+                .principal
+                .owner_user_id
+                .as_ref()
+                .is_some_and(|id| config.exec_domain_owners.values().any(|owner| owner == id))
+        {
+            features.push(ExecFeature::Control);
+            if let Some(profile) = config.agent_profiles.get(&p.profile_id) {
+                let read = HarnessManager::managed_access(profile, AgentAccessLevel::ReadOnly);
+                let write = HarnessManager::managed_access(profile, AgentAccessLevel::Workspace);
+                if (read || write)
+                    && [
+                        "agent.exec.start",
+                        "agent.exec.cancel",
+                        "agent.exec.session_open",
+                        "agent.exec.session_close",
+                        "agent.exec.inspect_session",
+                        "agent.exec.get_operation",
+                        "agent.exec.ack",
+                        "agent.exec.list_unsettled",
+                    ]
+                    .iter()
+                    .all(|method| exec::authorized(ctx, method))
+                    && HarnessManager::managed_launcher(
+                        profile,
+                        &self
+                            .sandbox
+                            .read()
+                            .unwrap()
+                            .build_child_env(Some(&profile.env)),
+                    )
+                    .is_some()
+                {
+                    // SC5 replay is not available yet. Never advertise the complete v1 set.
+                    features.extend([
+                        ExecFeature::DurableReceipts,
+                        ExecFeature::CancelByStart,
+                        ExecFeature::ReleaseEvidence,
+                        ExecFeature::ManagedSession,
+                    ]);
+                    if read {
+                        features.push(ExecFeature::EnforcedReadOnly);
+                    }
+                    if write {
+                        features.push(ExecFeature::WorkspaceExclusion);
+                    }
+                    if exec::authorized(ctx, "agent.exec.permission_reply") {
+                        features.push(ExecFeature::ScopedApproval);
+                    }
+                }
+            }
+        }
         ok_json(
             req.id,
             ExecCapabilitiesResult {
                 protocol: ExecProtocol::TurnExecutionV1,
                 machine_id: self.machine_id.clone(),
                 worker_store_id,
-                features: vec![],
-                lease_ms: 30_000,
-                window_ms: 30_000,
+                features,
+                lease_ms: exec::LEASE_MS,
+                window_ms: exec::LEASE_MS,
             },
         )
     }
@@ -4168,6 +4236,36 @@ impl WorkerRuntime {
         }
         let trace_id = req.extract_meta().ok().flatten().and_then(|m| m.trace_id);
         let method = req.method.clone();
+
+        // Internal _worker_* calls and framed attaches must not bypass managed control either.
+        if method.starts_with("agent.") && !method.starts_with("agent.exec.") {
+            for field in [
+                "session_id",
+                "parent_session_id",
+                "from_session_id",
+                "new_session_id",
+                "child_session_id",
+                "native_session_id",
+                "from_native_session_id",
+            ] {
+                if let Some(id) = req.params[field].as_str() {
+                    let managed = if field.ends_with("native_session_id") {
+                        self.local_sessions.managed_native(id)
+                    } else {
+                        self.local_sessions.managed_session(id.trim())
+                    };
+                    if managed.unwrap_or(true) {
+                        return RpcResponse::err(
+                            Some(req.id),
+                            RpcError::from_kind(
+                                ErrorKind::Forbidden,
+                                "managed session requires agent.exec control",
+                            ),
+                        );
+                    }
+                }
+            }
+        }
 
         // Reject new tasks while Worker is draining (§7.2); allow existing approvals, cancellations, IO, and system.*
         if self.is_draining()
@@ -4534,6 +4632,46 @@ impl WorkerRuntime {
 
             "agent.exec.capabilities" if ctx.transport_kind == TransportKind::Local => {
                 self.exec_capabilities(ctx, req)
+            }
+            m if m.starts_with("agent.exec.") && exec::control_channel(ctx) => {
+                let control = self.control.clone();
+                let store = self.local_sessions.clone();
+                let harness = self.harness.clone();
+                let sandbox = self.sandbox.clone();
+                let config = self.config.clone();
+                let machine = self.machine_id.clone();
+                let ctx = ctx.clone();
+                let id = req.id.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let cfg = config.read().unwrap();
+                    let sandbox = sandbox.read().unwrap();
+                    store.exec(
+                        &exec::Worker {
+                            ctx: &ctx,
+                            machine: &machine,
+                            config: &cfg,
+                            sandbox: &sandbox,
+                            draining: control.draining.load(AtomicOrdering::Acquire),
+                            harness: Some(&harness),
+                        },
+                        &req,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(value)) => RpcResponse::ok(id, value),
+                    Ok(Err(error)) => RpcResponse::err(Some(id), error),
+                    Err(_) => RpcResponse::err(
+                        Some(id),
+                        ExecErrorDetails {
+                            reason: ExecErrorReason::StorageUnavailable,
+                            outcome: ExecOutcome::Unknown,
+                            operation_id: None,
+                            target_start_id: None,
+                        }
+                        .into_rpc_error("execution store unavailable"),
+                    ),
+                }
             }
             m if m.starts_with("agent.exec.") => exec_unsupported(req),
             // ---- Standard Local Agent Facade (`agent.*` for offline / embedded ewe mode) ----

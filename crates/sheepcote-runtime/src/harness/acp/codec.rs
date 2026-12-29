@@ -2,17 +2,35 @@
 //! non-blocking request/notification demuxing, bounded redacted stderr ring buffer,
 //! and cross-platform process-group / Job Object tree termination.
 
+use crate::harness::workspace::WorkspaceClaim;
 use crate::harness::HarnessError;
+use crate::local_sessions::exec::Execution;
+use futures::future::{FutureExt, Shared};
+#[cfg(unix)]
+use nix::{
+    errno::Errno,
+    libc,
+    sys::signal::{killpg, Signal},
+    unistd::Pid,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
+
+/// Unix sets the group before exec. Windows attaches the Job *after* spawn, so
+/// a launcher may already have started children outside it. Gate managed starts on this.
+pub(crate) const MANAGED_TREE_SUPPORTED: bool = cfg!(unix);
+
+const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const EXIT_POLL: Duration = Duration::from_millis(10);
 
 /// Bounded stderr diagnostic ring buffer capacity (32 KiB).
 const STDERR_RING_CAP: usize = 32 * 1024;
@@ -97,9 +115,11 @@ pub struct AcpConn {
     closed: Arc<AtomicBool>,
     child_pid: Option<u32>,
     #[cfg(windows)]
-    #[allow(dead_code)]
     job_handle: Option<WindowsJobGuard>,
-    child: Arc<tokio::sync::Mutex<Option<Child>>>,
+    child: Arc<Mutex<Option<Child>>>,
+    termination: OnceLock<Shared<oneshot::Receiver<bool>>>,
+    pub(super) execution: OnceLock<Execution>,
+    pub(super) legacy_claim: OnceLock<WorkspaceClaim>,
 }
 
 #[cfg(windows)]
@@ -347,7 +367,10 @@ impl AcpConn {
             child_pid,
             #[cfg(windows)]
             job_handle,
-            child: Arc::new(tokio::sync::Mutex::new(Some(child))),
+            child: Arc::new(Mutex::new(Some(child))),
+            termination: OnceLock::new(),
+            execution: OnceLock::new(),
+            legacy_claim: OnceLock::new(),
         }))
     }
 
@@ -389,6 +412,11 @@ impl AcpConn {
         if self.is_closed() {
             return Err((-32099, "ACP connection already closed".to_string()));
         }
+        if let Some(run) = self.execution.get() {
+            if !run.enter(method == "session/prompt").await || run.cancel.is_cancelled() {
+                return Err((-32800, "execution no longer authorized".into()));
+            }
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -403,6 +431,13 @@ impl AcpConn {
         if self.write_tx.send(encoded).await.is_err() {
             self.pending.lock().unwrap().remove(&id);
             return Err((-32099, "failed writing to ACP process stdin".to_string()));
+        }
+        if method == "session/prompt" {
+            if let Some(run) = self.execution.get() {
+                run.running(false)
+                    .await
+                    .map_err(|_| (-32099, "execution store unavailable".into()))?;
+            }
         }
         Ok(rx)
     }
@@ -435,62 +470,114 @@ impl AcpConn {
         })
     }
 
-    /// Terminates the ACP process tree cleanly:
-    /// - Unix: `SIGTERM` to `-pgid`, wait up to 2s, then `SIGKILL` to `-pgid`, and `wait()` to reap.
-    /// - Windows: `child.kill()` + dropping Job Object kills entire tree.
-    pub async fn terminate_and_wait(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.clear_handlers();
+    /// True only after reaping the leader and observing an empty managed group.
+    /// Unix allows up to 2s for TERM, then 2s for wait + group disappearance after KILL.
+    /// All callers share one result, even if the first waiter is cancelled.
+    pub async fn terminate_and_wait(&self) -> bool {
+        let result = self.termination.get_or_init(|| {
+            self.closed.store(true, Ordering::Release);
+            self.clear_handlers();
+            #[cfg(not(unix))]
+            self.force_kill_process_group_sync();
 
-        let mut child_guard = self.child.lock().await;
-        let Some(mut child) = child_guard.take() else {
-            return;
-        };
-
-        #[cfg(unix)]
-        {
-            if let Some(pid) = child.id() {
-                let pgid = nix::unistd::Pid::from_raw(-(pid as i32));
-                let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGTERM);
-                match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
-                    Ok(_) => {
-                        // Even after the direct child exits, straggler grandchildren in `-pgid`
-                        // (e.g. processes ignoring SIGTERM or mid-exit) may still be alive; give
-                        // them a brief moment and SIGKILL any remaining members of `-pgid`.
-                        for _ in 0..10 {
-                            if nix::sys::signal::kill(pgid, None).is_err() {
-                                return;
-                            }
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                        let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGKILL);
-                        return;
-                    }
-                    Err(_) => {
-                        let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGKILL);
+            let child = Arc::clone(&self.child);
+            let claim = self.legacy_claim.get().cloned();
+            let (tx, rx) = oneshot::channel();
+            tokio::spawn(async move {
+                let exited = terminate_child(child).await;
+                if !exited && MANAGED_TREE_SUPPORTED {
+                    if let Some(claim) = claim {
+                        claim.quarantine();
                     }
                 }
-            }
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        }
-
-        #[cfg(not(unix))]
-        {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        }
+                let _ = tx.send(exited);
+            });
+            rx.shared()
+        });
+        result.clone().await.unwrap_or(false)
     }
 
     /// Best-effort synchronous process-group kill used from Drop / shutdown paths.
     pub fn force_kill_process_group_sync(&self) {
         self.closed.store(true, Ordering::Release);
         #[cfg(unix)]
-        if let Some(pid) = self.child_pid {
-            let pgid = nix::unistd::Pid::from_raw(-(pid as i32));
-            let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGKILL);
+        let _ = signal_group(&self.child, Signal::SIGKILL);
+        #[cfg(windows)]
+        if let Some(job) = &self.job_handle {
+            unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job.0, 1) };
+        }
+        #[cfg(not(unix))]
+        if let Some(child) = self.child.lock().unwrap().as_mut() {
+            let _ = child.start_kill();
         }
     }
+}
+
+#[cfg(unix)]
+fn leader_exited(pid: Pid) -> nix::Result<bool> {
+    // WNOWAIT leaves even an exited leader unreaped, pinning its PID through the last signal.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        Errno::result(libc::waitid(
+            libc::P_PID,
+            pid.as_raw() as libc::id_t,
+            &mut info,
+            libc::WNOHANG | libc::WEXITED | libc::WNOWAIT,
+        ))?;
+        Ok(info.si_pid() == pid.as_raw())
+    }
+}
+
+#[cfg(unix)]
+fn signal_group(slot: &Mutex<Option<Child>>, signal: Signal) -> Option<Pid> {
+    // Keep the guard through killpg: the reaper must invalidate this slot before wait().
+    let child = slot.lock().unwrap();
+    let pid = i32::try_from(child.as_ref()?.id()?).ok()?;
+    if pid <= 1 {
+        return None;
+    }
+    let pgid = Pid::from_raw(pid);
+    leader_exited(pgid).ok()?;
+    let _ = killpg(pgid, signal);
+    Some(pgid)
+}
+
+async fn terminate_child(slot: Arc<Mutex<Option<Child>>>) -> bool {
+    #[cfg(unix)]
+    let group = {
+        if let Some(pgid) = signal_group(&slot, Signal::SIGTERM) {
+            let _ = tokio::time::timeout(EXIT_TIMEOUT, async {
+                while matches!(leader_exited(pgid), Ok(false)) {
+                    tokio::time::sleep(EXIT_POLL).await;
+                }
+            })
+            .await;
+        }
+        // A launcher can exit before a TERM-resistant descendant. Never signal after wait().
+        signal_group(&slot, Signal::SIGKILL)
+    };
+
+    let Some(mut child) = slot.lock().unwrap().take() else {
+        return false;
+    };
+    tokio::time::timeout(EXIT_TIMEOUT, async {
+        if child.wait().await.is_err() || !MANAGED_TREE_SUPPORTED {
+            return false;
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = group {
+            loop {
+                match killpg(pgid, None) {
+                    Err(Errno::ESRCH) => return true,
+                    Ok(()) => tokio::time::sleep(EXIT_POLL).await,
+                    Err(_) => return false,
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[cfg(windows)]
@@ -525,4 +612,94 @@ fn attach_windows_kill_on_close_job(child: &Child) -> Option<WindowsJobGuard> {
         }
         Some(WindowsJobGuard(job))
     }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn spawn_reader() -> Arc<AcpConn> {
+        AcpConn::spawn(
+            "/bin/sh",
+            &["-c".into(), "read line".into()],
+            Path::new("/"),
+            &BTreeMap::new(),
+            vec![],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_and_sync_shutdown_share_one_reap() {
+        let conn = spawn_reader();
+        let pid = Pid::from_raw(conn.child_pid().unwrap() as i32);
+        let mut first = Box::pin(conn.terminate_and_wait());
+        assert!(futures::poll!(&mut first).is_pending());
+        drop(first);
+        conn.force_kill_process_group_sync();
+
+        let results = tokio::join!(conn.terminate_and_wait(), conn.terminate_and_wait());
+        assert_eq!(results, (true, true));
+        assert_eq!(leader_exited(pid), Err(Errno::ECHILD));
+        assert_eq!(killpg(pid, None), Err(Errno::ESRCH));
+        assert!(signal_group(&conn.child, Signal::SIGKILL).is_none());
+        assert!(conn.terminate_and_wait().await);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exited_launcher_is_not_evidence_while_group_still_exists() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let conn = spawn_reader();
+        let group = Pid::from_raw(conn.child_pid().unwrap() as i32);
+        // Own the other group member so the test, not PID 1, controls when it is reaped.
+        let mut member = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; echo ready; read line"])
+            .process_group(group.as_raw())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(EXIT_TIMEOUT, async {
+            assert_eq!(
+                member.stdout.as_mut().unwrap().read_u8().await.unwrap(),
+                b'r'
+            );
+            conn.notify("exit", Value::Null).await.unwrap();
+            while !leader_exited(group).unwrap() {
+                tokio::time::sleep(EXIT_POLL).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Even a zombie keeps the group observable on Linux. The deadline must fail closed.
+        let results = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(conn.terminate_and_wait(), conn.terminate_and_wait())
+        })
+        .await
+        .unwrap();
+        assert_eq!(results, (false, false));
+        let status = member.try_wait().unwrap().expect("member was not killed");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert_eq!(killpg(group, None), Err(Errno::ESRCH));
+        assert!(!conn.terminate_and_wait().await);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn post_spawn_job_cannot_prove_tree_exit() {
+    let conn = AcpConn::spawn(
+        &std::env::var("COMSPEC").unwrap(),
+        &["/d".into(), "/c".into(), "exit".into()],
+        Path::new("."),
+        &BTreeMap::new(),
+        vec![],
+    )
+    .unwrap();
+    assert!(!conn.terminate_and_wait().await);
+    assert!(!conn.terminate_and_wait().await);
 }

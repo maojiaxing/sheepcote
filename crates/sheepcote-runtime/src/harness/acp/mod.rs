@@ -3,6 +3,7 @@
 //! runtime model/effort/mode switching, attachment routing, and graceful `session/cancel`.
 
 pub mod codec;
+mod managed;
 pub mod mapper;
 pub mod model_catalog;
 pub mod pool;
@@ -52,7 +53,10 @@ struct ProbeCache {
 }
 
 /// First-class ACP v1/v2 `Harness` implementation.
+#[derive(Clone)]
 pub struct AcpHarness {
+    managed: Option<Arc<managed::Managed>>,
+    legacy_claim: Option<crate::harness::workspace::WorkspaceClaim>,
     profile_id: String,
     profile: AgentProfileConfig,
     pool: AcpPool,
@@ -74,6 +78,8 @@ impl AcpHarness {
             .unwrap_or(default_idle_timeout_s)
             .max(1);
         Self {
+            managed: None,
+            legacy_claim: None,
             profile_id,
             profile,
             pool: AcpPool::new(Duration::from_secs(idle_s)),
@@ -137,13 +143,24 @@ impl AcpHarness {
         let client = json!({"name": "sheepcote", "version": env!("CARGO_PKG_VERSION")});
         let mut requested = 2;
         loop {
-            let conn = AcpConn::spawn(
-                &command.program,
-                &command.args,
-                cwd,
-                env,
-                collect_mcp_secrets(servers),
-            )?;
+            let conn = if let Some(managed) = &self.managed {
+                managed
+                    .spawn(command, cwd, env, collect_mcp_secrets(servers))
+                    .await?
+            } else {
+                let conn = AcpConn::spawn(
+                    &command.program,
+                    &command.args,
+                    cwd,
+                    env,
+                    collect_mcp_secrets(servers),
+                )?;
+                if let Some(claim) = &self.legacy_claim {
+                    // Idle legacy ACP may still own detached writers.
+                    let _ = conn.legacy_claim.set(claim.clone());
+                }
+                conn
+            };
             let subagents = Arc::new(Mutex::new(SubagentRegistry::default()));
             let commands = mapper::CommandSnapshot::default();
             self.pool
@@ -178,7 +195,12 @@ impl AcpHarness {
             let res = match init {
                 Ok(res) => res,
                 Err((code, msg)) => {
-                    self.pool.discard_active(session_id, &conn).await;
+                    let exited = self.pool.discard_active(session_id, &conn).await;
+                    if self.managed.is_some() && (!exited || code == -32099) {
+                        return Err(HarnessError::Protocol(
+                            "ACP initialization interrupted".into(),
+                        ));
+                    }
                     // Strict v1 adapters may reject v2 or exit. Never retry a session operation.
                     if requested == 2
                         && (matches!(code, -32022 | -32602 | -32600 | -32099)
@@ -200,7 +222,11 @@ impl AcpHarness {
                 && res.get("capabilities").is_none()
                 && res["agentCapabilities"].is_object()
             {
-                self.pool.discard_active(session_id, &conn).await;
+                if !self.pool.discard_active(session_id, &conn).await && self.managed.is_some() {
+                    return Err(HarnessError::Protocol(
+                        "ACP launcher exit unconfirmed".into(),
+                    ));
+                }
                 requested = 1;
                 continue;
             }
@@ -1067,6 +1093,16 @@ impl Harness for AcpHarness {
             &req.extra_dirs,
             env_path,
         );
+        if self.managed.is_some()
+            && (setup["mcpServers"].as_array().map_or(0, Vec::len) != req.mcp_servers.len()
+                || (!req.extra_dirs.is_empty()
+                    && !entry.agent_info.supports_additional_dirs
+                    && self.profile.preset.as_deref() != Some("gemini")))
+        {
+            return Err(HarnessError::Unsupported(
+                "ACP cannot bind requested directories or MCPs".into(),
+            ));
+        }
         let desired_sid = req
             .native_session_id
             .clone()
@@ -1190,6 +1226,9 @@ impl Harness for AcpHarness {
                 }
             }
 
+            if self.managed.is_some() && desired_sid.is_some() {
+                return Err(HarnessError::NotFound("managed session cannot be replaced".into()));
+            }
             // Fresh `session/new`
             let val = entry
                 .conn
@@ -1219,6 +1258,9 @@ impl Harness for AcpHarness {
             return Err(HarnessError::Protocol(
                 "ACP session missing sessionId".into(),
             ));
+        }
+        if let Some(managed) = &self.managed {
+            managed.bind(&native_sid).await?;
         }
         mapper_state.lock().unwrap().bind_root_session(
             native_sid.clone(),
@@ -1276,6 +1318,14 @@ impl Harness for AcpHarness {
         )
         .await;
 
+        if self.managed.is_some()
+            && resolved.model_strategy != AgentModelStrategy::CliArg
+            && effective_model != entry.applied_options.model.as_deref()
+        {
+            return Err(HarnessError::Unsupported(
+                "managed model not applied".into(),
+            ));
+        }
         // 4) Emit `SessionBound` and trigger immediate Cloud `AgentSessionUpdated` write-back
         sink.on_session_bound(&native_sid);
         let available_commands = entry.commands.lock().unwrap().clone().unwrap_or_default();
@@ -1343,6 +1393,14 @@ impl Harness for AcpHarness {
                         "ACP v2 prompt missing messageId".into(),
                     ));
                 }
+                if let Some(managed) = &self.managed {
+                    if val["messageId"].as_str().is_none_or(str::is_empty) {
+                        return Err(HarnessError::Protocol("empty ACP messageId".into()));
+                    }
+                    managed.execution.running(true).await.map_err(|_| {
+                        HarnessError::Internal("cannot record input acknowledgement".into())
+                    })?;
+                }
                 let reason = idle_rx
                     .recv()
                     .await
@@ -1354,7 +1412,7 @@ impl Harness for AcpHarness {
         tokio::pin!(finish);
         let prompt_result = tokio::select! {
             result = &mut finish => result,
-            _ = cancel.cancelled() => {
+            _ = cancel.cancelled(), if self.managed.is_none() => {
                 let _ = entry.conn.notify("session/cancel", json!({ "sessionId": native_sid })).await;
                 match tokio::time::timeout(self.cancel_grace, &mut finish).await {
                     Ok(Ok(v)) => Ok(v),
@@ -1364,6 +1422,13 @@ impl Harness for AcpHarness {
             }
         };
         let tainted = prompt_result.is_err();
+        if self.managed.is_some()
+            && prompt_result
+                .as_ref()
+                .is_ok_and(|v| !v["stopReason"].is_string())
+        {
+            return Err(HarnessError::Protocol("missing ACP stop reason".into()));
+        }
 
         // Hand off healthy ACP v2 connections to the idle session listener atomically so detached
         // background subagents never lose notifications or permission requests after parent `idle`.

@@ -643,6 +643,9 @@ pub struct AgentProfileConfig {
     pub env: BTreeMap<String, String>,
     /// Optional backend CLI arguments applied per `AgentAccessLevel`.
     pub access_args: AgentAccessArgsConfig,
+    /// Opt in only for a trusted ACP launcher enforcing access scopes and process containment.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub managed_execution: bool,
     /// Optional fallback to `session/new` when remote `session/resume` / `session/load` reports missing session.
     pub fallback_to_new_on_missing_session: bool,
     /// Optional `InboxBridge` configuration for async `inbox.poll` consumption.
@@ -667,6 +670,7 @@ impl Default for AgentProfileConfig {
             mcp_servers: BTreeMap::new(),
             env: BTreeMap::new(),
             access_args: AgentAccessArgsConfig::default(),
+            managed_execution: false,
             fallback_to_new_on_missing_session: true,
             inbox_bridge: None,
         }
@@ -807,6 +811,8 @@ pub struct WorkerConfig {
     pub agent_attach_stall_timeout_s: u64,
     pub agent_detach_grace_s: u64,
     pub agent_profiles: BTreeMap<String, AgentProfileConfig>,
+    /// Explicit execution domain UUID -> authenticated owner_user_id; empty denies control.
+    pub exec_domain_owners: BTreeMap<String, String>,
 }
 
 impl Default for WorkerConfig {
@@ -838,6 +844,7 @@ impl Default for WorkerConfig {
             agent_attach_stall_timeout_s: 30,
             agent_detach_grace_s: 0,
             agent_profiles: BTreeMap::new(),
+            exec_domain_owners: BTreeMap::new(),
         }
     }
 }
@@ -897,6 +904,17 @@ impl WorkerConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        for (domain, owner) in &self.exec_domain_owners {
+            if sheepcote_proto::methods::ExecId::try_from(domain.clone()).is_err()
+                || owner.trim().is_empty()
+                || owner.trim() != owner
+                || owner == "*"
+            {
+                return Err(ConfigError::Validation(
+                    "worker.exec_domain_owners requires UUID v4 keys and explicit owner_user_id values".into(),
+                ));
+            }
+        }
         for prefix in &self.allowed_exec_prefixes {
             if prefix.is_empty() || prefix[0].is_empty() {
                 return Err(ConfigError::Validation(

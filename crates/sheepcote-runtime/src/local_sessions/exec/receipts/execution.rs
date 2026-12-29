@@ -1,0 +1,500 @@
+//! Runtime handles are keyed like the durable receipts, never by a caller-supplied ID alone.
+use super::*;
+use crate::harness::acp::codec::AcpConn;
+use crate::harness::manager::{HarnessManager, Reservation};
+use crate::harness::now_unix_ms;
+use crate::local_sessions::{exec::Control, LocalSessionStore};
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+type Key = (String, String, ExecId);
+pub(in crate::local_sessions::exec) type Runs = HashMap<Key, Active>;
+
+pub(in crate::local_sessions::exec) struct Active {
+    _reservation: Reservation,
+    cancel: CancellationToken,
+    connection: Weak<AcpConn>,
+    tool_authorized: bool,
+    waiting: HashMap<ExecId, (Instant, oneshot::Sender<bool>)>,
+}
+
+impl Active {
+    pub(in crate::local_sessions::exec) fn new(
+        reservation: Reservation,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            _reservation: reservation,
+            cancel,
+            connection: Weak::new(),
+            tool_authorized: false,
+            waiting: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Execution {
+    store: LocalSessionStore,
+    pub(in crate::local_sessions::exec) key: Key,
+    domain: ExecId,
+    generation: ExecCounter,
+    turn: ExecId,
+    pub(crate) cancel: CancellationToken,
+}
+
+impl LocalSessionStore {
+    pub(crate) fn restore_reservations(&self, harness: &HarnessManager) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(db) = &inner.db else {
+            return Ok(());
+        };
+        let tx = db.begin_write()?;
+        let mut active = Runs::new();
+        for entry in tx.open_table(CLAIMS)?.iter()? {
+            let (_, claim) = entry?;
+            let (owner, domain, id) = claim.value();
+            let id = ExecId::try_from(id.to_owned()).map_err(anyhow::Error::msg)?;
+            let key = (owner, domain);
+            let record = load(&tx, key, &id)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+            let Receipt::Accepted { value, .. } = record.receipt else {
+                return Err(fail(Reason::ExecutionUnknown));
+            };
+            let session = Session::find(&tx, key, &value.binding)?
+                .ok_or_else(|| fail(Reason::BindingConflict))?;
+            let scope = (value.effective_access != AgentAccessLevel::ReadOnly)
+                .then(|| session.write_scope.unwrap_or_else(WriteScope::all));
+            let permit = harness.reserve_execution(scope, true).map_err(fail)?;
+            active.insert(
+                (owner.to_owned(), domain.to_owned(), id),
+                Active::new(permit, CancellationToken::new()),
+            );
+        }
+        drop(tx);
+        inner.control.active = active;
+        Ok(())
+    }
+
+    pub(crate) fn stop_executions(&self, force: bool) {
+        let inner = self.inner.lock().unwrap();
+        for active in inner.control.active.values() {
+            active.cancel.cancel();
+            if force {
+                if let Some(conn) = active.connection.upgrade() {
+                    conn.force_kill_process_group_sync();
+                }
+            }
+        }
+    }
+}
+
+impl Execution {
+    pub(in crate::local_sessions::exec) fn new(
+        store: LocalSessionStore,
+        owner: &str,
+        p: &ExecStartParams,
+        turn: ExecId,
+    ) -> Self {
+        let domain = p.scope.domain_id.clone();
+        Self {
+            store,
+            key: (owner.into(), domain.as_str().into(), p.operation_id.clone()),
+            domain,
+            generation: p.scope.control_generation.clone(),
+            turn,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    fn scope(&self) -> Domain<'_> {
+        (&self.key.0, &self.key.1)
+    }
+
+    fn authorized(&self, control: &Control) -> bool {
+        !self.cancel.is_cancelled()
+            && control.active.contains_key(&self.key)
+            && control.leases.get(&self.domain).is_some_and(|l| {
+                l.owner == self.key.0
+                    && l.expires > Instant::now()
+                    && l.generation == self.generation
+            })
+    }
+
+    async fn transaction<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Self, &WriteTransaction, &mut Control) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let run = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut inner = run.store.inner.lock().unwrap();
+            let crate::local_sessions::LocalSessionStoreInner { db, control, .. } = &mut *inner;
+            let tx = db
+                .as_ref()
+                .ok_or_else(|| fail(Reason::StorageUnavailable))?
+                .begin_write()?;
+            let value = f(&run, &tx, control)?;
+            tx.commit()?;
+            Ok(value)
+        })
+        .await?
+    }
+
+    fn change(
+        &self,
+        tx: &WriteTransaction,
+        control: &Control,
+        update: impl FnOnce(&mut ExecExecution),
+    ) -> Result<bool> {
+        let lease = control
+            .leases
+            .get(&self.domain)
+            .map(|l| (l, Instant::now()));
+        transition(tx, self.scope(), &self.key.2, lease, update)
+    }
+
+    pub(crate) fn track(&self, conn: &Arc<AcpConn>) {
+        let mut inner = self.store.inner.lock().unwrap();
+        if let Some(active) = inner.control.active.get_mut(&self.key) {
+            active.connection = Arc::downgrade(conn);
+        }
+    }
+
+    /// Each external action enters through the same lock as cancel, handoff and approval.
+    pub(crate) async fn enter(&self, prompt: bool) -> bool {
+        self.transaction(move |run, tx, control| {
+            if !run.authorized(control) { return Ok(false); }
+            if prompt {
+                return run.change(tx, control, |s| { s.phase = ExecPhase::Invoking; s.effects = ExecEffects::Unknown; });
+            }
+            let record = load(tx, run.scope(), &run.key.2)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+            Ok(matches!(record.receipt, Receipt::Accepted { execution: Some(s), .. } if !s.cancel_requested && !s.released && !matches!(s.phase, ExecPhase::Finished | ExecPhase::Unknown)))
+        }).await.unwrap_or(false)
+    }
+
+    pub(crate) async fn allow_tool(&self) -> bool {
+        self.transaction(|run, tx, control| {
+            if !run.authorized(control) { return Ok(false); }
+            let record = load(tx, run.scope(), &run.key.2)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+            let allowed = matches!(record.receipt, Receipt::Accepted { execution: Some(s), .. } if !s.cancel_requested && matches!(s.phase, ExecPhase::Invoking | ExecPhase::Running | ExecPhase::WaitingPermission));
+            if allowed { control.active.get_mut(&run.key).unwrap().tool_authorized = true; }
+            Ok(allowed)
+        }).await.unwrap_or(false)
+    }
+
+    pub(crate) async fn bind(&self, native: String) -> Result<()> {
+        self.transaction(move |run, tx, _| {
+            let record =
+                load(tx, run.scope(), &run.key.2)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+            let Receipt::Accepted {
+                value,
+                execution: Some(state),
+                ..
+            } = record.receipt
+            else {
+                return Err(fail(Reason::ExecutionUnknown));
+            };
+            if state.phase != ExecPhase::Preparing || state.turn_id != run.turn {
+                return Err(fail(Reason::BindingConflict));
+            }
+            let mut session = Session::find(tx, run.scope(), &value.binding)?
+                .ok_or_else(|| fail(Reason::BindingConflict))?;
+            session.bind_native(tx, native)
+        })
+        .await
+    }
+
+    pub(crate) async fn running(&self, acknowledged: bool) -> Result<()> {
+        self.transaction(move |run, tx, control| {
+            run.change(tx, control, |s| {
+                if s.phase == ExecPhase::Invoking {
+                    s.phase = ExecPhase::Running;
+                }
+                if acknowledged {
+                    s.input_ack = Some(true);
+                }
+            })?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn request_stop(&self, reason: ExecCancelReason) {
+        let _ = self
+            .transaction(move |run, tx, control| {
+                run.change(tx, control, |s| {
+                    if !s.cancel_requested {
+                        s.cancel_requested = true;
+                        s.cancel_reason = Some(reason);
+                    }
+                })
+            })
+            .await;
+        self.cancel.cancel();
+    }
+
+    pub(crate) async fn finish(
+        &self,
+        reason: ExecStopReason,
+        usage: Option<ExecUsage>,
+        seq: u64,
+        confirmed: bool,
+    ) -> Result<bool> {
+        self.transaction(move |run, tx, control| {
+            run.change(tx, control, |s| {
+                s.phase = ExecPhase::Finished;
+                s.stop_reason = Some(
+                    if reason == ExecStopReason::Cancelled
+                        && s.cancel_reason == Some(ExecCancelReason::Superseded)
+                    {
+                        ExecStopReason::Superseded
+                    } else {
+                        reason
+                    },
+                );
+                s.usage = usage;
+                s.last_seq = seq.into();
+                // A cancelled tool may have written before it stopped. Never acknowledge its effects as settled.
+                if confirmed
+                    && (reason == ExecStopReason::Completed
+                        || !control
+                            .active
+                            .get(&run.key)
+                            .is_some_and(|a| a.tool_authorized))
+                {
+                    s.effects = ExecEffects::Confirmed;
+                }
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn settle(&self, exited: bool) -> Result<()> {
+        let run = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut inner = run.store.inner.lock().unwrap();
+            let tx = inner
+                .db
+                .as_ref()
+                .ok_or_else(|| fail(Reason::StorageUnavailable))?
+                .begin_write()?;
+            let changed = run.change(&tx, &inner.control, |s| {
+                if exited {
+                    s.released = true;
+                } else {
+                    s.phase = ExecPhase::Unknown;
+                }
+            })?;
+            tx.commit()?;
+            // No reader can observe release before the in-memory permits drop.
+            if changed && exited {
+                inner.control.active.remove(&run.key);
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    pub(crate) async fn ask(&self, summary: String, timeout: Duration) -> bool {
+        let id = new_exec_id();
+        let permission_id = id.clone();
+        let deadline = Instant::now() + timeout;
+        let Ok((rx, mut lease)) = self
+            .transaction(move |run, tx, control| {
+                if !run.authorized(control) || Instant::now() >= deadline {
+                    return Err(fail(Reason::PermissionStale));
+                }
+                let mut record = load(tx, run.scope(), &run.key.2)?
+                    .ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+                let Receipt::Accepted {
+                    execution: Some(state),
+                    ..
+                } = &mut record.receipt
+                else {
+                    return Err(fail(Reason::ExecutionUnknown));
+                };
+                if state.cancel_requested
+                    || !matches!(
+                        state.phase,
+                        ExecPhase::Invoking | ExecPhase::Running | ExecPhase::WaitingPermission
+                    )
+                {
+                    return Err(fail(Reason::PermissionStale));
+                }
+                let permission = ExecPermission {
+                    start_id: run.key.2.clone(),
+                    turn_id: run.turn.clone(),
+                    permission_id: permission_id.clone(),
+                    permission_revision: 1.into(),
+                    state: ExecPermissionState::Pending,
+                    expires_at_ms: now_unix_ms().saturating_add(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis() as u64,
+                    ),
+                    tool_summary: summary,
+                };
+                record.pending.push(permission.clone());
+                publish_event(
+                    tx,
+                    run.scope(),
+                    ExecControlPayload::PermissionChanged(permission),
+                )?;
+                if state.phase != ExecPhase::WaitingPermission {
+                    state.phase = ExecPhase::WaitingPermission;
+                    publish(tx, run.scope(), state)?;
+                }
+                save(tx, run.scope(), &run.key.2, &record)?;
+                let (tx, rx) = oneshot::channel();
+                control
+                    .active
+                    .get_mut(&run.key)
+                    .unwrap()
+                    .waiting
+                    .insert(permission_id, (deadline, tx));
+                Ok((rx, control.leases[&run.domain].expiry.subscribe()))
+            })
+            .await
+        else {
+            return false;
+        };
+        let resolution = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => ExecPermissionState::Revoked,
+            answer = rx => return answer.unwrap_or(false),
+            _ = async {
+                loop {
+                    let expires = *lease.borrow_and_update();
+                    if !matches!(tokio::time::timeout_at(expires.into(), lease.changed()).await, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+            } => ExecPermissionState::Revoked,
+            _ = tokio::time::sleep_until(deadline.into()) => ExecPermissionState::Expired,
+        };
+        let _ = self
+            .transaction(move |run, tx, control| {
+                if let Some(active) = control.active.get_mut(&run.key) {
+                    active.waiting.remove(&id);
+                }
+                if let Some(mut record) = load_record(tx, run.scope(), &run.key.2)? {
+                    resolve(tx, run.scope(), &mut record, &id, resolution)?;
+                }
+                Ok(())
+            })
+            .await;
+        false
+    }
+}
+
+fn resolve(
+    tx: &WriteTransaction,
+    key: Domain,
+    record: &mut Record,
+    id: &ExecId,
+    resolution: ExecPermissionState,
+) -> Result<()> {
+    let Some(i) = record.pending.iter().position(|p| p.permission_id == *id) else {
+        return Ok(());
+    };
+    let mut permission = record.pending.remove(i);
+    permission.state = resolution;
+    let start = permission.start_id.clone();
+    publish_event(tx, key, ExecControlPayload::PermissionChanged(permission))?;
+    if let Receipt::Accepted {
+        execution: Some(state),
+        ..
+    } = &mut record.receipt
+    {
+        if record.pending.is_empty() && state.phase == ExecPhase::WaitingPermission {
+            state.phase = ExecPhase::Running;
+            publish(tx, key, state)?;
+        }
+    }
+    save(tx, key, &start, record)
+}
+
+pub(super) fn revoke(
+    tx: &WriteTransaction,
+    key: Domain,
+    pending: &mut Vec<ExecPermission>,
+) -> Result<()> {
+    for mut permission in pending.drain(..) {
+        permission.state = ExecPermissionState::Revoked;
+        publish_event(tx, key, ExecControlPayload::PermissionChanged(permission))?;
+    }
+    Ok(())
+}
+
+pub(super) fn reply(
+    tx: &WriteTransaction,
+    key: Domain,
+    active: &Runs,
+    p: ExecPermissionReplyParams,
+) -> Result<Decision> {
+    let Some(mut record) = load_record(tx, key, &p.start_id)? else {
+        return Ok(Err(Reason::PermissionStale));
+    };
+    let live = active.get(&(key.0.into(), key.1.into(), p.start_id.clone()));
+    let valid = live.is_some_and(|a| {
+        !a.cancel.is_cancelled()
+            && a.waiting
+                .get(&p.permission_id)
+                .is_some_and(|(deadline, tx)| Instant::now() < *deadline && !tx.is_closed())
+    }) && record.start_generation.as_ref() == Some(&p.scope.control_generation)
+        && record.pending.iter().any(|item| {
+            item.permission_id == p.permission_id
+                && item.permission_revision == p.permission_revision
+                && item.turn_id == p.turn_id
+                && item.expires_at_ms > now_unix_ms()
+        });
+    if !valid {
+        return Ok(Err(Reason::PermissionStale));
+    }
+    let (state, disposition) = match p.decision {
+        ExecPermissionDecision::Allow => (
+            ExecPermissionState::Allowed,
+            ExecPermissionDisposition::Allowed,
+        ),
+        ExecPermissionDecision::Deny => (
+            ExecPermissionState::Denied,
+            ExecPermissionDisposition::Denied,
+        ),
+    };
+    resolve(tx, key, &mut record, &p.permission_id, state)?;
+    Ok(Ok(Receipt::Committed {
+        operation_id: p.operation_id,
+        value: ExecCommittedValue::PermissionReply(ExecPermissionReplyValue {
+            permission_id: p.permission_id,
+            disposition,
+        }),
+    }))
+}
+
+pub(super) fn notify(active: &mut Runs, key: Domain, receipt: &Receipt, params: &Value) {
+    let Receipt::Committed { value, .. } = receipt else {
+        return;
+    };
+    match value {
+        ExecCommittedValue::Cancel(c) if c.disposition == ExecCancelDisposition::Requested => {
+            if let Some(run) = active.get(&(key.0.into(), key.1.into(), c.target_start_id.clone()))
+            {
+                run.cancel.cancel();
+            }
+        }
+        ExecCommittedValue::PermissionReply(reply) => {
+            let Ok(start) = parse(&params["start_id"]) else {
+                return;
+            };
+            if let Some((_, tx)) = active
+                .get_mut(&(key.0.into(), key.1.into(), start))
+                .and_then(|a| a.waiting.remove(&reply.permission_id))
+            {
+                let _ = tx.send(reply.disposition == ExecPermissionDisposition::Allowed);
+            }
+        }
+        _ => {}
+    }
+}

@@ -97,6 +97,11 @@ enabled = true
 # [RESTART] Worker state directory (node_identity.key, node_token.json, staging/, audit/, run/)
 state_dir = "./state/sheepcote/worker"
 
+# [RELOADABLE] Local agent.exec control is denied unless a domain UUID is explicitly
+# bound to the authenticated owner_user_id ("default" for OS-gated local-admin).
+# Removing a binding revokes its lease. This does not enable ACP execution.
+# exec_domain_owners = { "b57e8729-4ca5-4c30-a5ca-757b2d4cc14b" = "default" }
+
 # [RELOADABLE] Hard local sandbox filesystem roots (enforced even against a compromised Cloud)
 machine_allowed_roots = ["/tmp/sheepcote-work"]
 
@@ -149,6 +154,12 @@ agent_detach_grace_s = 0
 
 # [RELOADABLE] Named static Agent Profiles (uncomment to enable)
 # [worker.agent_profiles.pi]
+# Experimental local agent.exec only. Opt in only for a trusted launcher that
+# enforces the configured access_args (including tools and MCP), never detaches
+# descendants from its process group/job and can resume a native session cold.
+# Workspace access must exclude shared Git metadata outside the declared roots.
+# No flags means that access mode is unavailable; full access is not supported.
+# managed_execution = false
 # kind = "acp"
 # preset = "pi"
 # max_access = "workspace"

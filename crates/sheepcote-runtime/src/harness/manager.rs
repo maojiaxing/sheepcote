@@ -2,6 +2,7 @@
 //! per-session lock, retention-window idempotency dedup, global concurrency cap, `TurnEventLog`
 //! global budget eviction, and reconnectable takeover `stream_pump` for `agent._worker_turn_attach`.
 
+mod execution;
 use crate::harness::acp::model_catalog::{
     command_key, discover_filesystem_commands, read_filesystem_command,
 };
@@ -13,6 +14,7 @@ use crate::harness::event_log::{
 use crate::harness::permission::{
     CompositePermissionBroker, PendingPermissionRegistry, DEFAULT_PERMISSION_TIMEOUT_MS,
 };
+use crate::harness::workspace::WorkspaceGate;
 use crate::harness::{
     now_unix_ms, ForkSessionRequest, ForkSessionResult, Harness, HarnessError, HostBridges,
     IdleSessionListener, ResolvedPromptBlock, TurnOutcome, TurnRequest, WorkerActiveTurnsResult,
@@ -23,6 +25,8 @@ use crate::harness::{
 use crate::local_sessions::WeakLocalSessionStore;
 use crate::security::WorkerLocalSandbox;
 use crate::session::SessionHandle;
+use execution::Capacity;
+pub(crate) use execution::{Prepared, Reservation};
 use sheepcote_core::config::{AgentProfileConfig, WorkerConfig};
 use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind};
 use sheepcote_proto::methods::{
@@ -40,7 +44,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 /// Nested agent session env vars stripped before spawning child agents.
@@ -159,10 +162,11 @@ struct ManagerInner {
     discovered: RwLock<Option<DiscoveryCache>>,
     /// Retired harnesses kept only until shutdown/drop so we can force-kill if needed.
     retired_harnesses: Mutex<Vec<Arc<AcpHarness>>>,
-    concurrency_sem: RwLock<Arc<Semaphore>>,
+    workspaces: WorkspaceGate,
+    capacity: Capacity,
     /// Dedicated concurrency pool for child subagent turns so a waiting parent turn never deadlocks
     /// waiting on root-turn permits.
-    subagent_concurrency_sem: RwLock<Arc<Semaphore>>,
+    subagent_capacity: Capacity,
     session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     turns: Mutex<HashMap<String, Arc<ManagedTurn>>>,
     /// Session-scoped event streams carrying detached/background ACP subagent updates & permissions
@@ -197,8 +201,6 @@ impl HarnessManager {
     ) -> Self {
         let limits = RuntimeLimits::from_config(cfg);
         let profiles = build_profile_map(&cfg.agent_profiles, &limits);
-        let sem = Arc::new(Semaphore::new(cfg.max_concurrent_agent_turns.max(1)));
-        let subagent_sem = Arc::new(Semaphore::new(cfg.max_concurrent_agent_turns.max(1)));
 
         let manager = Self {
             inner: Arc::new(ManagerInner {
@@ -208,8 +210,9 @@ impl HarnessManager {
                 profiles: RwLock::new(profiles),
                 discovered: RwLock::new(None),
                 retired_harnesses: Mutex::new(Vec::new()),
-                concurrency_sem: RwLock::new(sem),
-                subagent_concurrency_sem: RwLock::new(subagent_sem),
+                workspaces: WorkspaceGate::default(),
+                capacity: Capacity::new(cfg.max_concurrent_agent_turns),
+                subagent_capacity: Capacity::new(cfg.max_concurrent_agent_turns),
                 session_locks: Mutex::new(HashMap::new()),
                 turns: Mutex::new(HashMap::new()),
                 session_streams: Mutex::new(HashMap::new()),
@@ -334,10 +337,12 @@ impl HarnessManager {
             old.into_values().map(|p| p.harness).collect()
         };
         *self.inner.limits.write().unwrap() = new_limits;
-        *self.inner.concurrency_sem.write().unwrap() =
-            Arc::new(Semaphore::new(new_cfg.max_concurrent_agent_turns.max(1)));
-        *self.inner.subagent_concurrency_sem.write().unwrap() =
-            Arc::new(Semaphore::new(new_cfg.max_concurrent_agent_turns.max(1)));
+        self.inner
+            .capacity
+            .resize(new_cfg.max_concurrent_agent_turns);
+        self.inner
+            .subagent_capacity
+            .resize(new_cfg.max_concurrent_agent_turns);
 
         if !old_harnesses.is_empty() {
             let mut retired = self.inner.retired_harnesses.lock().unwrap();
@@ -354,6 +359,7 @@ impl HarnessManager {
 
     /// Synchronous shutdown invoked by `WorkerLifecycleGuard::shutdown_all`.
     pub fn shutdown_sync(&self) {
+        self.stop_executions(true);
         // Cancel all active turns
         let turns: Vec<Arc<ManagedTurn>> =
             self.inner.turns.lock().unwrap().values().cloned().collect();
@@ -391,6 +397,7 @@ impl HarnessManager {
 
     /// Async graceful shutdown for tests and controlled worker stop.
     pub async fn shutdown(&self) {
+        self.stop_executions(false);
         let turns: Vec<Arc<ManagedTurn>> =
             self.inner.turns.lock().unwrap().values().cloned().collect();
         for t in turns {
@@ -721,7 +728,7 @@ impl HarnessManager {
     /// Validates cwd, extra_dirs, prompt LocalFile paths, effective env, and Cloud + session + local MCP specs.
     #[allow(clippy::too_many_arguments)]
     fn validate_and_resolve_context(
-        &self,
+        sb: &WorkerLocalSandbox,
         profile: &AgentProfileConfig,
         raw_cwd: Option<&str>,
         raw_extra_dirs: &[String],
@@ -730,8 +737,6 @@ impl HarnessManager {
         cloud_mcp_servers: &[McpServerSpec],
         session_mcp_servers: &[McpServerSpec],
     ) -> Result<ResolvedTurnContext, RpcError> {
-        let sb = self.inner.sandbox.read().unwrap();
-
         let resolved_cwd = match raw_cwd {
             Some(c) if !c.trim().is_empty() => {
                 let p = sb.validate_path(c, false)?;
@@ -833,7 +838,7 @@ impl HarnessManager {
         // R6 hard defense for session-scoped dynamic MCPs:
         // must pass allowlist + validate_exec + no stripped env + no static/Cloud name conflict.
         if !session_mcp_servers.is_empty() {
-            validate_session_mcp_specs(profile, &sb, session_mcp_servers)?;
+            validate_session_mcp_specs(profile, sb, session_mcp_servers)?;
             for spec in session_mcp_servers {
                 let name = spec.name();
                 if mcp_by_name.contains_key(name) {
@@ -912,8 +917,9 @@ impl HarnessManager {
         let (profile, harness) = self.get_profile(&params.profile_id)?;
         let mut session_mcps = self.get_session_mcp_servers(&params.from_session_id);
         session_mcps.extend(params.session_mcp_servers.iter().cloned());
-        let (cwd, extra_dirs, _, effective_access, env, mcp_servers) = self
-            .validate_and_resolve_context(
+        let (cwd, extra_dirs, _, effective_access, env, mcp_servers) =
+            Self::validate_and_resolve_context(
+                &self.inner.sandbox.read().unwrap(),
                 &profile,
                 params.cwd.as_deref(),
                 &params.extra_dirs,
@@ -936,7 +942,9 @@ impl HarnessManager {
             .with_retry_after(500)
         })?;
 
-        let result = harness
+        let runner = self.legacy_harness(&harness, &cwd, &extra_dirs, effective_access)?;
+        self.reject_managed_native(Some(&params.from_native_session_id))?;
+        let result = runner
             .fork_session(ForkSessionRequest {
                 new_session_id: params.new_session_id,
                 from_native_session_id: params.from_native_session_id,
@@ -998,8 +1006,9 @@ impl HarnessManager {
         let (profile, harness) = self.get_profile(&params.profile_id)?;
         let mut session_mcps = self.get_session_mcp_servers(&params.session_id);
         session_mcps.extend(params.session_mcp_servers.iter().cloned());
-        let (cwd, extra_dirs, prompt, effective_access, env, mcp_servers) = self
-            .validate_and_resolve_context(
+        let (cwd, extra_dirs, prompt, effective_access, env, mcp_servers) =
+            Self::validate_and_resolve_context(
+                &self.inner.sandbox.read().unwrap(),
                 &profile,
                 params.cwd.as_deref(),
                 &params.extra_dirs,
@@ -1019,12 +1028,12 @@ impl HarnessManager {
             .with_retry_after(500)
         })?;
 
-        let sem = if params.parent_session_id.is_some() {
-            Arc::clone(&self.inner.subagent_concurrency_sem.read().unwrap())
+        let capacity = if params.parent_session_id.is_some() {
+            &self.inner.subagent_capacity
         } else {
-            Arc::clone(&self.inner.concurrency_sem.read().unwrap())
+            &self.inner.capacity
         };
-        let sem_permit = sem.try_acquire_owned().map_err(|_| {
+        let sem_permit = capacity.reserve(false).ok_or_else(|| {
             RpcError::from_kind(
                 ErrorKind::Busy,
                 if params.parent_session_id.is_some() {
@@ -1036,6 +1045,8 @@ impl HarnessManager {
             .with_retry_after(500)
         })?;
 
+        let runner = self.legacy_harness(&harness, &cwd, &extra_dirs, effective_access)?;
+        self.reject_managed_native(params.native_session_id.as_deref())?;
         let limits = self.inner.limits.read().unwrap().clone();
         let mgr_for_budget = self.clone();
         let budget_cb: BudgetDeltaCallback = Arc::new(move |delta: isize| {
@@ -1245,7 +1256,7 @@ impl HarnessManager {
                 }
             });
 
-            let res = harness
+            let res = runner
                 .run_turn(turn_req, cancel.clone(), sink, permissions, host_bridges)
                 .await;
 
@@ -2169,8 +2180,9 @@ impl HarnessManager {
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, RpcError> {
         let (profile, harness) = self.get_profile(profile_id)?;
-        let (resolved_cwd, extra_dirs, resolved_prompt, effective_access, env, mcp_servers) = self
-            .validate_and_resolve_context(
+        let (resolved_cwd, extra_dirs, resolved_prompt, effective_access, env, mcp_servers) =
+            Self::validate_and_resolve_context(
+                &self.inner.sandbox.read().unwrap(),
                 &profile,
                 cwd,
                 &[],
@@ -2183,11 +2195,10 @@ impl HarnessManager {
         let sess_lock = self.session_lock(&session_id);
         let _sess_guard = sess_lock.lock_owned().await;
 
-        let sem = Arc::clone(&self.inner.concurrency_sem.read().unwrap());
-        let _sem_permit = sem
-            .acquire_owned()
-            .await
-            .map_err(|_| RpcError::from_kind(ErrorKind::Unavailable, "worker shutting down"))?;
+        let _sem_permit = self.inner.capacity.acquire().await;
+        let harness =
+            self.legacy_harness(&harness, &resolved_cwd, &extra_dirs, effective_access)?;
+        self.reject_managed_native(native_session_id.as_deref())?;
 
         let log = TurnEventLog::new(256 * 1024, 512, None);
         let sink = TurnEventLogSink::new(log, None);
@@ -2283,6 +2294,16 @@ impl HarnessManager {
         let retention =
             Duration::from_secs(self.inner.limits.read().unwrap().agent_turn_retention_s);
         let now = Instant::now();
+        if let Some(store) = self
+            .inner
+            .local_sessions
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(WeakLocalSessionStore::upgrade)
+        {
+            store.sweep_exec_leases(now);
+        }
 
         {
             let mut map = self.inner.turns.lock().unwrap();
