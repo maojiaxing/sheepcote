@@ -1,56 +1,70 @@
-# SC6 本机联调：A → Stop → B
+# SC6 本机联调：A → Stop → B 与 SC6.1 故障矩阵
 
 **已验证真实 Worker + ewe E1/E2 + 可控 ACP。未通过真实 Pi ACP 验收。** 这不是更新 ewe 正式依赖、启用受管执行或宣布 P0/P1 完成的依据。
 
-## 可重复的只读回归
+## 复现 SC6.1
 
-在 Sheepcote 根目录执行 `python3 tests/sc6/run.py`。默认读取 `../ewe`，可用 `--ewe` 指向冻结的源码副本。需要 Linux、Python ≥ 3.11、Node、Rust 和两个锁文件所需的本地 Cargo 缓存。可指定 `CARGO_TARGET_DIR` 和短的 `TMPDIR`（Unix socket 路径有限）。缺少依赖、未运行指定测试、缺少后端证据均失败，不自动跳过。
+在 Sheepcote 根目录执行两组测试。需要 Linux、Python ≥ 3.11、Node、Rust 和两个锁文件所需的本地 Cargo 缓存。可指定 `CARGO_TARGET_DIR` 和短的 `TMPDIR`（Unix socket 路径有限）。
 
-- 脚本用 `--offline --locked` 构建当前 `sheepcote-runtime`。只在临时 ewe 副本的 `exec_v1::control` 下加入测试模块，以访问绑定到原连接的控制权。不改两仓的依赖或锁文件，不给生产代码增加测试入口。
-- 独立 Worker 使用全新状态库、HOME、IPC、工作目录和域绑定，只有一个执行槽。ewe 通过本机 framed IPC 获取控制权，实际 `TurnScheduler` 和 `AgentRuntime` 提交命令。测试监听 `agent.exec.watch`，不把事件当作释放收据。
-- 丢弃 A 首次 `accepted` 响应，等 ewe 自行查询找回待审批项。定向 Stop 后用相同命令 ID 两次提交 B。夹具收到 TERM 后保留进程，直到核对 Worker 仍由 A 占用、待审批为空、ewe 的 A 为 `Settling` 且 B 为 `Queued`、没有 Start。解除屏障后，B 在接收 Prompt 时检查 A 的进程组已消失。
-- 断言同一 Worker 绑定和原生会话、不同 Start/Turn、连续且同域的游标、A/B 终态和释放、最终无活跃执行和审批。独立核对后端 Prompt 次数、夹具写标记、空工作目录和两个进程组。夹具的只读参数是测试输入，不是操作系统隔离证明。
+```sh
+python3 tests/sc6/run.py
+node --version && cargo test --offline --locked -p sheepcote-runtime --test managed_acp -- --test-threads=1
+```
+
+- `run.py` 默认读取 `../ewe`，可用 `--ewe` 指向冻结副本。用 `--offline --locked` 构建当前 `sheepcote-runtime`，只在临时 ewe 副本的 `exec_v1::control` 下加入测试模块，不改依赖、锁文件或生产代码。缺少依赖、未运行指定测试、缺少后端证据均失败。
+- `cancel`、`complete`、`crash` 各自使用独立的只读 Profile、状态库、HOME、IPC、工作目录、证据目录和域绑定，只有一个执行槽。前两例由 ewe `TurnScheduler` 和 `AgentRuntime` 提交命令，监听 `agent.exec.watch` 并查收据。`crash` 通过 ewe 的本机 framed IPC 和控制租约直接调用 Worker，强杀的只是本例启动的 Worker 子进程。
+- `managed_acp` 使用进程内 `WorkerRuntime`、本机帧传输和真实 Node 子进程，覆盖可写工作区和控制权交接。该套件在没有 Node 时可跳过，故先检查 Node。夹具写标记在临时工作区内；它和只读参数均不能代替独立写审计或操作系统隔离证明。
+
+| 故障 | 验证结果 |
+|---|---|
+| Cancel 先到 | `managed_acp`：Start 前取消得到 `prevented`，迟到 Start 返回 `start_prevented`，不启动 ACP。`cancel`：运行中 Stop 撤销审批，A 的 Turn 为 `Cancelled`。`complete`：同样先 Stop，但 ACP 收到 `session/cancel` 后返回 `end_turn`，Turn 保留 `Completed`。两例的 Run 均为 `Stopped`。 |
+| Complete 先到 | Worker 在完成后、释放前收到 Cancel 返回 `already_finished`，原结果不变，游标只因释放推进一次。ewe 对已成功的 B 再 Stop 返回 `AlreadyDone`，两个 Run 均不变。 |
+| 写进程未退出 | `managed_acp`：批准并实际写入一次后取消，夹具收到 TERM 仍保持进程组。另一 Session 的读请求返回 `capacity`，写请求返回 `workspace_busy`。进程组消失后新写请求可启动；原执行释放后 `effects` 仍为 `unknown`。 |
+| Worker 崩溃 | `crash`：等 `input_ack` 和待审批同时可查后发 SIGKILL。同库、新 IPC 和新控制代次重启，原 Start/Turn 可查、审批清空、会话不健康、执行和效果均 `unknown`、未释放。旧请求、改绑原 ID、新 B 依次返回 `stale_control`、`operation_conflict`、`session_busy`。夹具因 stdin 关闭退出，不等于 Worker 已证明释放。 |
+| Stop 与审批竞争 | `managed_acp`：先取消则迟到批准失效；先写入则重试不再写。并发提交时回放只能是 `pending → revoked` 或 `pending → allowed`。决定已落库仍可能在最后一次授权检查被取消，不能把批准次数当写入次数。 |
+| 旧控制器迟到 | `managed_acp`：重新获取控制权后，旧 Start、定向 Cancel 和审批均返回 `stale_control`。新控制器不能重答旧审批，且可使用未被旧请求占用或禁止的 B ID。 |
+| Start 回包丢失 | `cancel`、`complete` 都在帧层丢弃 A 首次 `accepted`，由 ewe 自行查询找回审批。Stop 后同 ID 提交 B 两次；在 A 已完成但进程仍被屏障挡住时，A 为 `Settling`、B 为 `Queued` 且无 Start。解除屏障后，B 收到 Prompt 时检查 A 进程组已消失。 |
 
 ## 本次记录（冻结的脏工作树，不是发布提交）
 
 | 项目 | 观测 |
 |---|---|
 | 平台 | Linux 6.1.0-25-arm64 / aarch64，Rust 1.100.1，Node 26.13.1 |
-| Sheepcote | 基线 `0ce1a29fb836a54b07ff039c107148735cebcbdd`，Worker 0.2.4，二进制 SHA-256 `934dfbde1376cf291cd4d63afa1e803d9241c4c38f2db8c3a4ffaac9d1247b7c` |
-| ewe | 基线 `6d447deaa71c1b6844c15f2da1dbd3ebe9e6ae77`，注入测试前的暂存源码 SHA-256 `bd3e1255b78307adc0d16bf27b092682936505c3e61dbc7203f24868ab92b3de`；客户端仍锁 `e3270b57fef318cef40050261a29b205766d5c94` |
+| Sheepcote | 基线 `c6825a2ac12a95367b13e5f0b08939e5d7af4b3e`，Worker 0.2.4，二进制 SHA-256 `934dfbde1376cf291cd4d63afa1e803d9241c4c38f2db8c3a4ffaac9d1247b7c` |
+| ewe | 基线 `6d447deaa71c1b6844c15f2da1dbd3ebe9e6ae77`，注入测试前的暂存源码 SHA-256 `9d5a520ed72830b44d6662e4aa7c72d8c9165fe274f5e550ad8551e0bab550d9`；客户端仍锁 `e3270b57fef318cef40050261a29b205766d5c94` |
 | 本机只读 Profile 实际返回 | `control`, `replay`, `durable_receipts`, `cancel_by_start`, `release_evidence`, `managed_session`, `enforced_read_only`, `scoped_approval`；租约和投递窗口均 30000 ms |
 | 未宣称 | `workspace_exclusion`, `parallel_sessions`, `input_ack`, `in_place_model`, `in_place_effort`。个别执行有输入确认不代表 Profile 保证该能力 |
-| 后端计数 | A、B 各 1 次 Prompt，工作区写入 0 次，两个进程组均已退出。另一个 `managed_acp` 的可写审批用例独立断言写入 1 次，不计入本次只读执行 |
+| 只读夹具计数 | `cancel`、`complete` 各自 A、B 各 1 次 Prompt、同一原生会话、1 次 `session/cancel`；`crash` 仅 A 1 次 Prompt、无 `session/cancel`。三例均无写标记、工作目录为空、所有已启动的 ACP 进程组均消失。 |
 
-脱敏 `watch` 轨迹（一次观测，不把输出和审批的相对时序写死）：
+脱敏 `watch` 轨迹（`cancel` 和 `complete` 各观测到 16 个事件，不写死输出和审批的相对时序）：
 
 ```text
  1–3   A preparing → invoking → running
  4–6   A permission pending → waiting_permission → input_ack
  7–8   A permission revoked → cancel_requested (user_stop)
- 9–10  A turn_finished(cancelled) → execution_released
+ 9–10  A turn_finished(cancelled / completed) → execution_released
 11–14  B preparing → invoking → running → input_ack
 15–16  B turn_finished(completed) → execution_released
 ```
 
-- Sheepcote：协议 16、Runtime 单测 82、`agent_harness_acp` 17（过滤两个 `real_pi_` 自动探测）、`cloud_worker_architecture` 4、`managed_acp` 8、`turn_execution_v1` 1 通过。架构用例不代表跨机验收。
-- ewe：冻结副本的 Core 120、Bridge 25 通过。旧版生命周期结果单列如下。
+- Sheepcote：协议 16、Runtime 单测 82、`agent_harness_acp` 17（过滤两个 `real_pi_` 自动探测）、`cloud_worker_architecture` 4、`managed_acp` 11、`turn_execution_v1` 1 通过。完成先到、持锁写进程、审批竞争、交接四例另重复 16 轮通过。架构用例不代表跨机验收。
+- ewe：未应用补丁的冻结副本 Core 126、Bridge 27 通过，`run.py` 三例通过。旧版生命周期结果单列如下。
 
-### 旧版 ewe 生命周期：原样 1/5，隔离修正后 5/5
+### 旧版 ewe 生命周期：此前原样 1/5，本次隔离修正后 5/5
 
-冻结副本的 `tests/worker_lifecycle.rs` 使用 ewe 锁定的旧嵌入式 Worker，不是 SC6 候选。在独立 HOME、TMPDIR 和不含 Pi 的 PATH 下，用 `--no-default-features --features web` 单线程运行两个 P0、两个 P3 及 `rejects_legacy`，过滤两个涉及 Pi 的用例。四个会话用例原样均超时。
+此前 SC6 快照（暂存源码 SHA-256 `bd3e1255b78307adc0d16bf27b092682936505c3e61dbc7203f24868ab92b3de`）的 `tests/worker_lifecycle.rs` 使用 ewe 锁定的旧嵌入式 Worker，不是 SC6 候选。在独立 HOME、TMPDIR 和不含 Pi 的 PATH 下，用 `--no-default-features --features web` 单线程运行两个 P0、两个 P3 及 `rejects_legacy`，过滤两个涉及 Pi 的用例。四个会话用例原样均超时。
 
 1. **共同阻塞点**：重连用例的 Python mock 收到 `initialize`、`session/new`、`session/set_config_option` 各一次，只回复前两个。ewe 仅投影两个 `phase_changed`，后端 Prompt 为 0。让 mock 对未实现的请求回复 JSON-RPC `-32601`（不回复通知）后，两个 P3 通过，两个 P0 继续到下列故障。
 2. **回放缺口**：Worker 发出 `events_truncated`，ewe 的 `crates/ewe-core/src/agent/streams.rs` 只认 `replay_truncated`。兼容实际事件名、标记 `history_incomplete` 并提示部分历史已过期后，重连、审批和尾部输出断言通过。
 3. **崩溃恢复**：续接失败后，同一 Session / Turn 的 `agent.turn_get` 返回 `interrupted=true`，但 ewe 的 `src/bootstrap.rs` 将回合标为 `Interrupted`。按此证据标为 `Unknown` 并提示核对结果后，崩溃恢复用例通过，未重发 Prompt。
 
-四个会话用例通过时仍有 8 次动态 MCP 请求被 `allowed_exec_prefixes` 拒绝并回退，后端收到 8 次 Prompt；未放宽权限。这不证明动态 MCP 可用。移除诊断计数后，在全新副本上复测 5 通过、2 过滤。**未修改 ewe 工作树或锁文件**；合入与复测仍需 ewe 侧完成，`run.py` 不应用上述修正。
+四个会话用例通过时仍有 8 次动态 MCP 请求被 `allowed_exec_prefixes` 拒绝并回退，后端收到 8 次 Prompt；未放宽权限。这不证明动态 MCP 可用。本次仅在 SC6.1 快照的另一份副本上应用既有外部补丁后复测，5 通过、2 过滤；未重跑未修正版本的旧生命周期测试。**未修改 ewe 工作树或锁文件**；合入与复测仍需 ewe 侧完成，`run.py` 不应用上述修正。
 
 ## 真实 Pi：仅由外部操作员显式运行
 
 在允许启动 Pi 的隔离机上，固定两仓候选提交，审计启动器、模型授权、硬只读限制和进程树归属后，运行 `python3 tests/sc6/run.py --pi-profile /path/to/profile.toml`。文件只含一个 Profile 本身（不含 `[worker]` 外层），必须指定 `preset = "pi"`、可执行的绝对 `binary`、`managed_execution = true`、`max_access = "read_only"` 和启动器实际支持的非空 `access_args.read_only`。不要照搬夹具参数。Worker 不继承调用者的凭据或 HOME；凭据由受信启动器从安全渠道取得，不能写入 Profile。
 
-此模式在 A 收到 `input_ack` 后发 Stop，不依赖夹具屏障。必须由可信的外部观察端在 `SC6_TRACE_DIR` 提供以下证据（临时目录随测试清除）：
+此模式只运行原有 A → Stop → B，A 收到 `input_ack` 后发 Stop，不运行夹具的迟到完成和 SIGKILL 场景。必须由可信的外部观察端在 `SC6_TRACE_DIR` 提供以下证据（临时目录随测试清除）：
 
 - `trace`：每次后端实际收到 Prompt 追加一行 JSON，字段 `kind="prompt"`、`slot`（A/B）、`sid`（原生会话的稳定匿名标识）、`pid`（Worker 启动的进程组长 PID）、`backend="pi-acp"`、`version`。不得用 RPC 发送次数推算。
 - `audit.json`：监测完整工作区写入后报告 `{"writes":0,"complete":true}`；不能只检查最终目录是否为空。观察端不能由模型写入或替换。正文、附件、凭据及完整命令行均不得进入证据和日志。

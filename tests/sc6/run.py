@@ -8,12 +8,13 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import time
 import tomllib
 
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-TEST = 'sheepcote::exec_v1::control::sc6::stop_then_continue'
+TEST_MODULE = 'sheepcote::exec_v1::control::sc6'
 
 
 def require(ok, message):
@@ -52,19 +53,28 @@ def profile_for(pi, evidence):
     return profile
 
 
-def check_evidence(root, pi):
+def check_evidence(root, pi, crash):
     evidence = root / 'evidence'
-    prompts = [e for e in map(json.loads, (evidence / 'trace').read_text().splitlines()) if e['kind'] == 'prompt']
-    require([p['slot'] for p in prompts] == ['A', 'B'], 'expected one backend prompt per run, in order')
-    a, b = prompts
-    require(a['sid'] and a['sid'] == b['sid'] and a['pid'] != b['pid'], 'native session or launcher mismatch')
+    trace = [json.loads(line) for line in (evidence / 'trace').read_text().splitlines()]
+    prompts = [e for e in trace if e['kind'] == 'prompt']
+    slots = ['A'] if crash else ['A', 'B']
+    require([p['slot'] for p in prompts] == slots, 'expected one backend prompt per run, in order')
+    require(prompts[0]['sid'] and len({p['sid'] for p in prompts}) == 1
+            and len({p['pid'] for p in prompts}) == len(slots), 'native session or launcher mismatch')
+    if not pi:
+        require(sum(e['kind'] == 'spawn' for e in trace) == len(slots), 'unexpected ACP launch')
+        require(sum(e['kind'] == 'session/cancel' for e in trace) == (0 if crash else 1), 'unexpected ACP cancel')
     for p in prompts:
         require(type(p['pid']) is int and p['pid'] > 1, 'invalid process group')
-        try:
-            os.killpg(p['pid'], 0)
-        except ProcessLookupError:
-            continue
-        raise SystemExit('ACP process group still alive')
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.killpg(p['pid'], 0)
+            except ProcessLookupError:
+                break
+            # An orphan after SIGKILL exits on stdin EOF, not via Worker settlement.
+            require(crash and time.monotonic() < deadline, 'ACP process group still alive')
+            time.sleep(0.01)
     require(not any((root / 'cwd').iterdir()), 'unexpected workspace changes')
     if pi:
         require(all(p['backend'] == 'pi-acp' and p['version'] for p in prompts), 'missing Pi identity')
@@ -72,15 +82,11 @@ def check_evidence(root, pi):
                 'missing or failed external workspace write audit')
     else:
         require(not (evidence / 'writes').exists(), 'fixture performed a write')
-    print('prompts=A:1,B:1 writes=0 native_session=same groups=gone', flush=True)
+    print('prompts=A:1 writes=0 group=gone' if crash else
+          'prompts=A:1,B:1 writes=0 native_session=same groups=gone', flush=True)
 
 
 def run(ewe, pi, root):
-    evidence = root / 'evidence'
-    evidence.mkdir()
-    profile = profile_for(pi, evidence)
-    (root / 'profile.json').write_text(json.dumps(profile))
-    (root / 'cwd').mkdir()
     copy = root / 'ewe'
     copy.mkdir()
     for name in ('Cargo.toml', 'Cargo.lock', 'docs/designs/turn_execution_v1_cases.json'):
@@ -108,14 +114,25 @@ def run(ewe, pi, root):
     with worker.open('rb') as f:
         print('worker sha256=', hashlib.file_digest(f, 'sha256').hexdigest(), flush=True)
     subprocess.run([worker, '--version'], check=True)
-    env.update(SC6_ROOT=str(root), SC6_WORKER=str(worker), SC6_MODE='pi' if pi else 'fixture')
-    subprocess.run(['cargo', 'test', '--offline', '--locked', '-p', 'ewe-bridges', '--lib', '--',
-                    '--exact', TEST, '--nocapture'], env=env, cwd=copy, check=True)
-    require((root / 'finished').exists(), 'SC6 did not run')
-    try:
-        check_evidence(root, pi)
-    except (OSError, ValueError, TypeError, KeyError):
-        raise SystemExit('Missing or invalid backend evidence') from None
+    for mode in (('pi',) if pi else ('cancel', 'complete', 'crash')):
+        case = root / mode
+        evidence = case / 'evidence'
+        evidence.mkdir(parents=True)
+        (case / 'cwd').mkdir()
+        profile = profile_for(pi, evidence)
+        if mode == 'complete':
+            profile['env']['FIXTURE_CANCEL_REASON'] = 'end_turn'
+        (case / 'profile.json').write_text(json.dumps(profile))
+        env.update(SC6_ROOT=str(case), SC6_WORKER=str(worker), SC6_MODE=mode)
+        test = 'worker_crash' if mode == 'crash' else 'stop_then_continue'
+        print('case=', mode, flush=True)
+        subprocess.run(['cargo', 'test', '--offline', '--locked', '-p', 'ewe-bridges', '--lib', '--',
+                        '--exact', f'{TEST_MODULE}::{test}', '--nocapture'], env=env, cwd=copy, check=True)
+        require((case / 'finished').exists(), 'SC6 did not run')
+        try:
+            check_evidence(case, pi, mode == 'crash')
+        except (OSError, ValueError, TypeError, KeyError):
+            raise SystemExit('Missing or invalid backend evidence') from None
     print('Pi probe only: review independent evidence before acceptance.' if pi else 'Fixture passed. Not Pi acceptance.')
 
 

@@ -1,9 +1,10 @@
 //! Compiled only inside the temporary ewe-bridges copy (see run.py).
-use super::{Control, Scope, new_id};
+use super::{Control, Reason, Scope, new_id};
 use crate::sheepcote::{exec_v1::runtime::AgentRuntime, transport::connect_local_ipc_framed};
 use anyhow::{Context, Result, ensure};
 use ewe_core::turn_scheduler::{
-    Command, PermissionState, RunState, SessionSpec, Snapshot, StopReason, TurnScheduler, Uuid,
+    Command, Disposition, PermissionState, RunState, SessionSpec, Snapshot, StopReason,
+    TurnScheduler, Uuid,
 };
 use serde_json::{Value, json};
 use sheepcote_core::ports::{
@@ -14,7 +15,10 @@ use sheepcote_runtime::{
     SessionConfig, SessionHandle, SessionHandler, SessionRegistry, spawn_framed_session,
 };
 use std::{env, fs, path::Path, process::Stdio, sync::Arc, time::Duration};
-use tokio::{process::Command as Process, time::timeout};
+use tokio::{
+    process::{Child, Command as Process},
+    time::timeout,
+};
 
 struct Client;
 
@@ -65,9 +69,126 @@ impl FrameReader for LoseStart<Box<dyn FrameReader>> {
 async fn stop_then_continue() -> Result<()> {
     let root = env::var("SC6_ROOT")?;
     let root = Path::new(&root);
-    let fixture = env::var("SC6_MODE")? == "fixture";
+    let mode = env::var("SC6_MODE")?;
+    ensure!(matches!(mode.as_str(), "cancel" | "complete" | "pi"));
     let store = TurnScheduler::open(&root.join("ewe.db"))?;
-    let domain = store.domain_id();
+    configure(root, store.domain_id())?;
+    let worker = start_worker(root, "ipc").await?;
+    let result = timeout(
+        Duration::from_secs(if mode == "pi" { 120 } else { 30 }),
+        exercise(root, store, &mode),
+    )
+    .await;
+    shutdown(worker).await?;
+    result??;
+    fs::write(root.join("finished"), "ok")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_crash() -> Result<()> {
+    ensure!(env::var("SC6_MODE")? == "crash");
+    let root = env::var("SC6_ROOT")?;
+    let root = Path::new(&root);
+    timeout(Duration::from_secs(30), crash_and_recover(root)).await??;
+    fs::write(root.join("finished"), "ok")?;
+    Ok(())
+}
+
+async fn crash_and_recover(root: &Path) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    let domain = new_id()?;
+    configure(root, domain)?;
+    let mut first = start_worker(root, "ipc").await?;
+    let (transport, _) = connect_local_ipc_framed(&root.join("ipc"), "sc6").await?;
+    let client = connect(transport);
+    let old = acquire(&client, domain, new_id()?).await?;
+    let opened = client
+        .call_rpc(
+            "agent.exec.session_open",
+            json!({
+                "scope":old.scope, "window_id":old.delivery.window_id, "operation_id":new_id()?,
+                "profile_id":"sc6", "cwd":root.join("cwd"), "extra_dirs":[],
+                "mcp_servers":[], "access":"read_only"
+            }),
+        )
+        .await?
+        .result
+        .context("open denied")?;
+    let binding = &opened["value"]["binding"];
+    let mut start = json!({
+        "scope":old.scope, "window_id":old.delivery.window_id, "operation_id":new_id()?, "binding":binding,
+        "prompt":[{"type":"text","text":"permission"}], "access":"read_only", "approval_mode":"interactive"
+    });
+    let accepted = client
+        .call_rpc("agent.exec.start", start.clone())
+        .await?
+        .result
+        .context("start denied")?;
+    let id = &accepted["operation_id"];
+    let turn = &accepted["value"]["turn_id"];
+    ensure!(id == &start["operation_id"] && turn.is_string());
+    loop {
+        let before = inspect(&client, &old.scope, binding).await?;
+        if before["execution"]["input_ack"] == true
+            && before["pending_permissions"][0]["state"] == "pending"
+        {
+            ensure!(
+                before["healthy"] == true && before["execution"]["phase"] == "waiting_permission"
+            );
+            ensure!(before["active_start_id"] == *id && before["execution"]["turn_id"] == *turn);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    first.start_kill()?;
+    ensure!(first.wait().await?.signal() == Some(9));
+
+    // Fresh readiness record and framed connection, but exactly the same Worker store.
+    let second = start_worker(root, "ipc2").await?;
+    let (transport, _) = connect_local_ipc_framed(&root.join("ipc2"), "sc6").await?;
+    let client = connect(transport);
+    let current = acquire(&client, domain, new_id()?).await?;
+    let scope = &current.scope;
+    ensure!(
+        scope.worker_store_id == old.scope.worker_store_id
+            && scope.control_generation != old.scope.control_generation
+    );
+    ensure!(current.delivery.window_id != old.delivery.window_id);
+    let receipt = client
+        .call_rpc(
+            "agent.exec.get_operation",
+            json!({"scope":scope,"operation_id":id}),
+        )
+        .await?
+        .result
+        .context("lost Start receipt")?;
+    let state = &receipt["execution"];
+    ensure!(receipt["operation_id"] == *id && receipt["value"] == accepted["value"]);
+    ensure!(state["start_id"] == *id && state["turn_id"] == *turn && state["binding"] == *binding);
+    ensure!(
+        state["phase"] == "unknown" && state["effects"] == "unknown" && state["released"] == false
+    );
+    ensure!(state["input_ack"] == true && state["stop_reason"].is_null());
+    let denied = async |request, reason| {
+        let response = client.call_rpc("agent.exec.start", request).await?;
+        ensure!(super::decode_control_response::<Value>(response) == Err(reason));
+        Ok::<_, anyhow::Error>(())
+    };
+    denied(start.clone(), Reason::StaleControl).await?;
+    start["scope"] = json!(scope);
+    start["window_id"] = json!(current.delivery.window_id);
+    denied(start.clone(), Reason::OperationConflict).await?;
+    start["operation_id"] = json!(new_id()?);
+    start["prompt"][0]["text"] = json!("done");
+    denied(start, Reason::SessionBusy).await?;
+    let after = check_session(&client, scope, binding, id).await?;
+    ensure!(after["healthy"] == false && after["execution"] == *state);
+    println!("SIGKILL: same Start/Turn, unknown, unreleased, pending=0, B blocked");
+    shutdown(second).await
+}
+
+fn configure(root: &Path, domain: Uuid) -> Result<()> {
     let profile: Value = serde_json::from_slice(&fs::read(root.join("profile.json"))?)?;
     let config = json!({"worker": {
         "machine_allowed_roots": [root.join("cwd")], "max_concurrent_agent_turns": 1,
@@ -75,6 +196,11 @@ async fn stop_then_continue() -> Result<()> {
         "agent_max_turn_duration_s": 90, "agent_cancel_grace_s": 3
     }});
     fs::write(root.join("worker.toml"), toml::to_string(&config)?)?;
+    Ok(())
+}
+
+async fn start_worker(root: &Path, generation: &str) -> Result<Child> {
+    let ipc = root.join(generation);
     let mut worker = Process::new(env::var("SC6_WORKER")?)
         .current_dir(root)
         .env_clear()
@@ -87,19 +213,19 @@ async fn stop_then_continue() -> Result<()> {
             "--machine-id",
             "local",
             "--generation",
-            "sc6",
+            generation,
         ])
         .arg("--state-dir")
         .arg(root.join("state"))
         .arg("--runtime-dir")
-        .arg(root.join("ipc"))
+        .arg(&ipc)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
     timeout(Duration::from_secs(10), async {
-        while !root.join("ipc/worker.json").exists() {
+        while !ipc.join("worker.json").exists() {
             ensure!(
                 worker.try_wait()?.is_none(),
                 "Worker exited before readiness"
@@ -109,11 +235,10 @@ async fn stop_then_continue() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    let result = timeout(
-        Duration::from_secs(if fixture { 30 } else { 120 }),
-        exercise(root, store, fixture),
-    )
-    .await;
+    Ok(worker)
+}
+
+async fn shutdown(mut worker: Child) -> Result<()> {
     ensure!(
         Process::new("kill")
             .arg("-TERM")
@@ -127,9 +252,18 @@ async fn stop_then_continue() -> Result<()> {
             .await??
             .success()
     );
-    result??;
-    fs::write(root.join("finished"), "ok")?;
     Ok(())
+}
+
+async fn inspect(client: &SessionHandle, scope: &Scope, binding: &Value) -> Result<Value> {
+    client
+        .call_rpc(
+            "agent.exec.inspect_session",
+            json!({"scope":scope, "binding":binding}),
+        )
+        .await?
+        .result
+        .context("inspect denied")
 }
 
 async fn check_session(
@@ -137,18 +271,11 @@ async fn check_session(
     scope: &Scope,
     binding: &Value,
     active: &Value,
-) -> Result<()> {
-    let inspection = client
-        .call_rpc(
-            "agent.exec.inspect_session",
-            json!({"scope":scope, "binding":binding}),
-        )
-        .await?
-        .result
-        .context("inspect denied")?;
+) -> Result<Value> {
+    let inspection = inspect(client, scope, binding).await?;
     ensure!(inspection["binding"] == *binding && inspection["active_start_id"] == *active);
     ensure!(inspection["pending_permissions"] == json!([]));
-    Ok(())
+    Ok(inspection)
 }
 
 async fn wait_for(
@@ -167,20 +294,34 @@ async fn wait_for(
     }
 }
 
-async fn exercise(root: &Path, store: TurnScheduler, fixture: bool) -> Result<()> {
-    let (transport, _) = connect_local_ipc_framed(&root.join("ipc"), "sc6").await?;
-    let lost = Arc::new(tokio::sync::OnceCell::new());
-    let client = spawn_framed_session(
+fn connect(transport: Box<dyn SessionTransport>) -> SessionHandle {
+    spawn_framed_session(
         PrincipalRecord::local_admin(),
-        Box::new(LoseStart(transport, lost.clone())),
+        transport,
         Arc::new(Client),
         SessionRegistry::new(),
         SessionConfig::client_default(),
-    );
-    let domain = store.domain_id();
-    let control = Control::acquire(client.clone(), "local", "sc6", domain, store.runtime_id())
+    )
+}
+
+async fn acquire(client: &SessionHandle, domain: Uuid, runtime: Uuid) -> Result<Control> {
+    Control::acquire(client.clone(), "local", "sc6", domain, runtime)
         .await
-        .map_err(|why| anyhow::anyhow!("control: {why:?}"))?;
+        .map_err(|why| anyhow::anyhow!("control: {why:?}"))
+}
+
+async fn exercise(root: &Path, store: TurnScheduler, mode: &str) -> Result<()> {
+    let fixture = mode != "pi";
+    let outcome = if mode == "complete" {
+        StopReason::Completed
+    } else {
+        StopReason::Cancelled
+    };
+    let (transport, _) = connect_local_ipc_framed(&root.join("ipc"), "sc6").await?;
+    let lost = Arc::new(tokio::sync::OnceCell::new());
+    let client = connect(Box::new(LoseStart(transport, lost.clone())));
+    let domain = store.domain_id();
+    let control = acquire(&client, domain, store.runtime_id()).await?;
     let scope = control.scope.clone();
     let caps = control.capabilities();
     println!(
@@ -310,7 +451,7 @@ async fn exercise(root: &Path, store: TurnScheduler, fixture: bool) -> Result<()
                 ensure!(Some(json!(permission.key.permission_id)) == pending);
             }
             let stop = new_id()?;
-            runtime
+            let receipt = runtime
                 .submit(
                     domain,
                     "operator",
@@ -321,15 +462,21 @@ async fn exercise(root: &Path, store: TurnScheduler, fixture: bool) -> Result<()
                     },
                 )
                 .await?;
+            ensure!(receipt.disposition == Disposition::Accepted);
             let command = submit(b, Some(stop));
             let id = new_id()?;
             let receipt = runtime.submit(domain, "operator", id, &command).await?;
             ensure!(runtime.submit(domain, "operator", id, &command).await? == receipt);
             stopped = true;
         }
+        if matches!(kind, "turn_finished" | "execution_released") {
+            ensure!(p["stop_reason"] == json!([outcome, StopReason::Completed][slot]));
+            if fixture {
+                ensure!(p["effects"] == "confirmed" && p["cancel_requested"] == (slot == 0));
+            }
+        }
         if kind == "turn_finished" {
             ensure!(!finished && stopped && p["released"] == false && pending.is_none());
-            ensure!(p["stop_reason"] == ["cancelled", "completed"][slot]);
             finished = true;
             if slot == 0 {
                 ensure!(p["cancel_reason"] == "user_stop");
@@ -371,7 +518,9 @@ async fn exercise(root: &Path, store: TurnScheduler, fixture: bool) -> Result<()
     ensure!(snapshot.runs.len() == 2 && snapshot.runs[0].released);
     ensure!(
         snapshot.runs[0].state == RunState::Stopped
-            && snapshot.runs[0].stop_reason == Some(StopReason::Cancelled)
+            && snapshot.runs[0].stop_reason == Some(outcome)
+            && snapshot.runs[0].turns.len() == 1
+            && snapshot.runs[0].turns[0].stop_reason == Some(outcome)
     );
     ensure!(
         snapshot.runs[1].state == RunState::Succeeded
@@ -379,6 +528,21 @@ async fn exercise(root: &Path, store: TurnScheduler, fixture: bool) -> Result<()
     );
     for (i, run) in snapshot.runs.iter().enumerate() {
         ensure!(json!(run.start_id) == starts[i] && json!(run.turn_id) == turn_ids[i]);
+    }
+    if fixture {
+        let late = runtime
+            .submit(
+                domain,
+                "operator",
+                new_id()?,
+                &Command::Stop {
+                    thread_id: thread,
+                    run_id: snapshot.runs[1].id,
+                },
+            )
+            .await?;
+        ensure!(late.disposition == Disposition::AlreadyDone);
+        ensure!(json!(runtime.snapshot(thread).await?.runs) == json!(snapshot.runs));
     }
     check_session(&client, &scope, &binding, &Value::Null).await?;
     runtime.shutdown().await?;

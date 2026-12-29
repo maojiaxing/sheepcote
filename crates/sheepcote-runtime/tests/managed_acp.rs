@@ -229,6 +229,40 @@ impl Fixture {
         self.ok("get_operation", self.request("get_a")).await
     }
 
+    async fn inspect(&self) -> Value {
+        self.ok(
+            "inspect_session",
+            json!({"scope":self.scope,"binding":self.binding}),
+        )
+        .await
+    }
+
+    async fn request_write(&self, mut start: Value) -> Value {
+        start["access"] = json!("workspace");
+        start["prompt"] = json!([{"type":"text","text":"permission"}]);
+        let a = self.ok("start", start).await;
+        let pending = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let p = self.inspect().await;
+                if let Some(pending) = p["pending_permissions"].get(0) {
+                    break pending.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(pending["tool_summary"], "edit");
+        assert_eq!(pending["start_id"], a["operation_id"]);
+        assert_eq!(pending["turn_id"], a["value"]["turn_id"]);
+        json!({
+            "scope":self.scope, "window_id":self.window, "operation_id":id(),
+            "start_id":pending["start_id"], "turn_id":pending["turn_id"],
+            "permission_id":pending["permission_id"], "permission_revision":pending["permission_revision"],
+            "decision":"allow"
+        })
+    }
+
     async fn released(&self, start: &Value) {
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
@@ -256,14 +290,17 @@ impl Fixture {
             .collect()
     }
 
-    async fn stage(&self, kind: &str) {
+    async fn stage(&self, kind: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(8), async {
-            while !self.events().iter().any(|v| v["kind"] == kind) {
+            loop {
+                if let Some(event) = self.events().into_iter().find(|v| v["kind"] == kind) {
+                    break event;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("stage {kind}: {:?}", self.events()));
+        .unwrap_or_else(|_| panic!("stage {kind}: {:?}", self.events()))
     }
 
     async fn state(&self, key: &str, value: Value) -> Value {
@@ -340,12 +377,7 @@ async fn watch_replays_commits_and_follows_live_permissions_until_handoff() {
         }
     }
     assert_eq!(events[0]["payload"]["phase"], "preparing");
-    let snapshot = f
-        .ok(
-            "inspect_session",
-            json!({"scope":f.scope,"binding":f.binding}),
-        )
-        .await;
+    let snapshot = f.inspect().await;
     assert_eq!(
         snapshot["pending_permissions"][0],
         events.last().unwrap()["payload"]
@@ -607,26 +639,14 @@ async fn accepted_retry_cancel_finish_release_then_b_and_historical_busy() {
     })
     .await
     .unwrap();
-    let inspect = f
-        .ok(
-            "inspect_session",
-            json!({"scope":f.scope,"binding":f.binding}),
-        )
-        .await;
-    assert_eq!(inspect["active_start_id"], b["operation_id"]);
+    assert_eq!(f.inspect().await["active_start_id"], b["operation_id"]);
     let mut old = f.request("cancel_a");
     old["operation_id"] = id();
     assert_eq!(
         f.ok("cancel", old).await["value"]["disposition"],
         "already_finished"
     );
-    let inspect = f
-        .ok(
-            "inspect_session",
-            json!({"scope":f.scope,"binding":f.binding}),
-        )
-        .await;
-    assert_eq!(inspect["active_start_id"], b["operation_id"]);
+    assert_eq!(f.inspect().await["active_start_id"], b["operation_id"]);
     let prompts: Vec<_> = f
         .events()
         .into_iter()
@@ -740,6 +760,138 @@ async fn workspace_capacity_and_old_start_share_the_reservation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_before_cancel_is_immutable_until_and_after_release() {
+    let Some(f) = Fixture::new("", 1).await else {
+        eprintln!("SKIP: node required");
+        return;
+    };
+    let hold = f.dir.path().join("hold_release");
+    std::fs::write(&hold, "").unwrap();
+    let mut start = f.request("start_a");
+    start["prompt"] = json!([{"type":"text","text":"done"}]);
+    f.ok("start", start).await;
+    f.stage("term").await;
+    let mut terminal = f.get().await;
+    assert_eq!(terminal["execution"]["stop_reason"], "completed");
+    assert_eq!(terminal["execution"]["cancel_requested"], false);
+    assert_eq!(terminal["execution"]["released"], false);
+    let cursor = f.inspect().await["cursor"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let late = f.ok("cancel", f.request("cancel_a")).await;
+    assert_eq!(late["value"]["disposition"], "already_finished");
+    assert_eq!(f.get().await, terminal);
+    std::fs::remove_file(hold).unwrap();
+    terminal["execution"]["released"] = json!(true);
+    assert_eq!(f.state("released", json!(true)).await, terminal);
+    assert_eq!(f.ok("cancel", f.request("cancel_a")).await, late);
+    assert_eq!(f.get().await, terminal);
+    // Only the release may advance the durable event cursor after completion.
+    assert_eq!(f.inspect().await["cursor"], (cursor + 1).to_string());
+    assert!(!f.events().iter().any(|e| e["kind"] == "session/cancel"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_writer_holds_workspace_and_slot_until_exit() {
+    use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
+    let Some(f) = Fixture::new("writer", 1).await else {
+        eprintln!("SKIP: node required");
+        return;
+    };
+    let mut b = f.request("start_b");
+    b["binding"] = f.open(f.dir.path().into()).await;
+    let hold = f.dir.path().join("hold_release");
+    std::fs::write(&hold, "").unwrap();
+    let mut reply = f.request_write(f.request("start_a")).await;
+    let allowed = f.ok("permission_reply", reply.clone()).await;
+    assert_eq!(allowed["value"]["disposition"], "allowed");
+    let writer = f.stage("write").await;
+    let group = Pid::from_raw(writer["pid"].as_i64().unwrap() as i32);
+    f.ok("cancel", f.request("cancel_a")).await;
+    assert_eq!(f.stage("term").await["pid"], writer["pid"]);
+    assert_eq!(f.ok("permission_reply", reply.clone()).await, allowed);
+    reply["operation_id"] = id();
+    f.denied("permission_reply", reply, "permission_stale")
+        .await;
+    let active = f.inspect().await;
+    assert_eq!(active["pending_permissions"], json!([]));
+    assert_eq!(active["execution"]["stop_reason"], "cancelled");
+    assert_eq!(active["execution"]["effects"], "unknown");
+    assert_eq!(active["execution"]["released"], false);
+    f.denied("start", b.clone(), "capacity").await;
+    b["operation_id"] = id();
+    b["access"] = json!("workspace");
+    f.denied("start", b.clone(), "workspace_busy").await;
+    killpg(group, None).unwrap();
+    std::fs::remove_file(hold).unwrap();
+    let released = f.state("released", json!(true)).await;
+    assert_eq!(released["execution"]["effects"], "unknown");
+    assert_eq!(killpg(group, None), Err(Errno::ESRCH));
+    b["operation_id"] = id();
+    b["prompt"] = json!([{"type":"text","text":"done"}]);
+    let next = f.ok("start", b).await;
+    f.released(&next["operation_id"]).await;
+    assert_eq!(std::fs::read(f.dir.path().join("writes")).unwrap(), b"x");
+    assert_eq!(
+        f.events()
+            .iter()
+            .filter(|e| e["kind"] == "permission_answer")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cancel_and_approval_resolve_once() {
+    let Some(f) = Fixture::new("writer", 1).await else {
+        eprintln!("SKIP: node required");
+        return;
+    };
+    let reply = f.request_write(f.request("start_a")).await;
+    let (answer, cancel) = tokio::join!(
+        f.call("permission_reply", reply.clone()),
+        f.ok("cancel", f.request("cancel_a")),
+    );
+    assert_eq!(cancel["value"]["disposition"], "requested");
+    let retry = f.call("permission_reply", reply.clone()).await;
+    assert_eq!(retry["result"], answer["result"]);
+    assert_eq!(retry["error"]["data"], answer["error"]["data"]);
+    let (_, mut watch) = f
+        .subscribe("watch", json!({"scope":f.scope,"after_cursor":"0"}))
+        .await;
+    let mut states = vec![];
+    let settled = loop {
+        let event = watch.event().await;
+        if event["kind"] == "permission_changed" {
+            assert_eq!(event["payload"]["permission_id"], reply["permission_id"]);
+            states.push(event["payload"]["state"].clone());
+        } else if event["kind"] == "execution_released" {
+            break event["payload"].clone();
+        }
+    };
+    assert_eq!(settled["stop_reason"], "cancelled");
+    assert_eq!(f.inspect().await["pending_permissions"], json!([]));
+    let writes = f.dir.path().join("writes");
+    if answer["result"]["value"]["disposition"] == "allowed" {
+        assert_eq!(states, ["pending", "allowed"]);
+        // Cancel can still win the final tool check after the decision commits.
+        if writes.exists() {
+            assert_eq!(std::fs::read(writes).unwrap(), b"x");
+            assert_eq!(settled["effects"], "unknown");
+        }
+    } else {
+        assert_eq!(
+            answer["error"]["data"]["details"]["reason"],
+            "permission_stale"
+        );
+        assert_eq!(states, ["pending", "revoked"]);
+        assert!(!writes.exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scoped_permissions_are_revision_bound_and_revoked_by_cancel_or_handoff() {
     let Some(mut f) = Fixture::new("", 2).await else {
         eprintln!("SKIP: node required");
@@ -748,33 +900,16 @@ async fn scoped_permissions_are_revision_bound_and_revoked_by_cancel_or_handoff(
     for action in ["allow", "cancel", "handoff"] {
         let mut start = f.request("start_a");
         start["operation_id"] = id();
-        start["access"] = json!("workspace");
-        start["prompt"] = json!([{"type":"text","text":"permission"}]);
-        let a = f.ok("start", start).await;
-        let pending = tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                let p = f
-                    .ok(
-                        "inspect_session",
-                        json!({"scope":f.scope,"binding":f.binding}),
-                    )
-                    .await;
-                if !p["pending_permissions"].as_array().unwrap().is_empty() {
-                    break p["pending_permissions"][0].clone();
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(pending["tool_summary"], "edit");
-        let mut reply = json!({"scope":f.scope,"window_id":f.window,"operation_id":id(),"start_id":a["operation_id"],"turn_id":a["value"]["turn_id"],"permission_id":pending["permission_id"],"permission_revision":"999","decision":"allow"});
+        let mut reply = f.request_write(start).await;
+        let start_id = reply["start_id"].clone();
+        let revision = reply["permission_revision"].clone();
+        reply["permission_revision"] = json!("999");
         f.denied("permission_reply", reply.clone(), "permission_stale")
             .await;
         reply["operation_id"] = id();
-        reply["permission_revision"] = pending["permission_revision"].clone();
+        reply["permission_revision"] = revision;
         if action == "cancel" {
-            f.ok("cancel",json!({"scope":f.scope,"window_id":f.window,"operation_id":id(),"target_start_id":a["operation_id"],"reason":"user_stop"})).await;
+            f.ok("cancel",json!({"scope":f.scope,"window_id":f.window,"operation_id":id(),"target_start_id":start_id,"reason":"user_stop"})).await;
             f.denied("permission_reply", reply, "permission_stale")
                 .await;
         } else if action == "handoff" {
@@ -782,7 +917,7 @@ async fn scoped_permissions_are_revision_bound_and_revoked_by_cancel_or_handoff(
                 .subscribe(
                     "output_attach",
                     json!({
-                        "scope":f.scope, "start_id":a["operation_id"], "after_seq":"0"
+                        "scope":f.scope, "start_id":start_id, "after_seq":"0"
                     }),
                 )
                 .await;
@@ -811,6 +946,13 @@ async fn scoped_permissions_are_revision_bound_and_revoked_by_cancel_or_handoff(
             let grant = f.ok("control_acquire", acquire.clone()).await;
             acquire.as_object_mut().unwrap().remove("request_id");
             acquire["control_generation"] = grant["control_generation"].clone();
+            f.denied("start", f.request("start_b"), "stale_control")
+                .await;
+            let mut cancel = f.request("cancel_a");
+            cancel["target_start_id"] = f.request("start_b")["operation_id"].clone();
+            f.denied("cancel", cancel, "stale_control").await;
+            f.denied("permission_reply", reply.clone(), "stale_control")
+                .await;
             f.scope = acquire;
             f.window = grant["window_id"].clone();
             reply["scope"] = f.scope.clone();
@@ -826,8 +968,14 @@ async fn scoped_permissions_are_revision_bound_and_revoked_by_cancel_or_handoff(
             f.denied("permission_reply", reply, "permission_stale")
                 .await;
         }
-        f.released(&a["operation_id"]).await;
+        f.released(&start_id).await;
     }
+    // The stale Start and Cancel must not have consumed or prevented B's ID.
+    let mut next = f.request("start_b");
+    next["prompt"][0]["text"] = json!("done");
+    let b = f.ok("start", next).await;
+    f.released(&b["operation_id"]).await;
+    assert_eq!(f.inspect().await["execution"]["stop_reason"], "completed");
     assert_eq!(
         std::fs::read_to_string(f.dir.path().join("writes")).unwrap(),
         "x"

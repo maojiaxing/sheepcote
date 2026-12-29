@@ -10,6 +10,7 @@ process.on('SIGTERM', () => {
   event('term');
   if (fs.existsSync(root+'/hold_release')) {
     if (stage === 'sc6') fs.writeFileSync(root+'/holding', String(process.pid));
+    setTimeout(() => process.exit(2), 5000).unref(); // Bound the hold even if the test driver dies.
     const timer = setInterval(() => { if (!fs.existsSync(root+'/hold_release')) {clearInterval(timer);process.exit(0)} },10);
   } else process.exit(0);
 });
@@ -18,8 +19,11 @@ rl.on('line', line => {
   const m = JSON.parse(line), p = m.params || {};
   if (!m.method) {
     event('permission_answer',{outcome:m.result?.outcome});
-    if (m.result?.outcome?.optionId === 'once') fs.appendFileSync(root+'/writes','x');
-    if (stage === 'sc6') return; // Wait for session/cancel after revocation.
+    if (m.result?.outcome?.optionId === 'once') {
+      fs.appendFileSync(root+'/writes','x');
+      event('write');
+    }
+    if (stage === 'sc6' || stage === 'writer') return; // Wait for session/cancel even after an answer.
     return idle('end_turn');
   }
   event(m.method);
@@ -50,6 +54,6 @@ rl.on('line', line => {
     chunk('answer');
     return;
   }
-  if (m.method === 'session/cancel') return idle('cancelled');
+  if (m.method === 'session/cancel') return idle(process.env.FIXTURE_CANCEL_REASON || 'cancelled');
   if (m.id !== undefined) reply({});
 });
