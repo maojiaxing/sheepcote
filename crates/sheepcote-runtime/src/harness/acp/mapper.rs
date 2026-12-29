@@ -819,21 +819,21 @@ pub fn parse_background_work(v: &Value) -> Option<Vec<AgentBackgroundWork>> {
         .filter_map(|item| {
             let kind = item.get("type").and_then(Value::as_str)?;
             match kind {
-                "terminal" => non_empty_str(item.get("terminalId")).map(|id| {
-                    AgentBackgroundWork::Terminal {
+                "terminal" => {
+                    non_empty_str(item.get("terminalId")).map(|id| AgentBackgroundWork::Terminal {
                         terminal_id: id.to_string(),
-                    }
-                }),
-                "tool_call" => non_empty_str(item.get("toolCallId")).map(|id| {
-                    AgentBackgroundWork::ToolCall {
+                    })
+                }
+                "tool_call" => {
+                    non_empty_str(item.get("toolCallId")).map(|id| AgentBackgroundWork::ToolCall {
                         tool_call_id: id.to_string(),
-                    }
-                }),
-                "subagent" => non_empty_str(item.get("sessionId")).map(|id| {
-                    AgentBackgroundWork::Subagent {
+                    })
+                }
+                "subagent" => {
+                    non_empty_str(item.get("sessionId")).map(|id| AgentBackgroundWork::Subagent {
                         session_id: id.to_string(),
-                    }
-                }),
+                    })
+                }
                 other if !other.is_empty() => Some(AgentBackgroundWork::Other {
                     work_type: other.to_string(),
                 }),
@@ -844,7 +844,9 @@ pub fn parse_background_work(v: &Value) -> Option<Vec<AgentBackgroundWork>> {
     Some(items)
 }
 
-pub(super) fn parse_state_update(obj: &serde_json::Map<String, Value>) -> Option<SubagentWorkState> {
+pub(super) fn parse_state_update(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<SubagentWorkState> {
     let state = non_empty_str(obj.get("state"))?.to_string();
     let stop_reason = non_empty_str(obj.get("stopReason")).map(str::to_owned);
     let background = obj.get("background").and_then(parse_background_work);
@@ -1032,7 +1034,10 @@ pub struct AcpEventMapper {
 
 impl AcpEventMapper {
     pub fn new(startup_banner: Option<String>) -> Self {
-        Self::with_subagents(startup_banner, Arc::new(Mutex::new(SubagentRegistry::default())))
+        Self::with_subagents(
+            startup_banner,
+            Arc::new(Mutex::new(SubagentRegistry::default())),
+        )
     }
 
     pub fn with_subagents(
@@ -1519,11 +1524,13 @@ impl AcpEventMapper {
                             self.child_session_scopes
                                 .insert(child_sid.clone(), tool_call_id.clone());
                             if let Some(ref parent_sid) = self.session_id {
-                                if let Some(ev) = self.subagents.lock().unwrap().ensure_legacy_child(
-                                    parent_sid,
-                                    &child_sid,
-                                    Some(tool_call_id.as_str()),
-                                ) {
+                                if let Some(ev) =
+                                    self.subagents.lock().unwrap().ensure_legacy_child(
+                                        parent_sid,
+                                        &child_sid,
+                                        Some(tool_call_id.as_str()),
+                                    )
+                                {
                                     synthetic_announcements.push((EventScope::default(), ev));
                                 }
                             }
@@ -2088,9 +2095,14 @@ mod tests {
             } if session_id == "child_s1" && parent_session_id == "parent_s1"
         ));
         assert!(tc_ev[1].0.is_root());
-        assert!(matches!(&tc_ev[1].1, AgentTurnStreamEvent::ToolCall { tool_call_id, .. } if tool_call_id == "tc_sub_1"));
+        assert!(
+            matches!(&tc_ev[1].1, AgentTurnStreamEvent::ToolCall { tool_call_id, .. } if tool_call_id == "tc_sub_1")
+        );
         assert_eq!(
-            mapper.resolve_session_scope("child_s1").tool_call_id.as_deref(),
+            mapper
+                .resolve_session_scope("child_s1")
+                .tool_call_id
+                .as_deref(),
             Some("tc_sub_1")
         );
 
@@ -2179,7 +2191,10 @@ mod tests {
                 assert_eq!(state.as_deref(), Some("running"));
                 // Unset cwd / additionalDirectories inherit from root
                 assert_eq!(cwd.as_deref(), Some("/repo"));
-                assert_eq!(additional_directories.as_deref(), Some(&["/shared".to_string()][..]));
+                assert_eq!(
+                    additional_directories.as_deref(),
+                    Some(&["/shared".to_string()][..])
+                );
             }
             other => panic!("expected SubagentUpdated, got {other:?}"),
         }
@@ -2260,7 +2275,10 @@ mod tests {
         }));
         match &tc[0].1 {
             AgentTurnStreamEvent::ToolCall { session_refs, .. } => {
-                assert_eq!(session_refs, &vec!["child_1".to_string(), "unannounced_session".to_string()]);
+                assert_eq!(
+                    session_refs,
+                    &vec!["child_1".to_string(), "unannounced_session".to_string()]
+                );
             }
             other => panic!("expected ToolCall, got {other:?}"),
         }
@@ -2475,7 +2493,10 @@ mod tests {
         }));
         assert_eq!(grand_ev.len(), 1);
         assert_eq!(grand_ev[0].0.session_id.as_deref(), Some("grand_2"));
-        assert_eq!(grand_ev[0].0.tool_call_id.as_deref(), Some("tc_child_spawn"));
+        assert_eq!(
+            grand_ev[0].0.tool_call_id.as_deref(),
+            Some("tc_child_spawn")
+        );
         assert!(matches!(
             &grand_ev[0].1,
             AgentTurnStreamEvent::UserMessage { message_id, text }
@@ -2522,7 +2543,10 @@ mod tests {
                 if title == "Run background explorer" && status == "completed"
         ));
         assert_eq!(
-            idle_mapper.resolve_session_scope("v1_child_sid").tool_call_id.as_deref(),
+            idle_mapper
+                .resolve_session_scope("v1_child_sid")
+                .tool_call_id
+                .as_deref(),
             Some("tc_v1")
         );
     }

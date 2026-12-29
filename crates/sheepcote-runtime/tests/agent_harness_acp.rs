@@ -13,10 +13,10 @@ use sheepcote_core::ports::{
 use sheepcote_proto::frame::{Frame, FrameKind};
 use sheepcote_proto::methods::{
     AgentAccessLevel, AgentProfileListResult, AgentPromptBlock, AgentResumeReplayMode,
-    AgentSessionRecord, AgentSubagentStatusResult,
-    AgentTurnAttachResult, AgentTurnClientFrame, AgentTurnStartResult, AgentTurnState,
-    AgentTurnStreamEnvelope, AgentTurnStreamEvent, ApprovalMode, EventPayload, FeatureFlag,
-    InboxMessage, InboxState, McpServerSpec, NamespaceAccess,
+    AgentSessionRecord, AgentSubagentStatusResult, AgentTurnAttachResult, AgentTurnClientFrame,
+    AgentTurnStartResult, AgentTurnState, AgentTurnStreamEnvelope, AgentTurnStreamEvent,
+    ApprovalMode, EventPayload, FeatureFlag, InboxMessage, InboxState, McpServerSpec,
+    NamespaceAccess,
 };
 use sheepcote_proto::rpc::{ErrorKind, RpcId, RpcRequest, RpcResponse};
 use sheepcote_runtime::harness::acp::AcpHarness;
@@ -3245,7 +3245,11 @@ async fn ewe_p0_turn_get_live_evicted_interrupted_and_auth_isolation() {
             ),
         )
         .await;
-    assert!(tg_evicted_resp.error.is_none(), "{:?}", tg_evicted_resp.error);
+    assert!(
+        tg_evicted_resp.error.is_none(),
+        "{:?}",
+        tg_evicted_resp.error
+    );
     let tg_evicted: AgentTurnGetResult =
         serde_json::from_value(tg_evicted_resp.result.unwrap()).unwrap();
     assert_eq!(tg_evicted.state, AgentTurnState::Completed);
@@ -4169,11 +4173,10 @@ async fn hosted_subagent_semaphore_isolation_depth_access_guard_and_cascade_canc
         mk("grandchild", Some("child"), AgentAccessLevel::ReadOnly),
     );
     // Access escalation (Full > Workspace) must be forbidden
-    let err_access =
-        validate_child_session_chain("root", Some(AgentAccessLevel::Full), |id| {
-            sessions.get(id).cloned()
-        })
-        .unwrap_err();
+    let err_access = validate_child_session_chain("root", Some(AgentAccessLevel::Full), |id| {
+        sessions.get(id).cloned()
+    })
+    .unwrap_err();
     assert_eq!(err_access.kind(), ErrorKind::Forbidden);
     // Inheriting access defaults to parent's access
     let (_, inherited) =
@@ -4776,7 +4779,9 @@ rl.on("line", (line) => {
         native_session_id: None,
         cwd: Some(workdir.to_string_lossy().into_owned()),
         extra_dirs: vec![],
-        prompt: vec![AgentPromptBlock::Text { text: "turn1".into() }],
+        prompt: vec![AgentPromptBlock::Text {
+            text: "turn1".into(),
+        }],
         model: None,
         effort: None,
         mode: None,
@@ -4813,7 +4818,9 @@ rl.on("line", (line) => {
         native_session_id: Some("v2_root".into()),
         cwd: Some(workdir.to_string_lossy().into_owned()),
         extra_dirs: vec![],
-        prompt: vec![AgentPromptBlock::Text { text: "turn2".into() }],
+        prompt: vec![AgentPromptBlock::Text {
+            text: "turn2".into(),
+        }],
         model: None,
         effort: None,
         mode: None,
@@ -4939,8 +4946,8 @@ rl.on("line", (line) => {
 }
 
 #[tokio::test]
-async fn acp_v2_detached_background_subagent_session_attach_permissions_cancel_and_reaper_guard_e2e()
-{
+async fn acp_v2_detached_background_subagent_session_attach_permissions_cancel_and_reaper_guard_e2e(
+) {
     use sheepcote_proto::methods::{AgentBackgroundWork, AgentSessionAttachResult};
 
     let dir = tempfile::tempdir().unwrap();
@@ -5276,7 +5283,10 @@ rl.on("line", async (line) => {{
         }
     })
     .await;
-    assert!(turn1_done, "Turn 1 must complete foreground work while child stays in background");
+    assert!(
+        turn1_done,
+        "Turn 1 must complete foreground work while child stays in background"
+    );
 
     // Wait until Worker reports zero active turns (proving parent is completely idle)
     for _ in 0..40 {
@@ -5402,9 +5412,11 @@ rl.on("line", async (line) => {{
                         }
                         if env.scope_session_id.is_none()
                             && background.as_deref()
-                                == Some(&[AgentBackgroundWork::Subagent {
-                                    session_id: "bg_child_1".into(),
-                                }][..])
+                                == Some(
+                                    &[AgentBackgroundWork::Subagent {
+                                        session_id: "bg_child_1".into(),
+                                    }][..],
+                                )
                         {
                             // Initial idle snapshot with active background subagent observed.
                         }
@@ -5417,7 +5429,10 @@ rl.on("line", async (line) => {{
     .await
     .expect("timed out waiting for detached background subagent lifecycle");
 
-    assert!(saw_subagent_announcement, "must see SubagentUpdated on session_attach");
+    assert!(
+        saw_subagent_announcement,
+        "must see SubagentUpdated on session_attach"
+    );
     assert!(
         saw_mirrored_session_ref_tool,
         "must mirror root ToolCall carrying session_refs onto session_attach"
@@ -5442,7 +5457,10 @@ rl.on("line", async (line) => {{
         saw_child_cancelled,
         "CancelSubagent while root is idle must cancel bg_child_1"
     );
-    assert!(saw_bg_drained, "root must report background: [] after child cancels");
+    assert!(
+        saw_bg_drained,
+        "root must report background: [] after child cancels"
+    );
 
     // Closing the session closes the attached session stream cleanly!
     let close_r = client
@@ -5464,7 +5482,10 @@ rl.on("line", async (line) => {{
     })
     .await
     .unwrap_or(false);
-    assert!(saw_close, "agent.session_close must cleanly close session_attach channel");
+    assert!(
+        saw_close,
+        "agent.session_close must cleanly close session_attach channel"
+    );
 
     worker.shutdown();
     cloud.shutdown();
@@ -5789,15 +5810,19 @@ rl.on("line", (line) => {{
     assert_eq!(status.error_message.as_deref(), Some("lint failed"));
     assert_eq!(
         status.background,
-        Some(vec![sheepcote_proto::methods::AgentBackgroundWork::Subagent {
-            session_id: "grand_bg_1".into()
-        }])
+        Some(vec![
+            sheepcote_proto::methods::AgentBackgroundWork::Subagent {
+                session_id: "grand_bg_1".into()
+            }
+        ])
     );
     assert_eq!(
         status.cwd.as_deref(),
         Some(canon_child_wt.to_string_lossy().as_ref())
     );
-    let opts = status.config_options.expect("include_options should return config_options");
+    let opts = status
+        .config_options
+        .expect("include_options should return config_options");
     assert_eq!(opts.len(), 1);
     assert_eq!(opts[0].id, "model");
     assert_eq!(opts[0].current_value, "anthropic/claude-opus-5");

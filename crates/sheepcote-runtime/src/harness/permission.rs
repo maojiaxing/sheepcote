@@ -746,8 +746,14 @@ mod tests {
                     CancellationToken::new(),
                 )
                 .await;
-            assert!(!dec.is_allowed(), "kind {kind:?} must be denied in ReadOnly");
-            assert!(!pending.has_pending(), "denied request must never enter pending");
+            assert!(
+                !dec.is_allowed(),
+                "kind {kind:?} must be denied in ReadOnly"
+            );
+            assert!(
+                !pending.has_pending(),
+                "denied request must never enter pending"
+            );
         }
 
         let (_, events, _) = log.read_after(0);
@@ -759,9 +765,8 @@ mod tests {
             })
             .collect();
         assert_eq!(warnings.len(), 7);
-        assert!(warnings
-            .iter()
-            .all(|w| w.starts_with("read_only access policy auto-denied permission request: Mutating op ")));
+        assert!(warnings.iter().all(|w| w
+            .starts_with("read_only access policy auto-denied permission request: Mutating op ")));
 
         // Explicit read-only kinds inside allowed_roots are NOT blocked by ReadOnly guard.
         for (i, kind) in ["read", "search", "list", "fetch_readonly"]
@@ -786,7 +791,10 @@ mod tests {
                     CancellationToken::new(),
                 )
                 .await;
-            assert!(dec.is_allowed(), "read-only kind `{kind}` should be allowed");
+            assert!(
+                dec.is_allowed(),
+                "read-only kind `{kind}` should be allowed"
+            );
         }
 
         // Workspace + Policy still allows edit/execute as before.

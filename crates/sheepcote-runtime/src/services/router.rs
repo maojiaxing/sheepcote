@@ -4518,11 +4518,9 @@ impl WorkerRuntime {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
                     let effective_access = if let Some(ref pid) = parent_session_id {
-                        match crate::services::validate_child_session_chain(
-                            pid,
-                            p.access,
-                            |id| self.local_sessions.get(id),
-                        ) {
+                        match crate::services::validate_child_session_chain(pid, p.access, |id| {
+                            self.local_sessions.get(id)
+                        }) {
                             Ok((parent, access)) => {
                                 if !local_session_owned_by(&ctx.principal, &parent) {
                                     return RpcResponse::err(

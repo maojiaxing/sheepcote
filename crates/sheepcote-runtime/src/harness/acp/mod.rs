@@ -205,8 +205,7 @@ impl AcpHarness {
                 continue;
             }
             let mut agent_info = parse_initialize_result(&res);
-            agent_info.capabilities.read_only_cli_enforced =
-                read_only_cli_enforced(&self.profile);
+            agent_info.capabilities.read_only_cli_enforced = read_only_cli_enforced(&self.profile);
             let valid = match res.get("protocolVersion") {
                 Some(v) => v == 1 || (requested == 2 && v == 2),
                 None => res["agentCapabilities"].is_object() || res["agentInfo"].is_object(),
@@ -1372,9 +1371,8 @@ impl Harness for AcpHarness {
             idle_session.map(|idle| {
                 let (idle_ev_tx, idle_ev_rx) =
                     tokio::sync::mpsc::unbounded_channel::<(EventScope, AgentTurnStreamEvent)>();
-                let idle_mapper = Arc::new(Mutex::new(
-                    mapper_state.lock().unwrap().into_idle_mapper(),
-                ));
+                let idle_mapper =
+                    Arc::new(Mutex::new(mapper_state.lock().unwrap().into_idle_mapper()));
                 let idle_mapper_cb = Arc::clone(&idle_mapper);
                 let idle_bg_flag = Arc::clone(&entry.has_active_background);
                 let idle_notif: codec::NotificationHandler =
@@ -1535,9 +1533,9 @@ impl Harness for AcpHarness {
             )
             .await
             .map_err(|(code, msg)| match code {
-                -32601 => HarnessError::Unsupported(format!(
-                    "ACP session/status not supported ({msg})"
-                )),
+                -32601 => {
+                    HarnessError::Unsupported(format!("ACP session/status not supported ({msg})"))
+                }
                 -32002 => HarnessError::NotFound(format!(
                     "subagent session `{child_native_session_id}` not found: {msg}"
                 )),

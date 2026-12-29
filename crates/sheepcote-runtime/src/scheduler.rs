@@ -168,7 +168,13 @@ impl OutboundScheduler {
 
     /// Returns all currently open `Ch >= 1` channel IDs tracked by this scheduler.
     pub fn open_channel_ids(&self) -> Vec<u32> {
-        self.state.lock().unwrap().channels.keys().copied().collect()
+        self.state
+            .lock()
+            .unwrap()
+            .channels
+            .keys()
+            .copied()
+            .collect()
     }
 
     /// Removes channel state after final close/teardown.

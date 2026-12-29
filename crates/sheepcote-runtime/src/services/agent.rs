@@ -765,7 +765,10 @@ impl AgentService {
     }
 
     /// Returns `(machine_id, session_id, turn_id)` for all active descendant turns under `parent_session_id`.
-    pub fn active_descendant_turns(&self, parent_session_id: &str) -> Vec<(String, String, String)> {
+    pub fn active_descendant_turns(
+        &self,
+        parent_session_id: &str,
+    ) -> Vec<(String, String, String)> {
         let Ok(sessions) = self.storage.list_agent_sessions() else {
             return Vec::new();
         };

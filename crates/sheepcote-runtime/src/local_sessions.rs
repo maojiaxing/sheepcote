@@ -31,7 +31,9 @@ pub(crate) struct WeakLocalSessionStore {
 
 impl WeakLocalSessionStore {
     pub(crate) fn upgrade(&self) -> Option<LocalSessionStore> {
-        self.inner.upgrade().map(|inner| LocalSessionStore { inner })
+        self.inner
+            .upgrade()
+            .map(|inner| LocalSessionStore { inner })
     }
 }
 

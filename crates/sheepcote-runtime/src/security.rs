@@ -1111,6 +1111,6 @@ mod worker_sandbox {
 }
 
 #[cfg(feature = "worker")]
-pub use worker_sandbox::WorkerLocalSandbox;
-#[cfg(feature = "worker")]
 pub(crate) use worker_sandbox::resolve_user_home_dir;
+#[cfg(feature = "worker")]
+pub use worker_sandbox::WorkerLocalSandbox;

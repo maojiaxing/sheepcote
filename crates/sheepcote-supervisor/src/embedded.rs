@@ -8,7 +8,9 @@
 use crate::client::ServiceEnsureResult;
 use crate::driver::{AdoptionOutcome, DriverContext, DriverRegistry, SpawnPlan};
 use crate::ipc::LocalStream;
-use crate::layout::{atomic_write_bytes_io, AppLayout, BootGuard, BootRollbackRecord, VersionState};
+use crate::layout::{
+    atomic_write_bytes_io, AppLayout, BootGuard, BootRollbackRecord, VersionState,
+};
 use crate::process::{
     is_service_lock_held, now_unix_ms, sync_dir, LiveProcess, ServiceRuntimeRecord,
 };
@@ -840,10 +842,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(
-            !process_is_alive(started1.pid),
-            "stopped process must exit"
-        );
+        assert!(!process_is_alive(started1.pid), "stopped process must exit");
         drop(emb1);
 
         // Recreate a brand-new EmbeddedSupervisor instance against the same runtime_dir.

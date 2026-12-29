@@ -501,7 +501,11 @@ async fn probe_binary_supports_flag(bin_path: &Path, flag: &str) -> Result<bool,
     let output = run_probe_command(bin_path, "--help", Duration::from_secs(5)).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let first_err = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let first_err = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
         return Err(format!(
             "`--help` exited with {}: {first_err}",
             output.status
