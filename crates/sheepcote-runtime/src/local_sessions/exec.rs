@@ -32,6 +32,7 @@ pub(super) struct Control {
     // Credentials are scoped to a live Worker, never serialized into a Session or receipt.
     session_mcp: HashMap<ExecId, Vec<McpServerSpec>>,
     boot: Option<ExecId>,
+    sweep_after: Option<(String, String, String)>,
 }
 
 pub(crate) struct Worker<'a> {
@@ -108,11 +109,9 @@ fn parse<T: DeserializeOwned>(params: &Value) -> Result<T> {
     T::deserialize(params).map_err(|_| fail(Reason::InvalidSpec))
 }
 
-/// Plain local RPCs share conn_id 0. Only a framed connection can own a lease.
+/// The router has authenticated either a local caller or the bound upstream tunnel.
 pub(crate) fn control_channel(ctx: &CallContext) -> bool {
-    ctx.transport_kind == sheepcote_core::ports::TransportKind::Local
-        && ctx.is_framed
-        && ctx.conn_id != 0
+    ctx.is_framed && ctx.conn_id != 0
 }
 
 pub(crate) fn authorized(ctx: &CallContext, method: &str) -> bool {
@@ -120,6 +119,36 @@ pub(crate) fn authorized(ctx: &CallContext, method: &str) -> bool {
     p.is_admin()
         || (p.roles.iter().any(|role| role == "member")
             && crate::security::pattern_list_matches(&p.allowed_methods, method))
+}
+
+pub(crate) fn control_allowed(ctx: &CallContext) -> bool {
+    control_channel(ctx)
+        && [
+            "agent.exec.control_acquire",
+            "agent.exec.control_renew",
+            "agent.exec.control_release",
+        ]
+        .iter()
+        .all(|m| authorized(ctx, m))
+}
+
+pub(crate) fn managed_allowed(ctx: &CallContext) -> bool {
+    [
+        "agent.exec.start",
+        "agent.exec.cancel",
+        "agent.exec.session_open",
+        "agent.exec.session_close",
+        "agent.exec.inspect_session",
+        "agent.exec.get_operation",
+        "agent.exec.ack",
+        "agent.exec.list_unsettled",
+    ]
+    .iter()
+    .all(|m| authorized(ctx, m))
+}
+
+pub(crate) fn replay_allowed(ctx: &CallContext, framed: bool) -> bool {
+    framed && authorized(ctx, "agent.exec.watch") && authorized(ctx, "agent.exec.output_attach")
 }
 
 impl LocalSessionStore {
@@ -139,6 +168,17 @@ impl LocalSessionStore {
     pub(crate) fn sweep_exec_leases(&self, now: Instant) {
         if let Ok(mut inner) = self.inner.try_lock() {
             inner.control.expire(now);
+            let LocalSessionStoreInner {
+                db: Some(db),
+                control,
+                ..
+            } = &mut *inner
+            else {
+                return;
+            };
+            if let Err(error) = receipts::sweep(db, control, now) {
+                tracing::warn!(%error,"could not compact acknowledged execution receipts");
+            }
         }
     }
 
@@ -277,7 +317,14 @@ impl LocalSessionStore {
                             let servers = control.session_mcp.get(&p.binding.session_id).cloned();
                             drop(inner);
                             prepared = Some(
-                                if session.authorize(ctx).is_err() || !session.healthy(worker) {
+                                if !control_allowed(ctx)
+                                    || !managed_allowed(ctx)
+                                    || !replay_allowed(ctx, worker.session.is_some())
+                                    || (p.approval_mode != ApprovalMode::Policy
+                                        && !authorized(ctx, "agent.exec.permission_reply"))
+                                    || session.authorize(ctx).is_err()
+                                    || !session.healthy(worker)
+                                {
                                     Err(Reason::AccessDenied)
                                 } else if session.requires_mcp && servers.is_none() {
                                     Err(Reason::BindingConflict)

@@ -238,6 +238,8 @@ impl OutboundScheduler {
                 let ch = frame.channel;
                 if let Some(q) = st.channels.get_mut(&ch) {
                     if q.frames.is_empty() {
+                        st.channels.remove(&ch);
+                        st.rr_order.retain(|&c| c != ch);
                         st.control_queue.push_back(frame);
                     } else {
                         q.frames.push_back(frame);

@@ -150,6 +150,7 @@ pub trait TurnEventSink: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct PermissionPrompt {
     pub request_id: String,
+    pub params_digest: String,
     pub tool_call_id: Option<String>,
     pub scope_tool_call_id: Option<String>,
     pub scope_session_id: Option<String>,

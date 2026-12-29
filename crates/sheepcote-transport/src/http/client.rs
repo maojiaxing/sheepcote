@@ -345,10 +345,10 @@ async fn connect_ws_path(
         .await
         .context("WebSocket handshake failed")?;
 
-    Ok(Box::new(TungsteniteWebSocketTransport::new(
-        kind,
-        websocket_stream,
-    )))
+    let mut transport = TungsteniteWebSocketTransport::new(kind, websocket_stream);
+    transport.authenticated_cloud =
+        kind.is_reverse_tunnel() && scheme == "wss" && expected_tls_fingerprint.is_some();
+    Ok(Box::new(transport))
 }
 
 /// Connects to `GET /v1/events` (SSE) and streams parsed `EventEnvelope` items over an mpsc channel.

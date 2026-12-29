@@ -55,6 +55,7 @@ rl.on('line', line => {
   event(m.method);
   const reply = result => send({id:m.id,result});
   if (stage === m.method) return;
+  if (m.method === 'initialize' && stage === 'session/load') return reply({protocolVersion:1,agentCapabilities:{loadSession:true}});
   if (m.method === 'initialize') return reply({protocolVersion:2,info:{name:'fixture'},capabilities:{session:{
     additionalDirectories:true, mcp:{stdio:['mcp','mcp_wait','sc6'].includes(stage)}
   }}});
@@ -98,6 +99,7 @@ rl.on('line', line => {
       if (text === 'B') { idle('end_turn'); pendingPrompt(); }
       return;
     }
+    if (stage === 'session/load') return reply({stopReason:'end_turn'});
     reply({messageId:'msg-'+process.pid});
     if (text === 'permission') return send({id:900,method:'session/request_permission',params:{sessionId:sid,subject:{type:'tool_call',toolCall:{toolCallId:'tool',title:'secret full command',kind:stage === 'sc6' ? 'read' : 'edit',locations:[{path:process.cwd()+'/file'}]}},options:[{optionId:'once',kind:'allow_once',name:'Allow once'},{optionId:'forever',kind:'allow_always',name:'Always'}]}});
     const chunk = value => send({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:value}}}});

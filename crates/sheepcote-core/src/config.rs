@@ -646,6 +646,9 @@ pub struct AgentProfileConfig {
     /// Opt in only for a trusted ACP launcher enforcing access scopes and process containment.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub managed_execution: bool,
+    /// Operator attests sole writer authority and launcher isolation of shared Git metadata.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive_workspace: bool,
     /// Optional fallback to `session/new` when remote `session/resume` / `session/load` reports missing session.
     pub fallback_to_new_on_missing_session: bool,
     /// Optional `InboxBridge` configuration for async `inbox.poll` consumption.
@@ -671,6 +674,7 @@ impl Default for AgentProfileConfig {
             env: BTreeMap::new(),
             access_args: AgentAccessArgsConfig::default(),
             managed_execution: false,
+            exclusive_workspace: false,
             fallback_to_new_on_missing_session: true,
             inbox_bridge: None,
         }

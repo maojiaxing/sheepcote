@@ -211,7 +211,7 @@ impl HarnessManager {
                 profiles: RwLock::new(profiles),
                 discovered: RwLock::new(None),
                 retired_harnesses: Mutex::new(Vec::new()),
-                workspaces: WorkspaceGate::default(),
+                workspaces: WorkspaceGate::shared(),
                 capacity: Capacity::new(cfg.max_concurrent_agent_turns),
                 subagent_capacity: Capacity::new(cfg.max_concurrent_agent_turns),
                 session_locks: Mutex::new(HashMap::new()),
@@ -241,7 +241,7 @@ impl HarnessManager {
                     break;
                 };
                 let mgr = HarnessManager { inner };
-                mgr.sweep_retained();
+                let _ = tokio::task::spawn_blocking(move || mgr.sweep_retained()).await;
             }
         });
 

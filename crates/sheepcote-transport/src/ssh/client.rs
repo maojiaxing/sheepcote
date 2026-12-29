@@ -186,13 +186,15 @@ async fn connect_ssh_subsystem(
     let stream = channel.into_stream();
     // Keep SSH client handle alive by wrapping stream alongside the handle so dropping
     // the transport cleanly closes the underlying SSH session.
-    Ok(Box::new(FramedStreamTransport::new(
+    let mut transport = FramedStreamTransport::new(
         kind,
         SshOwnedStream {
             stream,
             _handle: handle,
         },
-    )))
+    );
+    transport.authenticated_cloud = kind.is_reverse_tunnel() && expected_fingerprint.is_some();
+    Ok(Box::new(transport))
 }
 
 /// Performs one-time SSH enrollment (`username = "enroll"`, password = `<short_token>`,

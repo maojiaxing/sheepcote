@@ -757,6 +757,7 @@ fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) 
     let _ = gen.subschema_for::<AgentTurnStreamEnvelope>();
     let _ = gen.subschema_for::<AgentTurnClientFrame>();
     let _ = gen.subschema_for::<ExecControlEvent>();
+    let _ = gen.subschema_for::<ExecOutputFrame>();
 
     let schemas: BTreeMap<String, Value> = gen
         .take_definitions()

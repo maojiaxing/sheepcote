@@ -161,11 +161,25 @@ impl WorkspaceClaim {
 }
 
 impl WorkspaceGate {
+    pub(crate) fn shared() -> Self {
+        static GATE: std::sync::OnceLock<WorkspaceGate> = std::sync::OnceLock::new();
+        GATE.get_or_init(Self::default).clone()
+    }
+
     pub(crate) fn try_claim(&self, scope: WriteScope) -> Option<WorkspaceClaim> {
         self.claim(scope, false)
     }
 
-    pub(crate) fn try_claim_legacy(&self, scope: WriteScope) -> Option<WorkspaceClaim> {
+    pub(crate) fn try_claim_legacy(&self, mut scope: WriteScope) -> Option<WorkspaceClaim> {
+        // Legacy launchers do not promise to isolate refs/objects across worktrees.
+        for i in 0..scope.roots.len() {
+            if let Some(git) = &scope.roots[i].git {
+                scope.roots.push(Root {
+                    dir: git.common.clone(),
+                    git: None,
+                });
+            }
+        }
         self.claim(scope, true)
     }
 
@@ -259,8 +273,9 @@ mod tests {
         .unwrap();
         let a = mkdir(linked.join("a"));
         let b = mkdir(linked.join("b"));
-        let gate = WorkspaceGate::default();
-        let _held = gate.try_claim(scope(&a)).unwrap();
+        let gate = WorkspaceGate::shared();
+        let _held = WorkspaceGate::shared().try_claim(scope(&a)).unwrap();
+        assert!(gate.try_claim_legacy(scope(&main)).is_none());
         assert!(gate.try_claim(scope(&b)).is_none());
         assert!(gate.try_claim(scope(&main)).is_some());
         for path in [common, refs, gitdir] {

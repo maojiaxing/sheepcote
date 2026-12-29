@@ -62,6 +62,85 @@ fn openrpc_separates_handshakes_writes_and_reads() {
 }
 
 #[test]
+fn typed_results_errors_and_read_only_stream_frames() {
+    let start = &vectors()["requests"]["start_a"]["params"];
+    let id = &start["operation_id"];
+    let binding = &start["binding"];
+    let store = &start["scope"]["worker_store_id"];
+    round_trip::<ExecCapabilitiesResult>(
+        &json!({"protocol":"turn_execution_v1","machine_id":"test-worker","worker_store_id":store,"features":ExecFeature::REQUIRED,"lease_ms":30000,"window_ms":30000}),
+    );
+    round_trip::<ExecControlAcquireResult>(
+        &json!({"control_generation":"1","lease_ms":10,"window_id":id,"window_ms":10}),
+    );
+    round_trip::<ExecControlRenewResult>(&json!({"lease_ms":10,"window_id":id,"window_ms":10}));
+    round_trip::<ExecControlReleaseResult>(&json!({"released":true}));
+    let session = json!({"binding":binding,"effective_profile_id":"fixture","effective_cwd":"/tmp","effective_access":"read_only","healthy":true});
+    let committed = |value: Value| json!({"status":"committed","operation_id":id,"value":value});
+    let open = round_trip::<ExecSessionOpenResult>(&committed(session.clone()));
+    let close = round_trip::<ExecSessionCloseResult>(&committed(json!({"closed":true})));
+    let reply = round_trip::<ExecPermissionReplyResult>(&committed(
+        json!({"permission_id":id,"disposition":"allowed"}),
+    ));
+    let ack = round_trip::<ExecAckResult>(&committed(json!({"acknowledged":true})));
+    let emergency = round_trip::<ExecCancelResult>(&committed(
+        json!({"target_start_id":id,"disposition":"already_finished","reason":"emergency"}),
+    ));
+    let prevented = json!({"status":"prevented","operation_id":id,"value":{"start_id":id,"reason":"emergency"}});
+    let rejection = json!({"status":"rejected","operation_id":id,"value":{"reason":"access_denied","outcome":"not_started"}});
+    round_trip::<ExecListUnsettledResult>(
+        &json!({"items":[open,close,reply,ack,emergency,prevented,rejection],"snapshot_cursor":"12","next_page_token":"opaque"}),
+    );
+    let mut inspect = session;
+    inspect["pending_permissions"] = json!([]);
+    inspect["cursor"] = json!("0");
+    round_trip::<ExecInspectSessionResult>(&inspect);
+    round_trip::<ExecWatchResult>(&json!({"channel":1}));
+    round_trip::<ExecOutputAttachResult>(
+        &json!({"channel":2,"earliest_seq":"12","last_seq":"15","truncated":true}),
+    );
+    let mut frame = json!({"seq":"9007199254740993","timestamp_ms":0,"event":{"type":"text_delta","text":"ok"}});
+    round_trip::<ExecOutputFrame>(&frame);
+    frame["seq"] = json!(1);
+    assert!(serde_json::from_value::<ExecOutputFrame>(frame.clone()).is_err());
+    round_trip::<AgentTurnStreamEnvelope>(&frame);
+    let schemas = &sheepcote_proto::generate_openrpc_document()["components"]["schemas"];
+    assert_eq!(
+        schemas["ExecOutputFrame"]["properties"]["seq"]["$ref"],
+        "#/components/schemas/ExecCounter"
+    );
+    assert_eq!(schemas["ExecCounter"]["type"], "string");
+    for reason in [
+        "session_busy",
+        "workspace_busy",
+        "capacity",
+        "start_prevented",
+        "invalid_spec",
+        "access_denied",
+        "unsupported",
+        "binding_conflict",
+        "permission_stale",
+        "control_conflict",
+        "stale_control",
+        "store_mismatch",
+        "window_expired",
+        "operation_conflict",
+        "not_found",
+        "receipt_retired",
+        "cursor_gap",
+        "storage_unavailable",
+        "execution_unknown",
+    ] {
+        let value =
+            json!({"reason":reason,"outcome":"unknown","operation_id":id,"target_start_id":id});
+        let details: ExecErrorDetails = serde_json::from_value(value.clone()).unwrap();
+        let error = details.into_rpc_error("test");
+        assert_eq!(error.data.unwrap().details, Some(value));
+    }
+    assert!(serde_json::from_value::<ExecErrorDetails>(json!({"reason":"not_found"})).is_err());
+}
+
+#[test]
 fn shared_v01_through_v08_wire_contract() {
     let v = vectors();
     assert_eq!(v["protocol"], json!(ExecProtocol::TurnExecutionV1));

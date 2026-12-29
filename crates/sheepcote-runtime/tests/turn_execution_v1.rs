@@ -135,7 +135,11 @@ async fn local_controller_and_receipts_survive_handoff_and_restart() {
     }
 
     // V01: race two deliveries of the same cancellation before Start.
-    let steps = &fixtures["cases"][0]["steps"];
+    // The shared V01 snapshot predates the optional stop reason on both receipts.
+    let mut steps = fixtures["cases"][0]["steps"].clone();
+    for step in [0, 2] {
+        steps[step]["expect"]["result"]["value"]["reason"] = cancel["reason"].clone();
+    }
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let submit = || {
         let (client, params, ready) = (c.clone(), cancel.clone(), barrier.clone());
@@ -217,7 +221,8 @@ async fn local_controller_and_receipts_survive_handoff_and_restart() {
     bad["operation_id"] = id(16);
     c.denied("start", &bad, "access_denied").await;
     start["binding"] = binding.clone();
-    let refusal = c.denied("start", &start, "unsupported").await;
+    // Direct dispatch has no framed SessionHandle for replay.
+    let refusal = c.denied("start", &start, "access_denied").await;
     assert_eq!(refusal["outcome"], "not_started");
     let mut changed = start.clone();
     changed["prompt"] = write("changed_a")["prompt"].clone();

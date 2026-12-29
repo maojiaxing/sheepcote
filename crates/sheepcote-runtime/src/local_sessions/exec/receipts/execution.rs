@@ -49,7 +49,6 @@ pub(in crate::local_sessions::exec) struct Active {
     connection: Weak<AcpConn>,
     recovered_space: Option<PidSpace>,
     pub(in crate::local_sessions::exec) output: Weak<TurnEventLog>,
-    tool_authorized: bool,
     waiting: HashMap<ExecId, (Instant, oneshot::Sender<bool>)>,
 }
 
@@ -64,7 +63,6 @@ impl Active {
             connection: Weak::new(),
             recovered_space: None,
             output: Weak::new(),
-            tool_authorized: false,
             waiting: HashMap::new(),
         }
     }
@@ -93,6 +91,16 @@ impl Active {
     pub(super) fn last_seq(&self) -> Option<ExecCounter> {
         self.output.upgrade().map(|log| log.latest_seq().into())
     }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Tool {
+    call: String,
+    params: String,
+    permission_id: ExecId,
+    revision: u64,
+    allowed: bool,
+    entered: bool,
 }
 
 #[derive(Clone)]
@@ -251,6 +259,7 @@ impl Execution {
                 return Ok(false);
             }
             // Record every attempt (including protocol fallback) before crossing the spawn boundary.
+            record.before_spawn = false;
             record.groups.push(None);
             save(tx, run.scope(), &run.key.2, &record)?;
             Ok(true)
@@ -320,14 +329,78 @@ impl Execution {
         .unwrap_or(false)
     }
 
-    pub(crate) async fn allow_tool(&self) -> bool {
-        self.transaction(|run, tx, control| {
-            if !run.authorized(control) { return Ok(false); }
-            let record = load(tx, run.scope(), &run.key.2)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
-            let allowed = matches!(record.receipt, Receipt::Accepted { execution: Some(s), .. } if !s.cancel_requested && matches!(s.phase, ExecPhase::Invoking | ExecPhase::Running | ExecPhase::WaitingPermission));
-            if allowed { control.active.get_mut(&run.key).unwrap().tool_authorized = true; }
-            Ok(allowed)
-        }).await.unwrap_or(false)
+    pub(crate) async fn register_tool(
+        &self,
+        prompt: &crate::harness::PermissionPrompt,
+    ) -> Option<Tool> {
+        let id = prompt.tool_call_id.as_deref().filter(|s| !s.is_empty())?;
+        let call = digest(
+            "tool",
+            &(&prompt.scope_session_id, &prompt.scope_tool_call_id, id),
+        )
+        .ok()?;
+        let params = prompt.params_digest.clone();
+        self.transaction(move |run, tx, control| {
+            if !run.authorized(control) {return Ok(None);}
+            let key = run.scope();
+            let mut record = load(tx,key,&run.key.2)?.ok_or_else(||fail(Reason::ExecutionUnknown))?;
+            if !matches!(&record.receipt,Receipt::Accepted {execution:Some(s),..} if s.turn_id == run.turn && !s.cancel_requested && matches!(s.phase,ExecPhase::Invoking | ExecPhase::Running | ExecPhase::WaitingPermission)) {return Ok(None);}
+            let mut revision = 1;
+            if let Some(old) = record.tools.get(&call) {
+                // A new request supersedes even an already answered prompt, never an entered call.
+                if old.entered {return Ok(None);}
+                revision = old.revision.checked_add(1).ok_or_else(||fail(Reason::PermissionStale))?;
+                let old_id = old.permission_id.clone();
+                let live = control.active.get_mut(&run.key).unwrap();
+                resolve(tx,key,&mut record,&old_id,ExecPermissionState::Revoked,Some(live))?;
+                live.waiting.remove(&old_id);
+            }
+            let tool = Tool {call:call.clone(),params,permission_id:new_exec_id(),revision,allowed:false,entered:false};
+            record.tools.insert(call,tool.clone());
+            save(tx,key,&run.key.2,&record)?;
+            Ok(Some(tool))
+        }).await.ok().flatten()
+    }
+
+    pub(crate) async fn allow_tool(&self, tool: Tool, auto: bool) -> bool {
+        self.transaction(move |run, tx, control| {
+            if !run.authorized(control) {
+                return Ok(false);
+            }
+            let mut record =
+                load(tx, run.scope(), &run.key.2)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+            let Some(current) = record.tools.get_mut(&tool.call) else {
+                return Ok(false);
+            };
+            if current.permission_id != tool.permission_id
+                || current.params != tool.params
+                || current.entered
+                || !(auto || current.allowed)
+            {
+                return Ok(false);
+            }
+            let Receipt::Accepted {
+                execution: Some(s), ..
+            } = &mut record.receipt
+            else {
+                return Ok(false);
+            };
+            if s.turn_id != run.turn
+                || s.cancel_requested
+                || !matches!(
+                    s.phase,
+                    ExecPhase::Invoking | ExecPhase::Running | ExecPhase::WaitingPermission
+                )
+            {
+                return Ok(false);
+            }
+            current.entered = true;
+            s.effects = ExecEffects::Unknown;
+            save(tx, run.scope(), &run.key.2, &record)?;
+            Ok(true)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub(crate) async fn bind(&self, native: String) -> Result<()> {
@@ -389,6 +462,8 @@ impl Execution {
         confirmed: bool,
     ) -> Result<bool> {
         self.transaction(move |run, tx, control| {
+            let tool_entered = load(tx, run.scope(), &run.key.2)?
+                .is_some_and(|r| r.tools.values().any(|t| t.entered));
             run.change(tx, control, |s| {
                 s.phase = ExecPhase::Finished;
                 s.stop_reason = Some(
@@ -403,13 +478,7 @@ impl Execution {
                 s.usage = usage;
                 s.last_seq = seq.into();
                 // A cancelled tool may have written before it stopped. Never acknowledge its effects as settled.
-                if confirmed
-                    && (reason == ExecStopReason::Completed
-                        || !control
-                            .active
-                            .get(&run.key)
-                            .is_some_and(|a| a.tool_authorized))
-                {
+                if confirmed && (reason == ExecStopReason::Completed || !tool_entered) {
                     s.effects = ExecEffects::Confirmed;
                 }
             })
@@ -446,8 +515,9 @@ impl Execution {
         .await?
     }
 
-    pub(crate) async fn ask(&self, summary: String, timeout: Duration) -> bool {
-        let id = new_exec_id();
+    pub(crate) async fn ask(&self, tool: &Tool, summary: String, timeout: Duration) -> bool {
+        let tool = tool.clone();
+        let id = tool.permission_id.clone();
         let permission_id = id.clone();
         let deadline = Instant::now() + timeout;
         let Ok((rx, lease)) = self
@@ -464,7 +534,9 @@ impl Execution {
                 else {
                     return Err(fail(Reason::ExecutionUnknown));
                 };
-                if state.cancel_requested
+                if !record.tools.get(&tool.call).is_some_and(|v| {
+                    v.permission_id == permission_id && v.params == tool.params && !v.entered
+                }) || state.cancel_requested
                     || !matches!(
                         state.phase,
                         ExecPhase::Invoking | ExecPhase::Running | ExecPhase::WaitingPermission
@@ -476,7 +548,7 @@ impl Execution {
                     start_id: run.key.2.clone(),
                     turn_id: run.turn.clone(),
                     permission_id: permission_id.clone(),
-                    permission_revision: 1.into(),
+                    permission_revision: tool.revision.into(),
                     state: ExecPermissionState::Pending,
                     expires_at_ms: now_unix_ms().saturating_add(
                         deadline
@@ -589,6 +661,13 @@ pub(super) fn reply(
         return Ok(Err(Reason::PermissionStale));
     };
     let live = active.get(&(key.0.into(), key.1.into(), p.start_id.clone()));
+    let Some(tool) = record
+        .tools
+        .values_mut()
+        .find(|t| t.permission_id == p.permission_id && !t.entered)
+    else {
+        return Ok(Err(Reason::PermissionStale));
+    };
     let valid = live.is_some_and(|a| {
         !a.cancel.is_cancelled()
             && a.waiting
@@ -614,6 +693,7 @@ pub(super) fn reply(
             ExecPermissionDisposition::Denied,
         ),
     };
+    tool.allowed = state == ExecPermissionState::Allowed;
     resolve(tx, key, &mut record, &p.permission_id, state, live)?;
     Ok(Ok(Receipt::Committed {
         operation_id: p.operation_id,

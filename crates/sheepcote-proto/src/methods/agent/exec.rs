@@ -278,6 +278,8 @@ pub enum ExecCancelDisposition {
 pub struct ExecCancelValue {
     pub target_start_id: ExecId,
     pub disposition: ExecCancelDisposition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ExecCancelReason>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -392,6 +394,8 @@ pub enum ExecGetOperationResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecPreventedValue {
     pub start_id: ExecId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ExecCancelReason>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -538,4 +542,16 @@ pub struct ExecOutputAttachResult {
     pub earliest_seq: ExecCounter,
     pub last_seq: ExecCounter,
     pub truncated: bool,
+}
+
+/// Downlink only. Unlike agent.turn_attach, execution counters never use JSON numbers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecOutputFrame {
+    pub seq: ExecCounter,
+    pub timestamp_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_session_id: Option<String>,
+    pub event: super::AgentTurnStreamEvent,
 }

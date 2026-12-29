@@ -297,8 +297,29 @@ const CLOUD_IDEMPOTENT_METHODS: &[&str] = &[
     "machine.add",
 ];
 
-// Until durable receipts and resource arbitration are available, never fall back to
-// the legacy agent queue or claim that an earlier delivery did not execute.
+// Private tunnel envelope. Never serialize the authenticated principal's credentials.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecForward {
+    client: u64,
+    principal: String,
+    owner: String,
+    methods: Vec<String>,
+    profiles: Option<Vec<String>>,
+    params: Value,
+}
+
+fn exec_machine(req: &RpcRequest) -> Option<&str> {
+    let target = match req.method.as_str() {
+        "agent.exec.capabilities" | "agent.exec.control_acquire" => &req.params,
+        _ => &req.params["scope"],
+    };
+    target["machine_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+}
+
+// Never turn an uncertain delivery into evidence that the operation did not start.
 fn exec_rejected(req: RpcRequest, reason: ExecErrorReason, hint: &str) -> RpcResponse {
     let id = |key: &str| {
         req.params
@@ -841,6 +862,13 @@ impl CloudRuntime {
                 Some(err.kind().as_str()),
                 None,
             );
+            if req.method.starts_with("agent.exec.") {
+                return exec_rejected(
+                    req,
+                    ExecErrorReason::AccessDenied,
+                    "execution method not authorized",
+                );
+            }
             return RpcResponse::err(Some(req.id), err);
         }
 
@@ -982,11 +1010,12 @@ impl CloudRuntime {
         } else {
             None
         };
-        let target_machine_opt = req
-            .params
-            .get("machine")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
+        let target_machine_opt = if method.starts_with("agent.exec.") {
+            exec_machine(&req)
+        } else {
+            req.params.get("machine").and_then(Value::as_str)
+        }
+        .map(str::to_owned);
 
         let resp = match method.as_str() {
             // ---- system ----
@@ -1244,7 +1273,7 @@ impl CloudRuntime {
                 (_, Err(e)) => RpcResponse::err(Some(req.id), e),
             },
 
-            m if m.starts_with("agent.exec.") => exec_unsupported(req),
+            m if m.starts_with("agent.exec.") => self.forward_execution(session, ctx, req).await,
             // ---- agent (Cloud authoritative) ----
             "agent.register" => match parse_params(&req.params) {
                 Ok(p) => match self
@@ -1653,6 +1682,82 @@ impl CloudRuntime {
             None,
         );
         resp
+    }
+
+    async fn forward_execution(
+        &self,
+        session: Option<&SessionHandle>,
+        ctx: &CallContext,
+        req: RpcRequest,
+    ) -> RpcResponse {
+        let Some(client) =
+            session.filter(|s| !s.is_closed() && s.conn_id() == ctx.conn_id && ctx.is_framed)
+        else {
+            return exec_unsupported(req);
+        };
+        let p = client.principal();
+        let Some(owner) = p.owner_user_id.as_ref().filter(|s| !s.trim().is_empty()) else {
+            return exec_rejected(req, ExecErrorReason::AccessDenied, "unmapped controller");
+        };
+        let Some(machine) = exec_machine(&req) else {
+            return exec_rejected(
+                req,
+                ExecErrorReason::InvalidSpec,
+                "missing execution target",
+            );
+        };
+        if p.id.is_empty()
+            || self.policy.check_machine_allowed(p, machine).is_err()
+            || req
+                .params
+                .get("profile_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| self.policy.check_agent_profile_allowed(p, id).is_err())
+        {
+            return exec_rejected(req, ExecErrorReason::AccessDenied, "target not authorized");
+        }
+        let forward = ExecForward {
+            client: client.conn_id(),
+            principal: p.id.clone(),
+            owner: owner.clone(),
+            methods: if p.is_admin() {
+                vec!["agent.exec.*".into()]
+            } else {
+                p.allowed_methods.clone()
+            },
+            profiles: if p.is_admin() {
+                None
+            } else {
+                p.allowed_agent_profiles.clone()
+            },
+            params: strip_meta(&req.params),
+        };
+        let internal = RpcRequest::new(
+            req.id.clone(),
+            req.method.replacen("agent.exec.", "agent._worker_exec.", 1),
+            serde_json::json!(forward),
+        );
+        let (response, elapsed) = self
+            .relay
+            .forward_rpc(Some(client), machine, internal)
+            .await;
+        self.record_forward_latency(elapsed);
+        if let Some(err) = &response.error {
+            if !err
+                .data
+                .as_ref()
+                .and_then(|d| d.details.as_ref())
+                .is_some_and(|v| ExecErrorDetails::deserialize(v).is_ok())
+            {
+                let reason = match err.kind() {
+                    ErrorKind::Forbidden => ExecErrorReason::AccessDenied,
+                    ErrorKind::Busy => ExecErrorReason::Capacity,
+                    _ => ExecErrorReason::ExecutionUnknown,
+                };
+                return exec_rejected(req, reason, "execution forwarding not confirmed");
+            }
+        }
+        response
     }
 
     async fn forward_to_worker(
@@ -4128,14 +4233,7 @@ impl WorkerRuntime {
         };
         let config = self.config.read().unwrap();
         let mut features = Vec::new();
-        if exec::control_channel(ctx)
-            && [
-                "agent.exec.control_acquire",
-                "agent.exec.control_renew",
-                "agent.exec.control_release",
-            ]
-            .iter()
-            .all(|m| exec::authorized(ctx, m))
+        if exec::control_allowed(ctx)
             && ctx
                 .principal
                 .owner_user_id
@@ -4147,18 +4245,7 @@ impl WorkerRuntime {
                 let read = HarnessManager::managed_access(profile, AgentAccessLevel::ReadOnly);
                 let write = HarnessManager::managed_access(profile, AgentAccessLevel::Workspace);
                 if (read || write)
-                    && [
-                        "agent.exec.start",
-                        "agent.exec.cancel",
-                        "agent.exec.session_open",
-                        "agent.exec.session_close",
-                        "agent.exec.inspect_session",
-                        "agent.exec.get_operation",
-                        "agent.exec.ack",
-                        "agent.exec.list_unsettled",
-                    ]
-                    .iter()
-                    .all(|method| exec::authorized(ctx, method))
+                    && exec::managed_allowed(ctx)
                     && HarnessManager::managed_launcher(
                         profile,
                         &self
@@ -4169,10 +4256,7 @@ impl WorkerRuntime {
                     )
                     .is_some()
                 {
-                    if framed
-                        && exec::authorized(ctx, "agent.exec.watch")
-                        && exec::authorized(ctx, "agent.exec.output_attach")
-                    {
+                    if exec::replay_allowed(ctx, framed) {
                         features.push(ExecFeature::Replay);
                     }
                     features.extend([
@@ -4240,6 +4324,63 @@ impl WorkerRuntime {
             return RpcResponse::err(Some(req.id), err);
         }
         let trace_id = req.extract_meta().ok().flatten().and_then(|m| m.trace_id);
+        let forwarded;
+        let (ctx, req) = if let Some(suffix) = req.method.strip_prefix("agent._worker_exec.") {
+            if !session.is_some_and(|s| {
+                s.authenticated_cloud()
+                    && self
+                        .upstream_session
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|bound| bound.conn_id() == s.conn_id())
+            }) {
+                return exec_rejected(
+                    req,
+                    ExecErrorReason::AccessDenied,
+                    "untrusted execution route",
+                );
+            }
+            let Ok(fwd) = parse_params::<ExecForward>(&req.params) else {
+                return exec_rejected(
+                    req,
+                    ExecErrorReason::InvalidSpec,
+                    "invalid execution envelope",
+                );
+            };
+            let req = RpcRequest::new(req.id, format!("agent.exec.{suffix}"), fwd.params);
+            if fwd.client == 0
+                || fwd.owner.trim().is_empty()
+                || fwd.principal.is_empty()
+                || exec_machine(&req) != Some(self.machine_id.as_str())
+            {
+                return exec_rejected(
+                    req,
+                    ExecErrorReason::AccessDenied,
+                    "invalid forwarded controller or target",
+                );
+            }
+            // The lease binds BOTH ends: tunnel conn_id and authenticated Cloud client connection.
+            let principal = PrincipalRecord {
+                id: format!("cloud:{}:{}", fwd.client, fwd.principal),
+                owner_user_id: Some(fwd.owner),
+                roles: vec!["member".into()],
+                allowed_methods: fwd.methods,
+                allowed_machines: vec![self.machine_id.clone()],
+                allowed_agent_profiles: fwd.profiles,
+                ..Default::default()
+            };
+            forwarded = CallContext::new(principal, ctx.transport_kind, ctx.conn_id);
+            (&forwarded, req)
+        } else {
+            if req.method.starts_with("agent.exec.")
+                && (ctx.transport_kind != TransportKind::Local
+                    || session.is_some_and(|s| s.authenticated_cloud()))
+            {
+                return exec_unsupported(req);
+            }
+            (ctx, req)
+        };
         let method = req.method.clone();
 
         // Internal _worker_* calls and framed attaches must not bypass managed control either.
@@ -4635,9 +4776,7 @@ impl WorkerRuntime {
                 (_, Err(e)) => RpcResponse::err(Some(req.id), e),
             },
 
-            "agent.exec.capabilities" if ctx.transport_kind == TransportKind::Local => {
-                self.exec_capabilities(ctx, req, session.is_some())
-            }
+            "agent.exec.capabilities" => self.exec_capabilities(ctx, req, session.is_some()),
             m if m.starts_with("agent.exec.") && exec::control_channel(ctx) => {
                 let control = self.control.clone();
                 let store = self.local_sessions.clone();

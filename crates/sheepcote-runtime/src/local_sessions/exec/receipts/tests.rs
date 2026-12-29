@@ -418,6 +418,143 @@ fn commit_failure_lost_response_and_restart_never_reinvoke() {
 }
 
 #[test]
+fn aborted_terminal_and_release_keep_the_original_claim() {
+    let mut f = Fixture::new();
+    f.request("start_a");
+    f.prompt("start_a");
+    let id = parse(&f.requests["start_a"]["params"]["operation_id"]).unwrap();
+    for release in [false, true] {
+        {
+            let inner = f.store.inner.lock().unwrap();
+            let tx = inner.db.as_ref().unwrap().begin_write().unwrap();
+            assert!(transition(&tx, (OWNER, f.domain()), &id, None, None, |s| {
+                if release {
+                    s.released = true;
+                } else {
+                    s.phase = ExecPhase::Finished;
+                    s.stop_reason = Some(ExecStopReason::Completed);
+                }
+            })
+            .unwrap());
+            tx.abort().unwrap();
+        }
+        let state = &f.request("get_a")["result"]["execution"];
+        assert_eq!(state["released"], false);
+        assert_eq!(state["phase"], if release { "finished" } else { "running" });
+        assert!(f.claimed().is_some());
+        if release {
+            assert!(f.release("start_a"));
+        } else {
+            assert!(f.finish("start_a"));
+        }
+    }
+    f.reopen(false);
+    f.acquire();
+    assert!(f.claimed().is_none());
+    assert_eq!(f.request("get_a")["result"]["execution"]["released"], true);
+    assert_eq!(f.prompts.len(), 1);
+}
+
+#[test]
+fn recovery_releases_only_proven_unspawned_starts_and_rolls_back_atomically() {
+    for legacy in [false, true] {
+        let mut f = Fixture::new();
+        f.request("start_a");
+        let id = f.pending[0].operation_id.clone();
+        {
+            let inner = f.store.inner.lock().unwrap();
+            let db = inner.db.as_ref().unwrap();
+            let tx = db.begin_write().unwrap();
+            if legacy {
+                let mut raw = json!(load(&tx, (OWNER, f.domain()), &id).unwrap().unwrap());
+                raw.as_object_mut().unwrap().remove("before_spawn");
+                tx.open_table(OPERATIONS)
+                    .unwrap()
+                    .insert(
+                        (OWNER, f.domain(), id.as_str()),
+                        serde_json::to_vec(&raw).unwrap().as_slice(),
+                    )
+                    .unwrap();
+                tx.commit().unwrap();
+            } else {
+                recover(&tx).unwrap();
+                assert!(tx
+                    .open_table(CLAIMS)
+                    .unwrap()
+                    .iter()
+                    .unwrap()
+                    .next()
+                    .is_none());
+                tx.abort().unwrap();
+            }
+        }
+        assert!(f.claimed().is_some());
+        f.reopen(false);
+        f.acquire();
+        let s = &f.request("get_a")["result"]["execution"];
+        assert_eq!(s["released"], !legacy);
+        assert_eq!(f.claimed().is_some(), legacy);
+        if legacy {
+            assert_eq!(s["phase"], "unknown");
+        } else {
+            assert_eq!(s["stop_reason"], "interrupted");
+            assert_eq!(s["effects"], "none");
+            assert!(f.request("start_b").get("result").is_some());
+        }
+        assert!(f.prompts.is_empty());
+    }
+}
+
+#[test]
+fn emergency_source_and_disposition_survive_restart_without_overwriting_target() {
+    for (prior, disposition) in [
+        ("none", "prevented"),
+        ("cancel", "requested"),
+        ("finished", "already_finished"),
+    ] {
+        let mut f = Fixture::new();
+        if prior != "none" {
+            f.request("start_a");
+            f.prompt("start_a");
+            if prior == "cancel" {
+                f.request("cancel_a");
+            } else {
+                assert!(f.finish("start_a"));
+                assert!(f.release("start_a"));
+            }
+        }
+        let mut stop = f.prepare("cancel_a")["params"].clone();
+        stop["operation_id"] = json!(new_exec_id());
+        stop["reason"] = json!("emergency");
+        ABORT_BEFORE_COMMIT.set(true);
+        let err = f.call("agent.exec.cancel", stop.clone());
+        let details = &err["error"]["data"]["details"];
+        assert_eq!(details["reason"], "storage_unavailable");
+        assert_eq!(details["outcome"], "unknown");
+        let result = f.call("agent.exec.cancel", stop.clone());
+        assert_eq!(result["result"]["value"]["disposition"], disposition);
+        f.reopen(false);
+        f.acquire();
+        let snapshot = f.call("agent.exec.list_unsettled", json!({"scope":f.scope}));
+        let receipt = snapshot["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["operation_id"] == stop["operation_id"])
+            .unwrap();
+        assert_eq!(receipt["value"]["reason"], "emergency");
+        assert_eq!(receipt["value"]["target_start_id"], stop["target_start_id"]);
+        assert_eq!(receipt["value"]["disposition"], disposition);
+        let target = &f.request("get_a")["result"];
+        match prior {
+            "none" => assert_eq!(target["value"]["reason"], "emergency"),
+            "cancel" => assert_eq!(target["execution"]["cancel_reason"], "user_stop"),
+            _ => assert_eq!(target["execution"]["stop_reason"], "completed"),
+        }
+    }
+}
+
+#[test]
 fn draining_replays_open_and_persists_new_refusals() {
     let mut f = Fixture::new();
     let mut open = json!({"scope": f.scope, "window_id": f.window, "operation_id": new_exec_id(),
@@ -536,6 +673,87 @@ fn unsettled_pages_keep_the_original_snapshot_across_ack_and_new_start() {
 }
 
 #[tokio::test]
+async fn parameter_change_revokes_pending_reply_and_lease_timeout_blocks_tool_entry() {
+    use crate::harness::manager::HarnessManager;
+    use std::sync::{Arc, RwLock};
+    let mut f = Fixture::new();
+    let manager = HarnessManager::new(
+        MACHINE.into(),
+        &WorkerConfig::default(),
+        Arc::new(RwLock::new(WorkerLocalSandbox::new(
+            vec![f.dir.path().into()],
+            vec![],
+            vec![],
+        ))),
+    );
+    let a = f.request("start_a");
+    let run = Execution::new(
+        f.store.clone(),
+        OWNER,
+        &f.pending[0],
+        parse(&a["result"]["value"]["turn_id"]).unwrap(),
+    );
+    f.store.inner.lock().unwrap().control.active.insert(
+        run.key.clone(),
+        Active::new(
+            manager.reserve_execution(None, false).unwrap(),
+            run.cancel.clone(),
+        ),
+    );
+    assert!(run.enter("session/prompt", &Value::Null).await);
+    let prompt = |input| {
+        crate::harness::acp::mapper::parse_permission_request(
+            "id".into(),
+            &json!({"toolCall":{"toolCallId":"call","rawInput":input}}),
+        )
+    };
+    let old = run.register_tool(&prompt(1)).await.unwrap();
+    let waiting = run.clone();
+    let response = tokio::spawn(async move {
+        waiting
+            .ask(&old, "edit".into(), Duration::from_secs(5))
+            .await
+    });
+    let query = json!({"scope":f.scope,"binding":a["result"]["value"]["binding"]});
+    let pending = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let inspect = f.call("agent.exec.inspect_session", query.clone());
+            if let Some(p) = inspect["result"]["pending_permissions"].get(0) {
+                break p.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let new = run.register_tool(&prompt(2)).await.unwrap();
+    assert!(!response.await.unwrap());
+    let reply = json!({"scope":f.scope,"window_id":f.window,"operation_id":new_exec_id(),"start_id":pending["start_id"],"turn_id":pending["turn_id"],"permission_id":pending["permission_id"],"permission_revision":pending["permission_revision"],"decision":"allow"});
+    assert_eq!(
+        f.call("agent.exec.permission_reply", reply)["error"]["data"]["details"]["reason"],
+        "permission_stale"
+    );
+    {
+        let mut inner = f.store.inner.lock().unwrap();
+        let lease = inner.control.leases.values_mut().next().unwrap();
+        lease.expires = Instant::now() + Duration::from_millis(100);
+        lease.expiry.send_replace(lease.expires);
+    }
+    assert!(!run.ask(&new, "edit".into(), Duration::from_secs(5)).await);
+    assert!(!run.allow_tool(new, true).await);
+    assert!(f.claimed().is_some());
+    f.now += Duration::from_secs(31);
+    f.acquire();
+    assert_eq!(
+        f.call(
+            "agent.exec.inspect_session",
+            json!({"scope":f.scope,"binding":query["binding"]})
+        )["result"]["pending_permissions"],
+        json!([])
+    );
+}
+
+#[tokio::test]
 async fn unknown_tree_keeps_workspace_and_capacity_across_restart_and_reload() {
     use crate::harness::manager::HarnessManager;
     use std::sync::{Arc, RwLock};
@@ -570,7 +788,33 @@ async fn unknown_tree_keeps_workspace_and_capacity_across_restart_and_reload() {
     );
     assert!(run.enter("session/prompt", &Value::Null).await);
     run.running(false).await.unwrap();
-    assert!(!run.ask("edit".into(), Duration::from_millis(30)).await);
+    let prompt = |secret| {
+        crate::harness::acp::mapper::parse_permission_request(
+            "request".into(),
+            &json!({"toolCall":{"toolCallId":"sensitive-id","rawInput":secret}}),
+        )
+    };
+    let old = run.register_tool(&prompt("old-secret")).await.unwrap();
+    let new = run.register_tool(&prompt("new-secret")).await.unwrap();
+    assert!(!run.allow_tool(old, true).await);
+    assert!(
+        !run.ask(&new, "edit".into(), Duration::from_millis(30))
+            .await
+    );
+    assert!(!run.allow_tool(new, false).await);
+    let auto = run.register_tool(&prompt("policy-secret")).await.unwrap();
+    // Only the current revision may cross the external call boundary.
+    assert!(run.allow_tool(auto, true).await);
+    assert!(run.register_tool(&prompt("policy-secret")).await.is_none());
+    {
+        let inner = f.store.inner.lock().unwrap();
+        let tx = inner.db.as_ref().unwrap().begin_write().unwrap();
+        let raw = json!(load(&tx, (OWNER, f.domain()), &run.key.2).unwrap().unwrap());
+        let tool = raw["tools"].as_object().unwrap().values().next().unwrap();
+        assert_eq!(tool["revision"], 3);
+        assert_eq!(tool["entered"], true);
+        assert!(!raw.to_string().contains("secret") && !raw.to_string().contains("sensitive-id"));
+    }
     assert_eq!(
         f.request("get_a")["result"]["execution"]["phase"],
         "running"
@@ -742,8 +986,26 @@ fn cancellation_precedes_prompt_and_ack_waits_for_release() {
         f.call("agent.exec.ack", ack)["result"]["value"]["acknowledged"],
         true
     );
+    f.store.sweep_exec_leases(f.now);
     assert_eq!(f.request("start_a"), accepted);
     f.now += Duration::from_secs(31);
+    f.store.sweep_exec_leases(f.now);
+    {
+        let inner = f.store.inner.lock().unwrap();
+        let tx = inner.db.as_ref().unwrap().begin_read().unwrap();
+        let key = (
+            OWNER,
+            f.domain(),
+            accepted["result"]["operation_id"].as_str().unwrap(),
+        );
+        assert!(tx
+            .open_table(OPERATIONS)
+            .unwrap()
+            .get(key)
+            .unwrap()
+            .is_none());
+        assert!(tx.open_table(RETIRED).unwrap().get(key).unwrap().is_some());
+    }
     f.acquire();
     assert_eq!(
         f.request("get_a")["error"]["data"]["details"]["reason"],

@@ -22,6 +22,9 @@ use sheepcote_runtime::{
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+#[path = "cloud_worker_architecture/exec.rs"]
+mod exec;
+
 struct NoopHandler;
 #[async_trait::async_trait]
 impl SessionHandler for NoopHandler {

@@ -2,13 +2,13 @@
 
 ## SC6.5 交付边界
 
-**Sheepcote 侧已交付，正式验收由 ewe 统一组织和记录。** Worker 候选提交为 `3408c61a910d6d0e3904197614bb70caf7ccd9ac`（0.2.4）。本仓负责实现、协议契约和独立回归，不要求检出 ewe，也不以 ewe 的版本、联调或验收结果作为 SC7 等后续开发的前置条件。
+**SC6 本仓交付已完成。** Worker 候选提交为 `3408c61a910d6d0e3904197614bb70caf7ccd9ac`（0.2.4）。[Sheepcote 剩余任务](../../docs/designs/turn_execution_v1_tasks.md)只包括本仓实现、协议契约和独立回归，不要求检出、构建或修改 ewe。
 
-ewe 负责端到端验收，包括 E1/E2、生命周期、真实 Pi ACP 和 MCP、故障矩阵及依赖升级决策。本仓交付不表示这些项目已通过，不据此启用受管执行或宣布 P0/P1 完成。
+**集成测试统一在 ewe 仓库编写、运行和记录结果。** 客户端生命周期、真实 Pi ACP/MCP 全链路、跨设备切路、长稳验收及依赖升级不作为本仓交付条件，也不阻塞 SC7 开发。下文跨仓探针和历史记录不属于本仓回归步骤，不能据此宣布产品验收通过。
 
 ## Sheepcote 独立回归
 
-在 Sheepcote 根目录执行。候选提交在 Linux 上通过 135 项测试；加上本次 `cancel_before_prompt_response_then_resume` 回归后共 136 项，不含 `real_pi_` 用例。先检查 Node，避免子进程用例因缺少 Node 而跳过。
+在 Sheepcote 根目录执行，排除 `real_pi_` 用例。先检查 Node，避免子进程用例因缺少 Node 而跳过。
 
 ```sh
 node --version &&
@@ -17,7 +17,7 @@ cargo test --offline --locked -p sheepcote-runtime --lib --test managed_acp \
   --test turn_execution_v1 --test agent_harness_acp --test cloud_worker_architecture -- --skip real_pi_
 ```
 
-## Worker → 本机 Pi ACP（独立探针，需在 Pi 之外运行）
+## Worker → 本机 Pi ACP（可选独立探针，需在 Pi 之外运行）
 
 在 Linux 的独立终端、Sheepcote 根目录执行，参数是可信的本地 `pi-tachikoma` 包目录。需要 `pi` 和兼容的 Node 在 PATH 中、Python ≥ 3.11、Rust 离线依赖、可用的用户和挂载命名空间、inotify 及 util-linux。无需 ewe 或独立的 `pi-acp`。
 
@@ -33,7 +33,7 @@ python3 -B tests/sc6/pi_local.py ../pi-tachikoma
 
 **本机独立验证通过（操作员在外部终端运行，据终端截图记录）。** `sheepcote-runtime` 0.2.4 的 `real_pi_acp_stop_then_continue` 通过（1 通过，0 失败，0 忽略，12.13 秒）。真实 Pi 经 `pi-tachikoma` 连接回环模型，A、B 各请求一次：A 在 Stop 后取消（`cancelled`），B 续接同一会话并完成（`completed`）。两轮均为 `input_ack=true`、`released=true`，工作区无写入，两个进程组均已退出。
 
-## 供 ewe 复用的跨仓探针（非本仓必跑项）
+## 跨仓探针（历史参考，仅在 ewe 侧使用）
 
 以下是既有探针的使用说明和历史联调记录。由 ewe 侧从其仓库根目录显式调用 `python3 /path/to/sheepcote/tests/sc6/run.py --ewe .`。需要 Linux、Python ≥ 3.11、Node、Rust 和两个锁文件所需的本地 Cargo 缓存。探针要求可用的用户和挂载命名空间、`/proc`、inotify、系统路径 `/usr/bin:/bin` 中的 util-linux（`unshare`、`mount`、`setpriv`）以及能回收孤儿的 PID 1。可指定 `CARGO_TARGET_DIR` 和短的 `TMPDIR`（Unix socket 路径有限）。
 

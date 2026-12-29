@@ -2,7 +2,7 @@
 //!
 //! Enforces all §D relay invariants:
 //! - Monotonic `conn_id` CAS takeover on machine reconnect (stale disconnect never evicts newer conn)
-//! - Explicit distinction between 4 cross-machine relayed streaming methods and 3 Cloud-local methods
+//! - Explicit distinction between cross-machine relayed streaming methods and Cloud-local methods
 //! - Responder-allocated odd/even channel IDs (`result.channel` rewrite only; client `params` untouched)
 //! - Exact `256 KiB` static reservation per active relay channel under global `128 MiB` hard cap (`Busy`)
 //! - Strict hop-by-hop `Credit` forwarding (never grants upstream credit until downstream returns credit)
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 /// Static memory reservation charged per active relay channel (256 KiB).
 pub const RELAY_RESERVATION_PER_CHANNEL: u64 = INITIAL_CHANNEL_CREDIT as u64;
 
-/// The exact 6 streaming methods relayed across Cloud between client and worker.
+/// Streaming methods relayed across Cloud between client and worker.
 pub fn is_cross_machine_stream_method(method: &str) -> bool {
     matches!(
         method,
@@ -33,6 +33,8 @@ pub fn is_cross_machine_stream_method(method: &str) -> bool {
             | "machine.exec_stream"
             | "agent._worker_turn_attach"
             | "agent._worker_session_attach"
+            | "agent._worker_exec.watch"
+            | "agent._worker_exec.output_attach"
     )
 }
 
@@ -327,6 +329,23 @@ impl CloudRelay {
             );
         };
 
+        if req.method.starts_with("agent._worker_exec.")
+            && (machine.is_via
+                || machine.owner_user_id.is_none()
+                || client_session.is_none_or(|client| {
+                    client.principal().owner_user_id != machine.owner_user_id
+                        || client.conn_id() == machine.conn_id
+                }))
+        {
+            return (
+                RpcResponse::err(
+                    Some(req.id),
+                    RpcError::from_kind(ErrorKind::Forbidden, "execution tunnel owner mismatch"),
+                ),
+                t0.elapsed(),
+            );
+        }
+
         if req.method == "filesystem.download_abort" {
             if let (Some(cs), Some(c_ch)) = (
                 client_session,
@@ -398,7 +417,8 @@ impl CloudRelay {
                 .as_ref()
                 .and_then(|v| v.get("channel"))
                 .and_then(|c| c.as_u64())
-                .map(|c| c as u32);
+                .and_then(|c| u32::try_from(c).ok())
+                .filter(|ch| *ch != 0);
 
             let (Some(client_sess), Some(w_ch)) = (client_session, worker_ch) else {
                 self.release_relay_slot();
@@ -429,6 +449,27 @@ impl CloudRelay {
                     conn_id: machine.conn_id,
                     channel: w_ch,
                 };
+                if client_sess.is_closed()
+                    || machine.session.is_closed()
+                    || st.routes.contains_key(&worker_key)
+                {
+                    drop(st);
+                    client_sess.scheduler().remove_channel(c_ch);
+                    if client_sess.is_closed() {
+                        machine.session.send_close(w_ch, None);
+                    }
+                    self.release_relay_slot();
+                    return (
+                        RpcResponse::err(
+                            resp.id,
+                            RpcError::from_kind(
+                                ErrorKind::Unavailable,
+                                "relay endpoint no longer available",
+                            ),
+                        ),
+                        t0.elapsed(),
+                    );
+                }
                 let client_half_close = req.method == "machine.exec_stream";
                 let downgrade_stderr = req.method == "machine.exec_stream"
                     && !client_sess.has_feature(&FeatureFlag::ExecStderrFrame);
@@ -497,53 +538,33 @@ impl CloudRelay {
 
     /// Marks the worker->client direction ready and flushes any early-buffered frames to client.
     pub fn mark_worker_channel_ready(&self, worker_conn_id: u64, worker_ch: u32) {
-        let flushed: Option<(SessionHandle, u32, VecDeque<Frame>, bool, bool, bool)> = {
-            let mut st = self.state.lock().unwrap();
-            let key = EndpointKey {
-                conn_id: worker_conn_id,
-                channel: worker_ch,
-            };
-            if let Some(route) = st.routes.get_mut(&key) {
-                if let Some(frames) = route.held_until_ready.take() {
-                    let saw_close = frames.iter().any(|f| f.kind == FrameKind::Close);
-                    route.buffered_bytes = 0;
-                    Some((
-                        route.peer_session.clone(),
-                        route.peer_channel,
-                        frames,
-                        saw_close,
-                        route.downgrade_stderr_to_data,
-                        route.drop_outbound_resize,
-                    ))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+        let mut st = self.state.lock().unwrap();
+        let key = EndpointKey {
+            conn_id: worker_conn_id,
+            channel: worker_ch,
         };
-
-        if let Some((
-            peer_sess,
-            peer_ch,
-            frames,
-            saw_close,
-            downgrade_stderr,
-            drop_outbound_resize,
-        )) = flushed
-        {
-            for mut f in frames {
-                if drop_outbound_resize && f.kind == FrameKind::Resize {
-                    continue;
-                }
-                f.channel = peer_ch;
-                if downgrade_stderr && f.kind == FrameKind::Stderr {
-                    f.kind = FrameKind::Data;
-                }
-                peer_sess.send_frame(f);
+        let Some(route) = st.routes.get_mut(&key) else {
+            return;
+        };
+        let Some(frames) = route.held_until_ready.take() else {
+            return;
+        };
+        route.buffered_bytes = 0;
+        // Keep the barrier until the entire prefix is enqueued, or live data can overtake it.
+        for mut f in frames {
+            if route.drop_outbound_resize && f.kind == FrameKind::Resize {
+                continue;
             }
-            if saw_close {
+            f.channel = route.peer_channel;
+            if route.downgrade_stderr_to_data && f.kind == FrameKind::Stderr {
+                f.kind = FrameKind::Data;
+            }
+            let close = f.kind == FrameKind::Close;
+            route.peer_session.send_frame(f);
+            if close {
+                drop(st);
                 self.teardown_route_pair(worker_conn_id, worker_ch);
+                break;
             }
         }
     }
@@ -688,6 +709,7 @@ impl CloudRelay {
                     channel: r1.peer_channel,
                 };
                 if let Some(r2) = st.routes.remove(&k2) {
+                    r2.peer_session.scheduler().remove_channel(channel);
                     if r2.owns_reservation {
                         freed_slot = true;
                     }
@@ -756,8 +778,8 @@ impl CloudRelay {
             ..Default::default()
         };
         for (peer_sess, peer_ch) in peer_closes {
-            peer_sess.send_close(peer_ch, Some(&close_payload));
             peer_sess.scheduler().remove_channel(peer_ch);
+            peer_sess.send_close(peer_ch, Some(&close_payload));
         }
 
         disconnected_machine

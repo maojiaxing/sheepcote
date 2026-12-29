@@ -328,6 +328,9 @@ fn parse_config_option_value(v: &Value) -> Option<AgentConfigOptionValue> {
 
 /// Parses ACP `session/request_permission` params into `PermissionPrompt`.
 pub fn parse_permission_request(request_id: String, params: &Value) -> PermissionPrompt {
+    use sha2::{Digest, Sha256};
+    // Include rawInput and options before projecting the request onto the UI fields.
+    let params_digest = hex::encode(Sha256::digest(params.to_string()));
     let subject = &params["subject"];
     let tool_call = if subject.is_null() {
         params.get("toolCall")
@@ -386,6 +389,7 @@ pub fn parse_permission_request(request_id: String, params: &Value) -> Permissio
     if subject["type"] == "command" {
         return PermissionPrompt {
             request_id,
+            params_digest,
             tool_call_id: subject["toolCallId"].as_str().map(str::to_owned),
             scope_tool_call_id,
             scope_session_id,
@@ -407,6 +411,7 @@ pub fn parse_permission_request(request_id: String, params: &Value) -> Permissio
     }
     PermissionPrompt {
         request_id,
+        params_digest,
         tool_call_id,
         scope_tool_call_id,
         scope_session_id,

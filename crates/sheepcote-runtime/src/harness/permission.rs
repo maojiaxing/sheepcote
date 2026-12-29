@@ -231,6 +231,9 @@ impl PermissionBroker for ScopedPermissions {
             decided_by: "worker".into(),
             reason: "not authorized".into(),
         };
+        let Some(tool) = self.execution.register_tool(&prompt).await else {
+            return deny();
+        };
         let Some(option) = prompt
             .options
             .iter()
@@ -264,11 +267,18 @@ impl PermissionBroker for ScopedPermissions {
                     )
                 })
                 .unwrap_or("tool");
-            if !self.execution.ask(summary.to_owned(), self.timeout).await {
+            if !self
+                .execution
+                .ask(&tool, summary.to_owned(), self.timeout)
+                .await
+            {
                 return deny();
             }
         }
-        if !self.within_scope(&prompt) || !self.execution.allow_tool().await {
+        if !self.within_scope(&prompt)
+            || cancel.is_cancelled()
+            || !self.execution.allow_tool(tool, auto).await
+        {
             return deny();
         }
         PermissionDecision::Selected {
@@ -635,6 +645,7 @@ mod tests {
             .decide(
                 PermissionPrompt {
                     request_id: "r1".into(),
+                    params_digest: String::new(),
                     tool_call_id: Some("tc1".into()),
                     scope_tool_call_id: None,
                     scope_session_id: None,
@@ -668,6 +679,7 @@ mod tests {
             .decide(
                 PermissionPrompt {
                     request_id: "r2".into(),
+                    params_digest: String::new(),
                     tool_call_id: Some("tc2".into()),
                     scope_tool_call_id: None,
                     scope_session_id: None,
@@ -720,6 +732,7 @@ mod tests {
             .decide(
                 PermissionPrompt {
                     request_id: "r_read".into(),
+                    params_digest: String::new(),
                     tool_call_id: None,
                     scope_tool_call_id: None,
                     scope_session_id: None,
@@ -767,6 +780,7 @@ mod tests {
             .decide(
                 PermissionPrompt {
                     request_id: "r_empty".into(),
+                    params_digest: String::new(),
                     tool_call_id: None,
                     scope_tool_call_id: None,
                     scope_session_id: None,
@@ -835,6 +849,7 @@ mod tests {
                 .decide(
                     PermissionPrompt {
                         request_id: format!("ro_deny_{i}"),
+                        params_digest: String::new(),
                         tool_call_id: Some(format!("tc_{i}")),
                         scope_tool_call_id: None,
                         scope_session_id: None,
@@ -880,6 +895,7 @@ mod tests {
                 .decide(
                     PermissionPrompt {
                         request_id: format!("ro_allow_{i}"),
+                        params_digest: String::new(),
                         tool_call_id: None,
                         scope_tool_call_id: None,
                         scope_session_id: None,
@@ -915,6 +931,7 @@ mod tests {
             .decide(
                 PermissionPrompt {
                     request_id: "ws_edit".into(),
+                    params_digest: String::new(),
                     tool_call_id: None,
                     scope_tool_call_id: None,
                     scope_session_id: None,

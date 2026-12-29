@@ -98,6 +98,10 @@ pub trait FrameWriter: Send + 'static {
 /// Full-duplex 9-byte framed transport accepted by `SessionAcceptor`.
 pub trait SessionTransport: Send + 'static {
     fn kind(&self) -> TransportKind;
+    /// Only pinned reverse tunnels or private in-process links can vouch for a controller.
+    fn authenticated_cloud(&self) -> bool {
+        false
+    }
     /// Optional OS-verified peer credentials (populated for `TransportKind::Local`).
     fn peer_credentials(&self) -> Option<LocalPeerCred> {
         None
@@ -167,6 +171,10 @@ impl InMemoryTransport {
 }
 
 impl SessionTransport for InMemoryTransport {
+    fn authenticated_cloud(&self) -> bool {
+        true
+    }
+
     fn kind(&self) -> TransportKind {
         self.kind
     }

@@ -105,6 +105,7 @@ struct SessionInner {
     conn_id: u64,
     principal: PrincipalRecord,
     transport_kind: TransportKind,
+    authenticated_cloud: bool,
     peer_cred: Option<LocalPeerCred>,
     scheduler: OutboundScheduler,
     channel_alloc: ChannelAllocator,
@@ -134,6 +135,11 @@ impl SessionHandle {
 
     pub fn transport_kind(&self) -> TransportKind {
         self.inner.transport_kind
+    }
+
+    #[cfg(feature = "worker")]
+    pub(crate) fn authenticated_cloud(&self) -> bool {
+        self.inner.authenticated_cloud && !self.is_closed()
     }
 
     pub fn peer_credentials(&self) -> Option<LocalPeerCred> {
@@ -277,6 +283,7 @@ impl SessionHandle {
         }
         let method: String = method.into();
         let is_hello = method == "system.hello";
+        let exec_forward = method.starts_with("agent._worker_exec.");
         let seq = self.inner.next_rpc_id.fetch_add(1, Ordering::Relaxed);
         let id_str = format!("f{seq}");
         let req = RpcRequest::new(RpcId::String(id_str.clone()), method, params);
@@ -304,7 +311,21 @@ impl SessionHandle {
             ));
         }
 
-        let resp = rx.await.map_err(|_| {
+        let reply = if exec_forward {
+            match tokio::time::timeout(Duration::from_secs(30), rx).await {
+                Ok(reply) => reply,
+                Err(_) => {
+                    self.inner.pending_rpcs.lock().unwrap().remove(&id_str);
+                    return Err(RpcError::from_kind(
+                        ErrorKind::Unavailable,
+                        "execution response timeout",
+                    ));
+                }
+            }
+        } else {
+            rx.await
+        };
+        let resp = reply.map_err(|_| {
             RpcError::from_kind(
                 ErrorKind::Unavailable,
                 "session disconnected while awaiting RPC reply",
@@ -617,6 +638,7 @@ pub fn spawn_framed_session(
 ) -> SessionHandle {
     let conn_id = next_conn_id();
     let transport_kind = transport.kind();
+    let authenticated_cloud = cfg.is_initiator && transport.authenticated_cloud();
     let peer_cred = transport.peer_credentials();
     let mut initial_features = transport.initial_features();
     if !initial_features.contains(&FeatureFlag::FramedBinary) {
@@ -629,6 +651,7 @@ pub fn spawn_framed_session(
             conn_id,
             principal: principal.clone(),
             transport_kind,
+            authenticated_cloud,
             peer_cred,
             scheduler: OutboundScheduler::new(),
             channel_alloc: ChannelAllocator::new(cfg.is_initiator),
@@ -835,6 +858,7 @@ mod tests {
                     allowed_agent_profiles: None,
                 },
                 transport_kind: TransportKind::Local,
+                authenticated_cloud: false,
                 peer_cred: None,
                 scheduler: OutboundScheduler::new(),
                 channel_alloc: ChannelAllocator::new(false),

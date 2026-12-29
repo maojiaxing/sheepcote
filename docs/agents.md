@@ -48,11 +48,11 @@ max_access = "workspace"
 - 想继续同一会话：在上一轮结束后复用 `session_id` 调用 `agent.turn_start`。
 - 不再使用会话：`agent.session_close`，提供 `session_id`。需要恢复或分叉时，先检查后端能力，不要假设所有 ACP 后端都支持。
 
-## 受管执行的只读订阅（本机）
+## 受管执行的只读订阅（本机与 Cloud）
 
-[SC6 交付与独立回归](../tests/sc6/README.md)说明了如何在不依赖 ewe 的情况下运行本仓测试。正式验收由 ewe 统一进行，不阻塞 Sheepcote 的 SC7 等后续任务。
+[Turn Execution v1 交付状态与剩余任务](designs/turn_execution_v1_tasks.md)只跟踪 Sheepcote 改动。本仓按 [SC6 独立回归](../tests/sc6/README.md#sheepcote-独立回归)验证，不依赖 ewe。集成测试由 ewe 仓库维护、运行并记录结果，不阻塞本仓交付。
 
-仅当本机 framed 连接上的 `agent.exec.capabilities` 对目标 Profile 返回 `replay` 时，使用以下接口。两者都需要当前控制租约的 `scope`，允许多个读者；关闭通道只取消订阅。不要向通道发送取消或审批指令。
+通过本机或已认证的 Cloud framed 连接调用 `agent.exec.capabilities`，仅当目标 Profile 返回 `replay` 时使用以下接口。远程转发要求 Worker 绑定可信上游；使用 SSH 或 WSS 反向隧道时必须固定并校验服务端指纹。两者都需要当前控制租约的 `scope`，允许多个读者；关闭通道只取消订阅。不要向通道发送取消或审批指令。
 
 - `agent.exec.watch`：用 `list_unsettled` 的 `snapshot_cursor` 或 `inspect_session` 的 `cursor` 作为 `after_cursor`，读取该所有者和域内后续控制事件。遇到 `cursor_gap` 重新取快照。终态和释放分别以 `turn_finished` 和 `execution_released` 为准。
-- `agent.exec.output_attach`：传 `start_id` 和最后已处理的 `after_seq`（从头读用 `"0"`）。数据帧沿用 `AgentTurnStreamEnvelope` 的字段，但 `seq` 与游标一样是十进制字符串。输出只保留有界的内存后缀；`truncated=true` 表示不能完整续读，仍可从 `earliest_seq` 读取剩余内容。无缓存时 `earliest_seq` 为 `last_seq + 1`。输出通道关闭不代表执行已结束或已释放。
+- `agent.exec.output_attach`：传 `start_id` 和最后已处理的 `after_seq`（从头读用 `"0"`）。数据帧使用 `ExecOutputFrame`，`seq` 与游标一样是十进制字符串。输出只保留有界的内存后缀；`truncated=true` 表示不能完整续读，仍可从 `earliest_seq` 读取剩余内容。无缓存时 `earliest_seq` 为 `last_seq + 1`。输出通道关闭不代表执行已结束或已释放。

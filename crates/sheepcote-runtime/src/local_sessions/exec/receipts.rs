@@ -41,9 +41,24 @@ struct Record {
     start_generation: Option<ExecCounter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending: Vec<ExecPermission>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    tools: HashMap<String, execution::Tool>,
+    // Only new starts can prove that no spawn boundary was crossed.
+    #[serde(default)]
+    before_spawn: bool,
     // None is an unproven launch. Old records have no evidence, not an empty process tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     groups: Vec<Option<execution::ProcessGroup>>,
+}
+
+impl Record {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut record: Self = serde_json::from_slice(bytes)?;
+        if let Receipt::Prevented { value, .. } = &mut record.receipt {
+            value.reason = value.reason.or(record.prevention_reason.take());
+        }
+        Ok(record)
+    }
 }
 
 // The fingerprint includes the typed scope, window and operation ID, never transport metadata.
@@ -70,7 +85,7 @@ fn load_record(tx: &WriteTransaction, key: Domain, id: &ExecId) -> Result<Option
     let Some(bytes) = records.get((key.0, key.1, id.as_str()))? else {
         return Ok(None);
     };
-    Ok(Some(serde_json::from_slice(bytes.value())?))
+    Ok(Some(Record::decode(bytes.value())?))
 }
 
 fn save(tx: &WriteTransaction, key: Domain, id: &ExecId, record: &Record) -> Result<()> {
@@ -90,24 +105,80 @@ pub(super) fn get(
 ) -> Result<Receipt> {
     let tx = db.begin_write()?;
     let record = load(&tx, key, id)?.ok_or_else(|| fail(Reason::NotFound))?;
-    if record.acknowledged
-        && !lease.live_window(&record.window, now)
-        && !matches!(record.receipt, Receipt::Prevented { .. })
-    {
-        let status = match record.receipt {
-            Receipt::Accepted { .. } => "accepted",
-            Receipt::Committed { .. } => "committed",
-            Receipt::Rejected { .. } => "rejected",
-            Receipt::Prevented { .. } => unreachable!(),
-        };
-        let k = (key.0, key.1, id.as_str());
-        tx.open_table(RETIRED)?
-            .insert(k, (record.window.as_str(), record.digest.as_str(), status))?;
-        tx.open_table(OPERATIONS)?.remove(k)?;
+    if retire(&tx, (key.0, key.1, id.as_str()), &record, Some(lease), now)? {
         tx.commit()?;
         return Err(fail(Reason::ReceiptRetired));
     }
     Ok(record.receipt)
+}
+
+fn retire(
+    tx: &WriteTransaction,
+    key: (&str, &str, &str),
+    record: &Record,
+    lease: Option<&Lease>,
+    now: Instant,
+) -> Result<bool> {
+    if !record.acknowledged || lease.is_some_and(|l| l.live_window(&record.window, now)) {
+        return Ok(false);
+    }
+    let status = match record.receipt {
+        Receipt::Accepted { .. } => "accepted",
+        Receipt::Committed { .. } => "committed",
+        Receipt::Rejected { .. } => "rejected",
+        Receipt::Prevented { .. } => return Ok(false),
+    };
+    tx.open_table(RETIRED)?.insert(
+        key,
+        (record.window.as_str(), record.digest.as_str(), status),
+    )?;
+    tx.open_table(OPERATIONS)?.remove(key)?;
+    Ok(true)
+}
+
+// Bound each pass even when a domain has a large unsettled backlog. Restart simply rescans.
+pub(super) fn sweep(db: &Database, control: &mut super::Control, now: Instant) -> Result<()> {
+    const BATCH: usize = 64;
+    let tx = db.begin_read()?;
+    let records = tx.open_table(OPERATIONS)?;
+    let lower = control
+        .sweep_after
+        .as_ref()
+        .map_or(std::ops::Bound::Unbounded, |(a, b, c)| {
+            std::ops::Bound::Excluded((a.as_str(), b.as_str(), c.as_str()))
+        });
+    let mut next = None;
+    let mut write = None;
+    for (i, entry) in records
+        .range((lower, std::ops::Bound::Unbounded))?
+        .take(BATCH)
+        .enumerate()
+    {
+        let (k, v) = entry?;
+        let (owner, domain, id) = k.value();
+        let record = Record::decode(v.value())?;
+        if record.acknowledged && !matches!(record.receipt, Receipt::Prevented { .. }) {
+            let domain_id = ExecId::try_from(domain.to_owned()).map_err(anyhow::Error::msg)?;
+            if write.is_none() {
+                write = Some(db.begin_write()?);
+            }
+            retire(
+                write.as_ref().unwrap(),
+                (owner, domain, id),
+                &record,
+                control.leases.get(&domain_id),
+                now,
+            )?;
+        }
+        if i + 1 == BATCH {
+            next = Some((owner.into(), domain.into(), id.into()));
+        }
+    }
+    if let Some(tx) = write {
+        tx.commit()?;
+    }
+    control.sweep_after = next;
+    Ok(())
 }
 
 // One fixed read view per lease. A new scan or handoff invalidates the old token.
@@ -157,7 +228,7 @@ pub(super) fn list(
         if (owner, domain) != key {
             break;
         }
-        let mut record: Record = serde_json::from_slice(v.value())?;
+        let mut record = Record::decode(v.value())?;
         if record.acknowledged {
             continue;
         }
@@ -351,9 +422,11 @@ pub(super) fn write(
         window,
         digest: hash,
         acknowledged: method == "agent.exec.ack",
+        before_spawn: matches!(receipt, Receipt::Accepted { .. }),
         receipt,
         prevention_reason: None,
         start_generation,
+        tools: HashMap::new(),
         pending: vec![],
         groups: vec![],
     };
@@ -518,10 +591,13 @@ fn cancel(
                 operation_id: target.clone(),
                 value: ExecPreventedValue {
                     start_id: target.clone(),
+                    reason: Some(p.reason),
                 },
             },
-            prevention_reason: Some(p.reason),
+            before_spawn: false,
+            prevention_reason: None,
             start_generation: None,
+            tools: HashMap::new(),
             pending: vec![],
             groups: vec![],
         };
@@ -533,6 +609,7 @@ fn cancel(
         value: ExecCommittedValue::Cancel(ExecCancelValue {
             target_start_id: p.target_start_id,
             disposition,
+            reason: Some(p.reason),
         }),
     }))
 }
@@ -670,12 +747,33 @@ pub(crate) fn recover(tx: &WriteTransaction) -> Result<()> {
     tx.open_table(OPERATIONS)?;
     tx.open_table(CURSORS)?;
     tx.open_table(EVENTS)?;
-    let claims = tx.open_table(CLAIMS)?;
-    for entry in claims.iter()? {
+    // Release removes the claim; don't hold the table open while publishing it.
+    let mut claims = Vec::new();
+    for entry in tx.open_table(CLAIMS)?.iter()? {
         let (_, claim) = entry?;
         let (owner, domain, id) = claim.value();
-        let id = ExecId::try_from(id.to_owned()).map_err(anyhow::Error::msg)?;
-        transition(tx, (owner, domain), &id, None, None, |state| {
+        claims.push((
+            owner.to_owned(),
+            domain.to_owned(),
+            ExecId::try_from(id.to_owned()).map_err(anyhow::Error::msg)?,
+        ));
+    }
+    for (owner, domain, id) in claims {
+        let key = (owner.as_str(), domain.as_str());
+        let record = load(tx, key, &id)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+        if record.before_spawn
+            && record.groups.is_empty()
+            && record.pending.is_empty()
+            && matches!(record.receipt,Receipt::Accepted {execution: Some(s), ..} if s.phase == ExecPhase::Preparing && s.effects == ExecEffects::None && !s.released && s.stop_reason.is_none())
+        {
+            transition(tx, key, &id, None, None, |s| {
+                s.phase = ExecPhase::Finished;
+                s.stop_reason = Some(ExecStopReason::Interrupted);
+            })?;
+            transition(tx, key, &id, None, None, |s| s.released = true)?;
+            continue;
+        }
+        transition(tx, key, &id, None, None, |state| {
             if !matches!(
                 state.phase,
                 ExecPhase::Preparing | ExecPhase::Finished | ExecPhase::Unknown

@@ -66,6 +66,7 @@ pub struct NodeTokenFile {
 /// using the 9-byte `FrameCodec`.
 pub struct FramedStreamTransport<S> {
     kind: TransportKind,
+    authenticated_cloud: bool,
     stream: S,
     peer_cred: Option<LocalPeerCred>,
 }
@@ -75,6 +76,7 @@ impl<S> FramedStreamTransport<S> {
         Self {
             kind,
             stream,
+            authenticated_cloud: false,
             peer_cred: None,
         }
     }
@@ -123,6 +125,10 @@ where
 {
     fn kind(&self) -> TransportKind {
         self.kind
+    }
+
+    fn authenticated_cloud(&self) -> bool {
+        self.authenticated_cloud
     }
 
     fn peer_credentials(&self) -> Option<LocalPeerCred> {

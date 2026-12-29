@@ -98,6 +98,7 @@ impl Fixture {
             binary: Some("node".into()),
             args: vec![script.to_string_lossy().into_owned()],
             managed_execution: true,
+            exclusive_workspace: stage != "no_exclusive_writer",
             allowed_session_mcp_names: vec!["probe".into()],
             default_model: (stage == "session/set_config_option").then(|| "fixture-model".into()),
             access_args: sheepcote_core::config::AgentAccessArgsConfig {
@@ -354,8 +355,8 @@ impl Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn watch_replays_commits_and_follows_live_permissions_until_handoff() {
-    let Some(f) = Fixture::new("", 2).await else {
+async fn start_requires_replay_and_mode_specific_approval_rights() {
+    let Some(mut f) = Fixture::new("", 2).await else {
         return;
     };
     let mut member = PrincipalRecord::local_admin();
@@ -374,19 +375,74 @@ async fn watch_replays_commits_and_follows_live_permissions_until_handoff() {
     ]
     .map(|m| format!("agent.exec.{m}"))
     .into();
-    let limited = connect(&f.worker, member).await;
-    let caps = limited
-        .call_rpc(
-            "agent.exec.capabilities",
-            json!({"machine_id":"test-worker","profile_id":"fixture"}),
+    for replay in [false, true] {
+        f.ok(
+            "control_release",
+            json!({"scope":f.scope,"request_id":id()}),
         )
-        .await
-        .unwrap()
-        .result
-        .unwrap();
-    let features = caps["features"].as_array().unwrap();
-    assert!(features.contains(&json!("managed_session")) && !features.contains(&json!("replay")));
-    limited.close();
+        .await;
+        if replay {
+            member
+                .allowed_methods
+                .push("agent.exec.output_attach".into());
+        }
+        f.client = connect(&f.worker, member.clone()).await;
+        let caps = f
+            .client
+            .call_rpc(
+                "agent.exec.capabilities",
+                json!({"machine_id":"test-worker","profile_id":"fixture"}),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let features = caps["features"].as_array().unwrap();
+        assert!(features.contains(&json!("managed_session")));
+        assert_eq!(features.contains(&json!("replay")), replay);
+        assert!(!features.contains(&json!("scoped_approval")));
+        let mut acquire = f.scope.clone();
+        acquire
+            .as_object_mut()
+            .unwrap()
+            .remove("control_generation");
+        acquire["request_id"] = id();
+        let grant = f.ok("control_acquire", acquire).await;
+        f.scope["control_generation"] = grant["control_generation"].clone();
+        f.window = grant["window_id"].clone();
+        for mode in ["interactive", "hybrid", "policy"] {
+            let mut start = f.request("start_a");
+            start["operation_id"] = id();
+            start["approval_mode"] = json!(mode);
+            start["prompt"] = json!([{"type":"text","text":"done"}]);
+            if replay && mode == "policy" {
+                assert!(f.events().is_empty());
+                f.ok("start", start.clone()).await;
+                f.released(&start["operation_id"]).await;
+            } else {
+                f.denied("start", start.clone(), "access_denied").await;
+                f.denied("start", start.clone(), "access_denied").await;
+                let receipt = f
+                    .ok(
+                        "get_operation",
+                        json!({"scope":f.scope,"operation_id":start["operation_id"]}),
+                    )
+                    .await;
+                assert_eq!(receipt["value"]["outcome"], "not_started");
+            }
+        }
+    }
+    assert_eq!(
+        f.events().iter().filter(|e| e["kind"] == "prompt").count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_replays_commits_and_follows_live_permissions_until_handoff() {
+    let Some(f) = Fixture::new("", 2).await else {
+        return;
+    };
     let snapshot = f.ok("list_unsettled", json!({"scope":f.scope})).await;
     assert_eq!(snapshot["snapshot_cursor"], "0");
     let watch = |after: &str| json!({"scope": f.scope, "after_cursor":after});
@@ -972,6 +1028,53 @@ async fn cancel_during_initialize_binding_and_model_never_dispatches_prompt() {
         assert!(!f.events().iter().any(|e| e["kind"] == "prompt"), "{stage}");
         f.worker.harness.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_during_cold_resume_or_load_never_sends_a_second_prompt() {
+    for stage in ["session/resume", "session/load"] {
+        let Some(f) = Fixture::new(stage, 1).await else {
+            return;
+        };
+        let mut a = f.request("start_a");
+        a["prompt"] = json!([{"type":"text","text":"done"}]);
+        f.ok("start", a.clone()).await;
+        f.released(&a["operation_id"]).await;
+        let b = f.ok("start", f.request("start_b")).await;
+        f.stage(stage).await;
+        let mut cancel = f.request("cancel_a");
+        cancel["target_start_id"] = b["operation_id"].clone();
+        f.ok("cancel", cancel).await;
+        f.released(&b["operation_id"]).await;
+        let events = f.events();
+        for (method, count) in [("prompt", 1), ("spawn", 2), (stage, 1), ("session/new", 1)] {
+            assert_eq!(
+                events.iter().filter(|e| e["kind"] == method).count(),
+                count,
+                "{stage}: {events:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workspace_requires_explicit_writer_exclusion_even_with_launcher_flags() {
+    let Some(f) = Fixture::new("no_exclusive_writer", 1).await else {
+        return;
+    };
+    let caps = f
+        .ok(
+            "capabilities",
+            json!({"machine_id":"test-worker","profile_id":"fixture"}),
+        )
+        .await;
+    let features = caps["features"].as_array().unwrap();
+    assert!(!features.contains(&json!("workspace_exclusion")));
+    assert!(features.contains(&json!("enforced_read_only")));
+    let mut start = f.request("start_a");
+    start["access"] = json!("workspace");
+    f.denied("start", start, "unsupported").await;
+    assert!(f.events().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

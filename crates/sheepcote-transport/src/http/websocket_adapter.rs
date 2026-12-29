@@ -138,13 +138,18 @@ impl FrameWriter for AxumWebSocketWriter {
 #[cfg(feature = "websocket-client")]
 pub struct TungsteniteWebSocketTransport<S> {
     kind: TransportKind,
+    pub(super) authenticated_cloud: bool,
     websocket: tokio_tungstenite::WebSocketStream<S>,
 }
 
 #[cfg(feature = "websocket-client")]
 impl<S> TungsteniteWebSocketTransport<S> {
     pub fn new(kind: TransportKind, websocket: tokio_tungstenite::WebSocketStream<S>) -> Self {
-        Self { kind, websocket }
+        Self {
+            kind,
+            websocket,
+            authenticated_cloud: false,
+        }
     }
 }
 
@@ -155,6 +160,10 @@ where
 {
     fn kind(&self) -> TransportKind {
         self.kind
+    }
+
+    fn authenticated_cloud(&self) -> bool {
+        self.authenticated_cloud
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn FrameReader>, Box<dyn FrameWriter>) {

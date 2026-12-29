@@ -80,10 +80,15 @@ impl HarnessManager {
         }
         let flags = match access {
             AgentAccessLevel::ReadOnly => &profile.access_args.read_only,
-            AgentAccessLevel::Workspace => &profile.access_args.workspace,
+            AgentAccessLevel::Workspace if profile.exclusive_workspace => {
+                &profile.access_args.workspace
+            }
+            AgentAccessLevel::Workspace => return false,
             AgentAccessLevel::Full => return false,
         };
         flags.iter().any(|flag| !flag.trim().is_empty())
+            && (profile.max_access == AgentAccessLevel::ReadOnly
+                || profile.access_args.read_only != profile.access_args.workspace)
     }
 
     pub(crate) fn managed_launcher(

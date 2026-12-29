@@ -4244,6 +4244,16 @@
         "disposition": {
           "$ref": "#/schemas/ExecCancelDisposition"
         },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ExecCancelReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "target_start_id": {
           "$ref": "#/schemas/ExecId"
         }
@@ -5113,6 +5123,40 @@
       ],
       "type": "object"
     },
+    "ExecOutputFrame": {
+      "description": "Downlink only. Unlike agent.turn_attach, execution counters never use JSON numbers.",
+      "properties": {
+        "event": {
+          "$ref": "#/schemas/AgentTurnStreamEvent"
+        },
+        "scope_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope_tool_call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seq": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "timestamp_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "event",
+        "seq",
+        "timestamp_ms"
+      ],
+      "type": "object"
+    },
     "ExecPermission": {
       "properties": {
         "expires_at_ms": {
@@ -5242,6 +5286,16 @@
     },
     "ExecPreventedValue": {
       "properties": {
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ExecCancelReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "start_id": {
           "$ref": "#/schemas/ExecId"
         }

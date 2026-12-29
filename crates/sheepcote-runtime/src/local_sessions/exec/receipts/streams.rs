@@ -218,10 +218,15 @@ pub(in crate::local_sessions::exec) fn output_attach(
         let mut cursor = after.max(earliest - 1);
         while let Some(envelope) = log.next_output(cursor).await.map_err(|_| GAP)? {
             cursor = envelope.seq;
-            // Same event shape as turn_attach, but v1 counters are decimal strings.
-            let mut frame = json!(envelope);
-            frame["seq"] = json!(cursor.to_string());
-            stream.send(&frame).await?;
+            stream
+                .send(&ExecOutputFrame {
+                    seq: cursor.into(),
+                    timestamp_ms: envelope.timestamp_ms,
+                    scope_session_id: envelope.scope_session_id,
+                    scope_tool_call_id: envelope.scope_tool_call_id,
+                    event: envelope.event,
+                })
+                .await?;
         }
         Ok(())
     })?;
