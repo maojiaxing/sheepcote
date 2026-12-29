@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use redb::{Database, DatabaseError, ReadableTable, TableDefinition};
-use sheepcote_proto::methods::{AgentSessionRecord, AgentTurnState};
+use sheepcote_proto::methods::{AgentSessionRecord, AgentTurnState, ExecId};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -13,8 +13,22 @@ use std::sync::{Arc, Mutex};
 const WORKER_AGENT_SESSIONS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("worker_agent_sessions");
 
+const EXEC_METADATA: TableDefinition<&str, &str> = TableDefinition::new("exec_metadata");
+
+fn new_exec_id() -> ExecId {
+    let mut bytes = rand::random::<[u8; 16]>();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut id = hex::encode(bytes);
+    for index in [8, 13, 18, 23] {
+        id.insert(index, '-');
+    }
+    ExecId::try_from(id).expect("generated UUID v4")
+}
+
 struct LocalSessionStoreInner {
     db: Option<Database>,
+    worker_store_id: Option<ExecId>,
     sessions: HashMap<String, AgentSessionRecord>,
 }
 
@@ -38,6 +52,11 @@ impl WeakLocalSessionStore {
 }
 
 impl LocalSessionStore {
+    /// Ephemeral fallback stores cannot participate in receipt-based execution.
+    pub(crate) fn worker_store_id(&self) -> Option<ExecId> {
+        self.inner.lock().unwrap().worker_store_id.clone()
+    }
+
     pub(crate) fn downgrade(&self) -> WeakLocalSessionStore {
         WeakLocalSessionStore {
             inner: Arc::downgrade(&self.inner),
@@ -59,6 +78,7 @@ impl LocalSessionStore {
                 return Ok(Self {
                     inner: Arc::new(Mutex::new(LocalSessionStoreInner {
                         db: None,
+                        worker_store_id: None,
                         sessions: HashMap::new(),
                     })),
                 });
@@ -75,8 +95,23 @@ impl LocalSessionStore {
 
         let mut sessions = HashMap::new();
         let mut stale_ids = Vec::new();
+        let worker_store_id;
         {
             let write_txn = db.begin_write()?;
+            {
+                let mut metadata = write_txn.open_table(EXEC_METADATA)?;
+                let existing = metadata
+                    .get("worker_store_id")?
+                    .map(|v| v.value().to_owned());
+                worker_store_id = match existing {
+                    Some(raw) => ExecId::try_from(raw).map_err(anyhow::Error::msg)?,
+                    None => {
+                        let id = new_exec_id();
+                        metadata.insert("worker_store_id", id.as_str())?;
+                        id
+                    }
+                };
+            }
             {
                 let table = write_txn.open_table(WORKER_AGENT_SESSIONS)?;
                 for entry in table.iter()? {
@@ -121,6 +156,7 @@ impl LocalSessionStore {
         Ok(Self {
             inner: Arc::new(Mutex::new(LocalSessionStoreInner {
                 db: Some(db),
+                worker_store_id: Some(worker_store_id),
                 sessions,
             })),
         })
@@ -189,6 +225,19 @@ mod tests {
     use super::*;
     use sheepcote_proto::methods::{AgentAccessLevel, AgentSessionState};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn execution_identity_follows_the_durable_store_not_the_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |strict| LocalSessionStore::open_with_lock_policy(dir.path(), strict).unwrap();
+        let store = open(true);
+        let id = store.worker_store_id().unwrap();
+        assert_eq!(open(false).worker_store_id(), None);
+        drop(store);
+        assert_eq!(open(true).worker_store_id().unwrap(), id);
+        std::fs::remove_file(dir.path().join("worker_sessions.redb")).unwrap();
+        assert_ne!(open(true).worker_store_id().unwrap(), id);
+    }
 
     #[test]
     fn reopen_marks_stale_active_turn_as_interrupted_and_persists() {

@@ -4,7 +4,7 @@
 //! - Phase 4: Multi-user `owner_user_id` cross-device access, `machine_id` anti-hijack, `machine_selector`
 
 use serde_json::json;
-use sheepcote_core::config::{BootstrapPrincipal, CloudConfig, WorkerConfig};
+use sheepcote_core::config::{AgentProfileConfig, BootstrapPrincipal, CloudConfig, WorkerConfig};
 use sheepcote_core::ports::{
     CallContext, InMemoryTransport, PrincipalRecord, RpcDispatcher, SessionAcceptor, TransportKind,
 };
@@ -31,6 +31,107 @@ impl SessionHandler for NoopHandler {
         req: RpcRequest,
     ) -> sheepcote_proto::rpc::RpcResponse {
         sheepcote_proto::rpc::RpcResponse::ok(req.id, json!({}))
+    }
+}
+
+#[tokio::test]
+async fn exec_v1_fails_closed_on_worker_and_cloud() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = WorkerRuntime::new(
+        "test-worker".into(),
+        WorkerConfig {
+            agent_profiles: BTreeMap::from([(
+                "pi".into(),
+                AgentProfileConfig {
+                    preset: Some("pi".into()),
+                    ..Default::default()
+                },
+            )]),
+            state_dir: dir.path().join("worker"),
+            machine_allowed_roots: vec![dir.path().to_path_buf()],
+            ..WorkerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let cloud = CloudRuntime::start(
+        CloudConfig {
+            state_dir: dir.path().join("cloud"),
+            ..CloudConfig::default()
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let ctx = CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 1);
+    let cases: serde_json::Value = serde_json::from_str(include_str!(
+        "../../sheepcote-proto/tests/fixtures/turn_execution_v1_cases.json"
+    ))
+    .unwrap();
+    let requests = &cases["requests"];
+    let discover = |machine, profile| {
+        RpcRequest::new(
+            RpcId::Number(1),
+            "agent.exec.capabilities",
+            json!({"machine_id": machine, "profile_id": profile}),
+        )
+    };
+    let request = discover("test-worker", "pi");
+    let response = worker.dispatch(&ctx, request.clone()).await;
+    let caps: sheepcote_proto::methods::ExecCapabilitiesResult =
+        serde_json::from_value(response.result.unwrap()).unwrap();
+    assert_eq!(json!(caps.protocol), cases["protocol"]);
+    assert_eq!(caps.machine_id, "test-worker");
+    assert!(caps.features.is_empty());
+    assert_eq!((caps.lease_ms, caps.window_ms), (30_000, 30_000));
+    assert_eq!(
+        cloud
+            .dispatch(&ctx, request.clone())
+            .await
+            .error
+            .unwrap()
+            .kind(),
+        ErrorKind::UnsupportedMode
+    );
+    for bad in [discover("other", "pi"), discover("test-worker", "other")] {
+        assert_eq!(
+            worker.dispatch(&ctx, bad).await.error.unwrap().kind(),
+            ErrorKind::NotFound
+        );
+    }
+    let mut denied = ctx.clone();
+    denied.principal.roles = vec!["member".into()];
+    denied.principal.allowed_agent_profiles = Some(vec![]);
+    assert_eq!(
+        worker
+            .dispatch(&denied, request)
+            .await
+            .error
+            .unwrap()
+            .kind(),
+        ErrorKind::Forbidden
+    );
+    for (method, params) in [
+        ("agent.exec.start", requests["start_a"]["params"].clone()),
+        ("agent.exec.cancel", requests["cancel_a"]["params"].clone()),
+    ] {
+        let request = RpcRequest::new(RpcId::Number(42), method, params.clone());
+        for response in [
+            worker.dispatch(&ctx, request.clone()).await,
+            cloud.dispatch(&ctx, request).await,
+        ] {
+            assert_eq!(response.id, Some(RpcId::Number(42)));
+            assert!(response.result.is_none());
+            let error = response.error.unwrap();
+            assert_eq!(error.kind(), ErrorKind::UnsupportedMode);
+            let details = error.data.unwrap().details.unwrap();
+            assert_eq!(details["reason"], "unsupported");
+            assert_eq!(details["outcome"], "unknown");
+            for key in ["operation_id", "target_start_id"] {
+                assert_eq!(details.get(key), params.get(key));
+            }
+        }
     }
 }
 

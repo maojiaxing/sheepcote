@@ -566,7 +566,7 @@ impl HarnessManager {
             .collect()
     }
 
-    fn get_profile(
+    pub(crate) fn get_profile(
         &self,
         profile_id: &str,
     ) -> Result<(AgentProfileConfig, Arc<AcpHarness>), RpcError> {

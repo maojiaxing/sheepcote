@@ -64,7 +64,7 @@ use async_trait::async_trait;
 #[cfg(feature = "cloud")]
 use base64::Engine;
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 #[cfg(feature = "worker")]
 use serde_json::json;
 use serde_json::Value;
@@ -89,7 +89,10 @@ use sheepcote_proto::methods::*;
 use sheepcote_proto::rpc::canonical_params_bytes;
 #[cfg(feature = "cloud")]
 use sheepcote_proto::rpc::RpcNotification;
-use sheepcote_proto::rpc::{strip_meta, ErrorKind, RpcError, RpcRequest, RpcResponse};
+use sheepcote_proto::rpc::{
+    strip_meta, ErrorKind, ExecErrorDetails, ExecErrorReason, ExecOutcome, RpcError, RpcRequest,
+    RpcResponse,
+};
 #[cfg(feature = "cloud")]
 use sheepcote_storage::{
     sha256_hex, ActiveTerminalOwnership, BlobManager, CommandResult, IdempotencyCommit,
@@ -293,6 +296,31 @@ const CLOUD_IDEMPOTENT_METHODS: &[&str] = &[
     "agent.turn_start",
     "machine.add",
 ];
+
+// Until durable receipts and resource arbitration are available, never fall back to
+// the legacy agent queue or claim that an earlier delivery did not execute.
+fn exec_rejected(req: RpcRequest, reason: ExecErrorReason, hint: &str) -> RpcResponse {
+    let id = |key: &str| {
+        req.params
+            .get(key)
+            .and_then(|v| ExecId::deserialize(v).ok())
+    };
+    let details = ExecErrorDetails {
+        reason,
+        outcome: ExecOutcome::Unknown,
+        operation_id: id("operation_id"),
+        target_start_id: id("target_start_id"),
+    };
+    RpcResponse::err(Some(req.id), details.into_rpc_error(hint))
+}
+
+fn exec_unsupported(req: RpcRequest) -> RpcResponse {
+    exec_rejected(
+        req,
+        ExecErrorReason::Unsupported,
+        "turn_execution_v1 is not enabled",
+    )
+}
 
 fn parse_params<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
     let clean = strip_meta(params);
@@ -1216,6 +1244,7 @@ impl CloudRuntime {
                 (_, Err(e)) => RpcResponse::err(Some(req.id), e),
             },
 
+            m if m.starts_with("agent.exec.") => exec_unsupported(req),
             // ---- agent (Cloud authoritative) ----
             "agent.register" => match parse_params(&req.params) {
                 Ok(p) => match self
@@ -4068,6 +4097,42 @@ impl WorkerRuntime {
         }
     }
 
+    fn exec_capabilities(&self, ctx: &CallContext, req: RpcRequest) -> RpcResponse {
+        let Ok(p) = parse_params::<ExecCapabilitiesParams>(&req.params) else {
+            return exec_rejected(
+                req,
+                ExecErrorReason::InvalidSpec,
+                "invalid discovery parameters",
+            );
+        };
+        if crate::security::check_machine_allowed(&ctx.principal, &p.machine_id).is_err()
+            || crate::security::check_agent_profile_allowed(&ctx.principal, &p.profile_id).is_err()
+        {
+            return exec_rejected(req, ExecErrorReason::AccessDenied, "target not authorized");
+        }
+        if p.machine_id != self.machine_id || self.harness.get_profile(&p.profile_id).is_err() {
+            return exec_rejected(req, ExecErrorReason::NotFound, "unknown machine or profile");
+        }
+        let Some(worker_store_id) = self.local_sessions.worker_store_id() else {
+            return exec_rejected(
+                req,
+                ExecErrorReason::StorageUnavailable,
+                "no durable Worker store",
+            );
+        };
+        ok_json(
+            req.id,
+            ExecCapabilitiesResult {
+                protocol: ExecProtocol::TurnExecutionV1,
+                machine_id: self.machine_id.clone(),
+                worker_store_id,
+                features: vec![],
+                lease_ms: 30_000,
+                window_ms: 30_000,
+            },
+        )
+    }
+
     fn resolve_local_command_list(
         &self,
         principal: &PrincipalRecord,
@@ -4467,6 +4532,10 @@ impl WorkerRuntime {
                 (_, Err(e)) => RpcResponse::err(Some(req.id), e),
             },
 
+            "agent.exec.capabilities" if ctx.transport_kind == TransportKind::Local => {
+                self.exec_capabilities(ctx, req)
+            }
+            m if m.starts_with("agent.exec.") => exec_unsupported(req),
             // ---- Standard Local Agent Facade (`agent.*` for offline / embedded ewe mode) ----
             "agent.profile_list" => {
                 let refresh = parse_params::<AgentProfileListParams>(&req.params)
