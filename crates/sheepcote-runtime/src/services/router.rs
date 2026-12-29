@@ -1078,7 +1078,7 @@ impl CloudRuntime {
             "system.reload" => match parse_params::<ReloadParams>(&req.params) {
                 Ok(p) => {
                     if let Some(ref sup_gen) = p.supervisor_generation {
-                        if let Err(e) = self.control.verify_supervisor_caller(&ctx, Some(sup_gen)) {
+                        if let Err(e) = self.control.verify_supervisor_caller(ctx, Some(sup_gen)) {
                             return RpcResponse::err(Some(req.id), e);
                         }
                     }
@@ -4276,7 +4276,7 @@ impl WorkerRuntime {
             "system.reload" => match parse_params::<ReloadParams>(&req.params) {
                 Ok(p) => {
                     if let Some(ref sup_gen) = p.supervisor_generation {
-                        if let Err(e) = self.control.verify_supervisor_caller(&ctx, Some(sup_gen)) {
+                        if let Err(e) = self.control.verify_supervisor_caller(ctx, Some(sup_gen)) {
                             return RpcResponse::err(Some(req.id), e);
                         }
                     }

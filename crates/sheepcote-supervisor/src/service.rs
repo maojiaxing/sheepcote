@@ -44,22 +44,17 @@ impl AsRef<str> for ServiceId {
 }
 
 /// Service lifecycle model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ServiceLifecycle {
     /// Kept alive automatically by Supervisor while enabled & desired.
+    #[default]
     Persistent,
     /// Started only on explicit `service.ensure` (e.g. PTY Holder); never auto-restarted on idle exit.
     OnDemand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idle_timeout_ms: Option<u64>,
     },
-}
-
-impl Default for ServiceLifecycle {
-    fn default() -> Self {
-        Self::Persistent
-    }
 }
 
 /// Process invocation command specification (supports `${track_bin}` placeholder).
@@ -93,22 +88,17 @@ impl CommandSpec {
 }
 
 /// Blue-Green traffic handover mechanism (OQ-5, ID-5, ID-6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum BlueGreenMode {
     /// Built-in L4 TCP/UDS Switchboard proxy (default, cross-platform).
+    #[default]
     ProxyHandover,
     /// Unix standard systemd `LISTEN_FDS` / `LISTEN_PID` socket inheritance (zero proxy overhead).
     FdHandover {
         #[serde(default)]
         fallback_to_proxy: bool,
     },
-}
-
-impl Default for BlueGreenMode {
-    fn default() -> Self {
-        Self::ProxyHandover
-    }
 }
 
 /// Blue-Green deployment settings for a service.
@@ -199,7 +189,7 @@ impl Default for HttpDriverConfig {
 }
 
 /// Configuration for the built-in `LocalRpcDriver`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalRpcDriverConfig {
     /// Local socket / pipe endpoint name inside `runtime_dir` (defaults to `<service_id>.sock`).
@@ -208,15 +198,6 @@ pub struct LocalRpcDriverConfig {
     /// Expected `role` reported by `system.status` during adoption (defaults to service ID).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_role: Option<String>,
-}
-
-impl Default for LocalRpcDriverConfig {
-    fn default() -> Self {
-        Self {
-            endpoint_name: None,
-            expected_role: None,
-        }
-    }
 }
 
 /// Generic declarative/programmatic specification of a supervised service.

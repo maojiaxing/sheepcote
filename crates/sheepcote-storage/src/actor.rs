@@ -102,6 +102,7 @@ impl HotIndexes {
 
 /// Strongly-typed metadata write commands executed exclusively by the Group Commit Actor.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum StorageCommand {
     BootstrapPrincipals {
         records: Vec<PrincipalRecord>,

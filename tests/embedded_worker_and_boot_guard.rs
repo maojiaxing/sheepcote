@@ -65,10 +65,12 @@ async fn mode_b_embedded_worker_spawns_detached_holder_and_recovers_pty_after_re
         .await
         .unwrap();
 
-    let mut wcfg = WorkerConfig::default();
-    wcfg.state_dir = dir.path().join("worker-state");
-    wcfg.machine_allowed_roots = vec![work_root.clone()];
-    wcfg.allowed_exec_prefixes = vec![vec!["sh".into()], vec!["sleep".into()]];
+    let wcfg = WorkerConfig {
+        state_dir: dir.path().join("worker-state"),
+        machine_allowed_roots: vec![work_root.clone()],
+        allowed_exec_prefixes: vec![vec!["sh".into()], vec!["sleep".into()]],
+        ..Default::default()
+    };
 
     let ensurer1: Arc<dyn HolderEnsurer> =
         Arc::new(EmbeddedHolderEnsurer::new(Arc::clone(&embedded1)));

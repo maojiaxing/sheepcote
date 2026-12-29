@@ -1937,7 +1937,7 @@ async fn handle_update_start(
         let staging_root = st
             .layout
             .track_staging_dir(&tid)
-            .map_err(|e| RpcError::invalid_params(e))?;
+            .map_err(RpcError::invalid_params)?;
         let cur = st.track_version_state(&tid).current;
         let bname = if st.layout.is_primary_track(&tid) {
             st.layout.identity.runtime_bin.clone()

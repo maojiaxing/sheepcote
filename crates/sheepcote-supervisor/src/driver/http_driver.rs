@@ -266,6 +266,7 @@ impl HttpDriver {
 }
 
 /// Helper for adopting or resolving an HTTP target from a runtime record path (reused by BlueGreen).
+#[allow(clippy::too_many_arguments)]
 pub async fn wait_for_http_slot_ready(
     runtime_dir: &Path,
     stem: &str,

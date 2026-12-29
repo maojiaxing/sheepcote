@@ -330,7 +330,7 @@ pub fn build_service_command(
                     let pid = nix::libc::getpid();
                     let pid_str = format!("{pid}\0");
                     let _ = nix::libc::setenv(
-                        b"LISTEN_PID\0".as_ptr() as *const nix::libc::c_char,
+                        c"LISTEN_PID".as_ptr(),
                         pid_str.as_ptr() as *const nix::libc::c_char,
                         1,
                     );

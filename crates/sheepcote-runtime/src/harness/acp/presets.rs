@@ -478,12 +478,74 @@ async fn run_probe_command(
         .map_err(|e| format!("`{arg}` probe failed: {e}"))
 }
 
+/// True when `path` starts with a `#!` shebang or a Mach-O / Universal binary magic header.
+///
+/// On macOS, `posix_spawnp` / `execvp` falls back to `/bin/sh` when `execve` returns `ENOEXEC`
+/// for a `+x` file without `#!` or Mach-O magic. Checking the header before probing prevents
+/// accidental shell execution of non-executable files and ensures discovery rejects them even if
+/// `/bin/sh` would exit cleanly.
+#[cfg(target_os = "macos")]
+fn has_macos_executable_header(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    let mut read = 0;
+    while read < magic.len() {
+        match file.read(&mut magic[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(_) => return false,
+        }
+    }
+    if read >= 2 && &magic[..2] == b"#!" {
+        return true;
+    }
+    if read < 4 {
+        return false;
+    }
+    matches!(
+        magic,
+        // Mach-O 32/64-bit (big & little endian)
+        [0xfe, 0xed, 0xfa, 0xce]
+            | [0xce, 0xfa, 0xed, 0xfe]
+            | [0xfe, 0xed, 0xfa, 0xcf]
+            | [0xcf, 0xfa, 0xed, 0xfe]
+            // Universal / Fat Mach-O 32/64-bit (big & little endian)
+            | [0xca, 0xfe, 0xba, 0xbe]
+            | [0xbe, 0xba, 0xfe, 0xca]
+            | [0xca, 0xfe, 0xba, 0xbf]
+            | [0xbf, 0xba, 0xfe, 0xca]
+    )
+}
+
 /// Probes `--version` with a short timeout (3s), returning the first non-empty line.
 ///
 /// Return values: `Ok(Some(version))` when the binary answered, `Ok(None)` when it ran but printed
-/// nothing, `Err(reason)` when it could not be executed at all (missing, not a valid image, timeout).
+/// nothing (or rejected `--version` with a non-exec exit code), `Err(reason)` when it could not be
+/// executed at all (missing, not a valid image, timeout, signal death, or POSIX exec exit 126/127).
 async fn probe_binary_version(bin_path: &Path) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    if !has_macos_executable_header(bin_path) {
+        return Err("not a valid Mach-O binary or `#!` script".to_string());
+    }
     let output = run_probe_command(bin_path, "--version", Duration::from_secs(3)).await?;
+    if matches!(output.status.code(), None | Some(126 | 127)) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first_err = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        return Err(format!(
+            "`--version` exited with {}: {first_err}",
+            output.status
+        ));
+    }
+    if !output.status.success() {
+        return Ok(None);
+    }
     let text = if !output.stdout.is_empty() {
         String::from_utf8_lossy(&output.stdout).into_owned()
     } else {
@@ -742,6 +804,50 @@ mod tests {
             !found.iter().any(|(id, _, _)| id == "pi"),
             "an unexecutable binary must not be registered as a healthy profile: {found:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_rejects_exec_error_exit_codes_and_ignores_nonzero_version_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let script = bin_dir.join("pi-acp");
+        for exit_code in [126, 127] {
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\necho 'exec failed' >&2\nexit {exit_code}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let found =
+                discover_acp_profiles(&HashSet::new(), Some(""), std::slice::from_ref(&bin_dir))
+                    .await;
+            assert!(
+                !found.iter().any(|(id, _, _)| id == "pi"),
+                "exit code {exit_code} must not register a healthy profile: {found:?}"
+            );
+        }
+
+        // A real CLI that rejects `--version` with exit 2 stays available, but must not report
+        // stderr error text as its version string.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'unknown flag --version' >&2\nexit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let found =
+            discover_acp_profiles(&HashSet::new(), Some(""), std::slice::from_ref(&bin_dir)).await;
+        let (_, _, info) = found
+            .iter()
+            .find(|(id, _, _)| id == "pi")
+            .expect("binary rejecting --version with exit 2 should remain discoverable");
+        assert_eq!(info.version, None);
     }
 
     #[cfg(unix)]

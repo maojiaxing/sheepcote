@@ -614,8 +614,10 @@ mod tests {
     async fn run_worker_daemon_serves_local_openrpc_writes_record_and_shuts_down() {
         let dir = TempDir::new().unwrap();
         let rdir = dir.path().join("run");
-        let mut cfg = WorkerConfig::default();
-        cfg.state_dir = dir.path().join("worker-state");
+        let cfg = WorkerConfig {
+            state_dir: dir.path().join("worker-state"),
+            ..Default::default()
+        };
 
         let opts = WorkerDaemonOptions::for_runtime_dir("test-worker", cfg, rdir.clone());
         let expected_gen = opts.generation.clone();
