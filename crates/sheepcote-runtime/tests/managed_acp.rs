@@ -100,6 +100,7 @@ impl Fixture {
             binary: Some("node".into()),
             args: vec![script.to_string_lossy().into_owned()],
             managed_execution: true,
+            allowed_session_mcp_names: vec!["probe".into()],
             default_model: (stage == "session/set_config_option").then(|| "fixture-model".into()),
             access_args: sheepcote_core::config::AgentAccessArgsConfig {
                 read_only: vec!["--read-only".into()],
@@ -121,6 +122,12 @@ impl Fixture {
             WorkerConfig {
                 state_dir: dir.path().join("state"),
                 machine_allowed_roots: vec![dir.path().into()],
+                allowed_exec_prefixes: vec![vec![
+                    "node".into(),
+                    script.to_string_lossy().into_owned(),
+                    "--mcp".into(),
+                ]],
+                strip_env_prefixes: vec!["PRIVATE_".into()],
                 agent_profiles: [("fixture".into(), profile)].into(),
                 exec_domain_owners: [(
                     cases["requests"]["start_a"]["params"]["scope"]["domain_id"]
@@ -211,6 +218,15 @@ impl Fixture {
 
     async fn open(&self, cwd: PathBuf) -> Value {
         self.ok("session_open",json!({"scope":self.scope,"window_id":self.window,"operation_id":id(),"profile_id":"fixture","cwd":cwd,"extra_dirs":[],"mcp_servers":[],"access":"workspace"})).await["value"]["binding"].clone()
+    }
+
+    fn mcp_open(&self) -> Value {
+        json!({
+            "scope":self.scope,"window_id":self.window,"operation_id":id(),"profile_id":"fixture",
+            "cwd":self.dir.path(),"extra_dirs":[],"access":"workspace",
+            "mcp_servers":[{"transport":"stdio","name":"probe","command":"node",
+                "args":[self.dir.path().join("fixture.js"),"--mcp"],"env":{"FIXTURE_TOKEN":"volatile-mcp-secret"}}]
+        })
     }
 
     fn request(&self, name: &str) -> Value {
@@ -690,6 +706,129 @@ async fn cancel_before_start_never_launches_the_prevented_operation() {
         events.iter().find(|e| e["kind"] == "prompt").unwrap()["text"],
         "done"
     );
+}
+
+fn assert_mcp_reaped(f: &Fixture, count: usize) {
+    use nix::{
+        errno::Errno,
+        sys::signal::{kill, killpg},
+        unistd::Pid,
+    };
+    let events = f.events();
+    for kind in ["spawn", "mcp_initialize", "mcp_term"] {
+        let matching: Vec<_> = events.iter().filter(|e| e["kind"] == kind).collect();
+        assert_eq!(matching.len(), count, "{events:?}");
+        for e in matching {
+            let pid = Pid::from_raw(e["pid"].as_i64().unwrap() as i32);
+            assert_eq!(kill(pid, None), Err(Errno::ESRCH));
+            if kind == "spawn" {
+                assert_eq!(killpg(pid, None), Err(Errno::ESRCH));
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_mcp_is_volatile_scoped_and_reaped_before_release() {
+    let Some(mut f) = Fixture::new("mcp", 1).await else {
+        return;
+    };
+    let open = f.mcp_open();
+    let result = f.ok("session_open", open.clone()).await;
+    assert_eq!(f.ok("session_open", open).await, result);
+    assert!(!result.to_string().contains("volatile-mcp-secret"));
+    assert!(f.events().is_empty());
+    let plain = std::mem::replace(&mut f.binding, result["value"]["binding"].clone());
+    let mut close =
+        json!({"scope":f.scope,"window_id":f.window,"operation_id":id(),"binding":f.binding});
+    let a = f.ok("start", f.request("start_a")).await;
+    f.stage("mcp_ready").await;
+    f.stage("prompt").await;
+    assert_eq!(f.ok("start", f.request("start_a")).await, a);
+    f.denied("session_close", close.clone(), "session_busy")
+        .await;
+    f.ok("cancel", f.request("cancel_a")).await;
+    f.released(&a["operation_id"]).await;
+    assert_mcp_reaped(&f, 1);
+    let mut b = f.request("start_b");
+    b["prompt"][0]["text"] = json!("done");
+    f.ok("start", b.clone()).await;
+    f.released(&b["operation_id"]).await;
+    assert_mcp_reaped(&f, 2);
+    let events = f.events();
+    for (kind, n) in [
+        ("session/new", 1),
+        ("session/resume", 1),
+        ("prompt", 2),
+        ("mcp_ready", 2),
+    ] {
+        assert_eq!(events.iter().filter(|e| e["kind"] == kind).count(), n);
+    }
+    close["operation_id"] = id();
+    f.ok("session_close", close).await;
+    f.denied("start", f.request("retry_b"), "binding_conflict")
+        .await;
+    b["binding"] = plain;
+    b["operation_id"] = id();
+    f.ok("start", b.clone()).await;
+    f.released(&b["operation_id"]).await;
+    assert_eq!(
+        f.events()
+            .iter()
+            .filter(|e| e["kind"] == "mcp_initialize")
+            .count(),
+        2
+    );
+    let db = std::fs::read(f.dir.path().join("state/worker_sessions.redb")).unwrap();
+    let token = b"volatile-mcp-secret";
+    assert!(!db.windows(token.len()).any(|w| w == token));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_mcp_rejects_invalid_specs_and_never_falls_back() {
+    let Some(mut f) = Fixture::new("", 1).await else {
+        return;
+    };
+    for (field, value, reason) in [
+        ("name", json!("other"), "access_denied"),
+        ("args", json!(["-e", "not permitted"]), "access_denied"),
+        ("env", json!({"PRIVATE_KEY":"x"}), "access_denied"),
+        ("env", json!({"node_options":"x"}), "access_denied"),
+        ("env", json!({"PATH=x":"y"}), "invalid_spec"),
+    ] {
+        let mut open = f.mcp_open();
+        open["mcp_servers"][0][field] = value;
+        f.denied("session_open", open, reason).await;
+    }
+    let mut duplicate = f.mcp_open();
+    let spec = &duplicate["mcp_servers"][0];
+    duplicate["mcp_servers"] = json!([spec, spec]);
+    f.denied("session_open", duplicate, "invalid_spec").await;
+    f.binding = f.ok("session_open", f.mcp_open()).await["value"]["binding"].clone();
+    assert!(f.events().is_empty());
+    f.ok("start", f.request("start_a")).await;
+    let result = f.state("released", json!(true)).await;
+    assert_eq!(result["execution"]["stop_reason"], "failed");
+    assert!(f.events().iter().all(|e| !matches!(
+        e["kind"].as_str(),
+        Some("session/new" | "prompt" | "mcp_initialize")
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_during_mcp_handshake_reaps_child_without_prompt() {
+    let Some(mut f) = Fixture::new("mcp_wait", 1).await else {
+        return;
+    };
+    f.binding = f.ok("session_open", f.mcp_open()).await["value"]["binding"].clone();
+    f.ok("start", f.request("start_a")).await;
+    f.stage("mcp_initialize").await;
+    f.ok("cancel", f.request("cancel_a")).await;
+    let result = f.state("released", json!(true)).await;
+    assert_eq!(result["execution"]["stop_reason"], "cancelled");
+    assert_eq!(result["execution"]["effects"], "unknown");
+    assert_mcp_reaped(&f, 1);
+    assert!(!f.events().iter().any(|e| e["kind"] == "prompt"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

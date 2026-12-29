@@ -413,7 +413,7 @@ impl AcpConn {
             return Err((-32099, "ACP connection already closed".to_string()));
         }
         if let Some(run) = self.execution.get() {
-            if !run.enter(method == "session/prompt").await || run.cancel.is_cancelled() {
+            if !run.enter(method, &params).await || run.cancel.is_cancelled() {
                 return Err((-32800, "execution no longer authorized".into()));
             }
         }

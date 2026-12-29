@@ -41,6 +41,9 @@ struct Record {
     start_generation: Option<ExecCounter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending: Vec<ExecPermission>,
+    // None is an unproven launch. Old records have no evidence, not an empty process tree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<Option<execution::ProcessGroup>>,
 }
 
 // The fingerprint includes the typed scope, window and operation ID, never transport metadata.
@@ -271,7 +274,7 @@ pub(super) fn write(
     params: &Value,
     action: Option<Action>,
     window: ExecId,
-    active: &mut Runs,
+    control: &mut super::Control,
     admit: impl FnOnce(&ExecStartParams, &ExecId, Option<String>) -> Result<Option<WriteScope>, Reason>,
 ) -> Result<Value> {
     let id: ExecId = parse(&params["operation_id"])?;
@@ -302,17 +305,29 @@ pub(super) fn write(
         Some(Action::Start(p)) => Some(p.scope.control_generation.clone()),
         _ => None,
     };
+    let mut mcp_change = None;
+    let mut released = None;
+    let active = &mut control.active;
     let decision = match action {
         Some(Action::Start(p)) => start(&tx, key, p, admit)?,
-        Some(Action::Cancel(p)) => cancel(&tx, key, active, p)?,
+        Some(Action::Cancel(p)) => cancel(&tx, key, active, p, &mut released)?,
         Some(Action::Ack(p)) => ack(&tx, key, p)?,
-        Some(Action::Open { prepared, .. }) => {
+        Some(Action::Open { prepared, params }) => {
             match *prepared.ok_or_else(|| fail(Reason::InvalidSpec))? {
-                Ok(session) => session.open(&tx, id.clone())?,
+                Ok(session) => {
+                    if session.requires_mcp {
+                        mcp_change =
+                            Some((session.info.binding.session_id.clone(), params.mcp_servers));
+                    }
+                    session.open(&tx, id.clone())?
+                }
                 Err(reason) => Err(reason),
             }
         }
-        Some(Action::Close(p)) => session::close(&tx, key, p)?,
+        Some(Action::Close(p)) => {
+            mcp_change = Some((p.binding.session_id.clone(), Vec::new()));
+            session::close(&tx, key, p)?
+        }
         Some(Action::Permission(p)) => execution::reply(&tx, key, active, p)?,
         None => Err(Reason::InvalidSpec),
     };
@@ -340,6 +355,7 @@ pub(super) fn write(
         prevention_reason: None,
         start_generation,
         pending: vec![],
+        groups: vec![],
     };
     save(&tx, key, &id, &record)?;
     #[cfg(test)]
@@ -347,6 +363,16 @@ pub(super) fn write(
         return Err(fail(Reason::StorageUnavailable));
     }
     tx.commit()?;
+    if let Some(target) = released {
+        active.remove(&(key.0.into(), key.1.into(), target));
+    }
+    if let (Some((session, servers)), Receipt::Committed { .. }) = (mcp_change, &record.receipt) {
+        if servers.is_empty() {
+            control.session_mcp.remove(&session);
+        } else {
+            control.session_mcp.insert(session, servers);
+        }
+    }
     execution::notify(active, key, &record.receipt, params);
     replay(&record.receipt)
 }
@@ -414,6 +440,7 @@ fn cancel(
     key: Domain,
     active: &Runs,
     p: ExecCancelParams,
+    released: &mut Option<ExecId>,
 ) -> Result<Decision> {
     use ExecCancelDisposition as Disposition;
     let target = &p.target_start_id;
@@ -428,23 +455,49 @@ fn cancel(
             }
             Receipt::Rejected { .. } => return Ok(Err(Reason::OperationConflict)),
             Receipt::Accepted {
+                operation_id,
+                value,
                 execution: Some(state),
-                ..
             } => {
-                if p.binding.as_ref().is_some_and(|b| b != &state.binding) {
+                if operation_id != target
+                    || state.start_id != *target
+                    || value.start_id != *target
+                    || value.binding != state.binding
+                    || value.turn_id != state.turn_id
+                    || p.binding.as_ref().is_some_and(|b| b != &state.binding)
+                {
                     return Ok(Err(Reason::BindingConflict));
                 }
-                if state.phase == ExecPhase::Finished {
+                let live = active.get(&(key.0.into(), key.1.into(), target.clone()));
+                let finished = state.stop_reason.is_some() || state.phase == ExecPhase::Finished;
+                let request = !finished && !state.cancel_requested;
+                if request {
+                    state.cancel_requested = true;
+                    state.cancel_reason = Some(p.reason);
+                    execution::revoke(tx, key, &mut record.pending)?;
+                }
+                // A fresh targeted Cancel rechecks a restored claim. No signal, no prompt replay.
+                if state.phase == ExecPhase::Unknown
+                    && !state.released
+                    && live.is_some_and(|run| run.orphan_exited(&record.groups))
+                {
+                    state.phase = ExecPhase::Finished;
+                    if !finished {
+                        state.stop_reason = Some(ExecStopReason::Interrupted);
+                        publish(tx, key, state, live)?;
+                    }
+                    state.released = true;
+                    publish(tx, key, state, live)?;
+                    *released = Some(target.clone());
+                } else if request {
+                    publish(tx, key, state, live)?;
+                }
+                if request || released.is_some() {
+                    save(tx, key, target, &record)?;
+                }
+                if finished {
                     Disposition::AlreadyFinished
                 } else {
-                    if !state.cancel_requested {
-                        state.cancel_requested = true;
-                        state.cancel_reason = Some(p.reason);
-                        execution::revoke(tx, key, &mut record.pending)?;
-                        let live = active.get(&(key.0.into(), key.1.into(), target.clone()));
-                        publish(tx, key, state, live)?;
-                        save(tx, key, target, &record)?;
-                    }
                     Disposition::Requested
                 }
             }
@@ -470,6 +523,7 @@ fn cancel(
             prevention_reason: Some(p.reason),
             start_generation: None,
             pending: vec![],
+            groups: vec![],
         };
         save(tx, key, target, &marker)?;
         Disposition::Prevented

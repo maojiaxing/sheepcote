@@ -1,5 +1,7 @@
 """Linux SC6 probe. Stage the private E2 test in a disposable, locked ewe tree."""
 import argparse
+from contextlib import contextmanager
+import ctypes
 import hashlib
 import json
 import os
@@ -8,7 +10,6 @@ import platform
 import shutil
 import subprocess
 import tempfile
-import time
 import tomllib
 
 
@@ -53,28 +54,53 @@ def profile_for(pi, evidence):
     return profile
 
 
+@contextmanager
+def audit_workspace(cwd):
+    # The workspace starts empty. Any nested change requires a top-level mutation first.
+    require(not any(cwd.iterdir()), 'audit requires an empty workspace')
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    require(fd >= 0, 'inotify unavailable')
+    try:
+        # MODIFY, ATTRIB, CLOSE_WRITE, MOVE, CREATE, DELETE, DELETE_SELF, MOVE_SELF.
+        require(libc.inotify_add_watch(fd, os.fsencode(cwd), 0x0fce) >= 0, 'workspace watch unavailable')
+        # Prove transient writes are observable before handing off to the Worker.
+        canary = cwd / '.audit-check'
+        canary.touch(exist_ok=False)
+        canary.unlink()
+        require(os.read(fd, 65536), 'workspace audit self-check failed')
+        yield
+        try:
+            os.read(fd, 65536)
+        except BlockingIOError:
+            return
+        raise SystemExit('workspace mutated or audit lost events')
+    finally:
+        os.close(fd)
+
+
 def check_evidence(root, pi, crash):
     evidence = root / 'evidence'
     trace = [json.loads(line) for line in (evidence / 'trace').read_text().splitlines()]
     prompts = [e for e in trace if e['kind'] == 'prompt']
-    slots = ['A'] if crash else ['A', 'B']
+    slots = ['A', 'B']
     require([p['slot'] for p in prompts] == slots, 'expected one backend prompt per run, in order')
-    require(prompts[0]['sid'] and len({p['sid'] for p in prompts}) == 1
+    require(all(p['sid'] for p in prompts) and len({p['sid'] for p in prompts}) == (2 if crash else 1)
             and len({p['pid'] for p in prompts}) == len(slots), 'native session or launcher mismatch')
     if not pi:
         require(sum(e['kind'] == 'spawn' for e in trace) == len(slots), 'unexpected ACP launch')
         require(sum(e['kind'] == 'session/cancel' for e in trace) == (0 if crash else 1), 'unexpected ACP cancel')
+    if crash:
+        mcp = [e['pid'] for e in trace if e['kind'] == 'mcp_initialize']
+        require(len(mcp) == 1 and mcp == [e['pid'] for e in trace if e['kind'] == 'orphan'],
+                'missing or duplicated orphan MCP child')
     for p in prompts:
         require(type(p['pid']) is int and p['pid'] > 1, 'invalid process group')
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                os.killpg(p['pid'], 0)
-            except ProcessLookupError:
-                break
-            # An orphan after SIGKILL exits on stdin EOF, not via Worker settlement.
-            require(crash and time.monotonic() < deadline, 'ACP process group still alive')
-            time.sleep(0.01)
+        try:
+            os.killpg(p['pid'], 0)
+        except ProcessLookupError:
+            continue
+        raise SystemExit('ACP process group still alive')
     require(not any((root / 'cwd').iterdir()), 'unexpected workspace changes')
     if pi:
         require(all(p['backend'] == 'pi-acp' and p['version'] for p in prompts), 'missing Pi identity')
@@ -82,8 +108,7 @@ def check_evidence(root, pi, crash):
                 'missing or failed external workspace write audit')
     else:
         require(not (evidence / 'writes').exists(), 'fixture performed a write')
-    print('prompts=A:1 writes=0 group=gone' if crash else
-          'prompts=A:1,B:1 writes=0 native_session=same groups=gone', flush=True)
+    print('prompts=A:1,B:1 writes=0 groups=gone native_session=' + ('new' if crash else 'same'), flush=True)
 
 
 def run(ewe, pi, root):
@@ -120,19 +145,23 @@ def run(ewe, pi, root):
         evidence.mkdir(parents=True)
         (case / 'cwd').mkdir()
         profile = profile_for(pi, evidence)
+        if mode == 'crash':
+            profile['allowed_session_mcp_names'] = ['probe']
         if mode == 'complete':
             profile['env']['FIXTURE_CANCEL_REASON'] = 'end_turn'
         (case / 'profile.json').write_text(json.dumps(profile))
         env.update(SC6_ROOT=str(case), SC6_WORKER=str(worker), SC6_MODE=mode)
         test = 'worker_crash' if mode == 'crash' else 'stop_then_continue'
         print('case=', mode, flush=True)
-        subprocess.run(['cargo', 'test', '--offline', '--locked', '-p', 'ewe-bridges', '--lib', '--',
-                        '--exact', f'{TEST_MODULE}::{test}', '--nocapture'], env=env, cwd=copy, check=True)
-        require((case / 'finished').exists(), 'SC6 did not run')
-        try:
-            check_evidence(case, pi, mode == 'crash')
-        except (OSError, ValueError, TypeError, KeyError):
-            raise SystemExit('Missing or invalid backend evidence') from None
+        with audit_workspace(case / 'cwd'):
+            subprocess.run(['cargo', 'test', '--offline', '--locked', '-p', 'ewe-bridges', '--lib', '--',
+                            '--exact', f'{TEST_MODULE}::{test}', '--nocapture'], env=env, cwd=copy, check=True)
+            require((case / 'finished').exists(), 'SC6 did not run')
+            try:
+                check_evidence(case, pi, mode == 'crash')
+            except (OSError, ValueError, TypeError, KeyError):
+                raise SystemExit('Missing or invalid backend evidence') from None
+        print('workspace audit: no mutations', flush=True)
     print('Pi probe only: review independent evidence before acceptance.' if pi else 'Fixture passed. Not Pi acceptance.')
 
 
@@ -142,6 +171,8 @@ if __name__ == '__main__':
     parser.add_argument('--pi-profile', type=Path, help='operator only: audited Pi launcher profile (no fixture fallback)')
     args = parser.parse_args()
     require(platform.system() == 'Linux', 'SC6 probe requires Linux')
+    require(all(shutil.which(tool, path='/usr/bin:/bin') for tool in ('unshare', 'mount', 'setpriv')),
+            'SC6 requires util-linux in the system PATH')
     try:
         with tempfile.TemporaryDirectory(prefix='sc6-') as tmp:
             run(args.ewe.resolve(), args.pi_profile, Path(tmp).resolve())

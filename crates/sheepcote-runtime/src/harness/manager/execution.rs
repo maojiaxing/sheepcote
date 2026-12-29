@@ -180,6 +180,7 @@ impl HarnessManager {
         worker: &Worker<'_>,
         session: &ExecSessionOpenValue,
         dirs: &[String],
+        session_mcp: &[McpServerSpec],
         p: &ExecStartParams,
     ) -> Result<Prepared, Reason> {
         if worker.draining {
@@ -209,7 +210,7 @@ impl HarnessManager {
                 &p.prompt,
                 p.access,
                 &[],
-                &[],
+                session_mcp,
             )
             .map_err(|e| {
                 if e.kind() == ErrorKind::Forbidden {

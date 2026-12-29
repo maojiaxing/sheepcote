@@ -18,6 +18,8 @@ pub(in crate::local_sessions::exec) struct Session {
     pub(in crate::local_sessions::exec) native_session_id: Option<String>,
     #[serde(default)]
     pub(super) write_scope: Option<WriteScope>,
+    #[serde(default)]
+    pub(in crate::local_sessions::exec) requires_mcp: bool,
     profile_digest: String,
     last_start_id: Option<ExecId>,
 }
@@ -56,8 +58,22 @@ impl Session {
             return Err(Reason::AccessDenied);
         }
         // A staged binding must not imply an unimplemented backend configuration was applied.
-        if profile.kind != "acp" || !p.mcp_servers.is_empty() || p.model.is_some() {
+        if profile.kind != "acp" || p.model.is_some() {
             return Err(Reason::Unsupported);
+        }
+        if !p.mcp_servers.is_empty() {
+            if !profile.managed_execution || !super::super::control_channel(worker.ctx) {
+                return Err(Reason::AccessDenied);
+            }
+            crate::harness::manager::validate_session_mcp_specs(
+                profile,
+                worker.sandbox,
+                &p.mcp_servers,
+            )
+            .map_err(|err| match err.kind() {
+                ErrorKind::Forbidden => Reason::AccessDenied,
+                _ => Reason::InvalidSpec,
+            })?;
         }
         Ok(Self {
             owner: principal
@@ -80,6 +96,7 @@ impl Session {
                 .iter()
                 .map(|d| directory(worker.sandbox, d))
                 .collect::<Result<_, _>>()?,
+            requires_mcp: !p.mcp_servers.is_empty(),
             profile_digest: digest("profile", profile).map_err(|_| Reason::InvalidSpec)?,
             last_start_id: None,
             native_session_id: None,

@@ -11,6 +11,35 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PidSpace {
+    boot: ExecId,
+    namespace: u64,
+}
+
+impl PidSpace {
+    #[cfg(target_os = "linux")]
+    fn current() -> Option<Self> {
+        use std::{fs, os::unix::fs::MetadataExt};
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        Some(Self {
+            boot: ExecId::try_from(boot.trim().to_owned()).ok()?,
+            namespace: fs::metadata("/proc/self/ns/pid").ok()?.ino(),
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn current() -> Option<Self> {
+        None
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct ProcessGroup {
+    space: PidSpace,
+    id: i32,
+}
+
 type Key = (String, String, ExecId);
 pub(in crate::local_sessions::exec) type Runs = HashMap<Key, Active>;
 
@@ -18,6 +47,7 @@ pub(in crate::local_sessions::exec) struct Active {
     _reservation: Reservation,
     cancel: CancellationToken,
     connection: Weak<AcpConn>,
+    recovered_space: Option<PidSpace>,
     pub(in crate::local_sessions::exec) output: Weak<TurnEventLog>,
     tool_authorized: bool,
     waiting: HashMap<ExecId, (Instant, oneshot::Sender<bool>)>,
@@ -32,9 +62,31 @@ impl Active {
             _reservation: reservation,
             cancel,
             connection: Weak::new(),
+            recovered_space: None,
             output: Weak::new(),
             tool_authorized: false,
             waiting: HashMap::new(),
+        }
+    }
+
+    // Only a restored reservation can be reconciled. A recycled ID or EPERM keeps it held.
+    pub(super) fn orphan_exited(&self, groups: &[Option<ProcessGroup>]) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
+            !groups.is_empty()
+                && groups.iter().all(|group| {
+                    group.as_ref().is_some_and(|g| {
+                        g.id > 1
+                            && self.recovered_space.as_ref() == Some(&g.space)
+                            && killpg(Pid::from_raw(g.id), None) == Err(Errno::ESRCH)
+                    })
+                })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = groups;
+            false
         }
     }
 
@@ -55,6 +107,7 @@ pub(crate) struct Execution {
 
 impl LocalSessionStore {
     pub(crate) fn restore_reservations(&self, harness: &HarnessManager) -> Result<()> {
+        let space = PidSpace::current();
         let mut inner = self.inner.lock().unwrap();
         let Some(db) = &inner.db else {
             return Ok(());
@@ -62,7 +115,7 @@ impl LocalSessionStore {
         let tx = db.begin_write()?;
         let mut active = Runs::new();
         for entry in tx.open_table(CLAIMS)?.iter()? {
-            let (_, claim) = entry?;
+            let (claimed_session, claim) = entry?;
             let (owner, domain, id) = claim.value();
             let id = ExecId::try_from(id.to_owned()).map_err(anyhow::Error::msg)?;
             let key = (owner, domain);
@@ -70,15 +123,18 @@ impl LocalSessionStore {
             let Receipt::Accepted { value, .. } = record.receipt else {
                 return Err(fail(Reason::ExecutionUnknown));
             };
+            if value.start_id != id || value.binding.session_id.as_str() != claimed_session.value()
+            {
+                return Err(fail(Reason::BindingConflict));
+            }
             let session = Session::find(&tx, key, &value.binding)?
                 .ok_or_else(|| fail(Reason::BindingConflict))?;
             let scope = (value.effective_access != AgentAccessLevel::ReadOnly)
                 .then(|| session.write_scope.unwrap_or_else(WriteScope::all));
             let permit = harness.reserve_execution(scope, true).map_err(fail)?;
-            active.insert(
-                (owner.to_owned(), domain.to_owned(), id),
-                Active::new(permit, CancellationToken::new()),
-            );
+            let mut restored = Active::new(permit, CancellationToken::new());
+            restored.recovered_space = space.clone();
+            active.insert((owner.to_owned(), domain.to_owned(), id), restored);
         }
         drop(tx);
         inner.control.active = active;
@@ -86,7 +142,8 @@ impl LocalSessionStore {
     }
 
     pub(crate) fn stop_executions(&self, force: bool) {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        inner.control.session_mcp.clear();
         for active in inner.control.active.values() {
             active.cancel.cancel();
             if force {
@@ -172,23 +229,95 @@ impl Execution {
         )
     }
 
-    pub(crate) fn track(&self, conn: &Arc<AcpConn>) {
+    pub(crate) async fn begin_spawn(&self) -> bool {
+        self.transaction(|run, tx, control| {
+            if !run.authorized(control) {
+                return Ok(false);
+            }
+            let mut record =
+                load(tx, run.scope(), &run.key.2)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+            let Receipt::Accepted {
+                execution: Some(state),
+                ..
+            } = &record.receipt
+            else {
+                return Ok(false);
+            };
+            if state.turn_id != run.turn
+                || state.phase != ExecPhase::Preparing
+                || state.cancel_requested
+                || state.released
+            {
+                return Ok(false);
+            }
+            // Record every attempt (including protocol fallback) before crossing the spawn boundary.
+            record.groups.push(None);
+            save(tx, run.scope(), &run.key.2, &record)?;
+            Ok(true)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn track(&self, conn: &Arc<AcpConn>) -> Result<()> {
+        let pid = conn.child_pid().and_then(|pid| i32::try_from(pid).ok());
+        let group = PidSpace::current()
+            .zip(pid)
+            .map(|(space, id)| ProcessGroup { space, id });
         let mut inner = self.store.inner.lock().unwrap();
-        if let Some(active) = inner.control.active.get_mut(&self.key) {
-            active.connection = Arc::downgrade(conn);
-        }
+        let active = inner
+            .control
+            .active
+            .get_mut(&self.key)
+            .ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+        active.connection = Arc::downgrade(conn);
+        let tx = inner
+            .db
+            .as_ref()
+            .ok_or_else(|| fail(Reason::StorageUnavailable))?
+            .begin_write()?;
+        let mut record =
+            load(&tx, self.scope(), &self.key.2)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+        let slot = record
+            .groups
+            .last_mut()
+            .filter(|s| s.is_none())
+            .ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+        *slot = group;
+        save(&tx, self.scope(), &self.key.2, &record)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Each external action enters through the same lock as cancel, handoff and approval.
-    pub(crate) async fn enter(&self, prompt: bool) -> bool {
+    pub(crate) async fn enter(&self, method: &str, params: &Value) -> bool {
+        let prompt = method == "session/prompt";
+        let mcp = params["mcpServers"]
+            .as_array()
+            .is_some_and(|s| !s.is_empty());
         self.transaction(move |run, tx, control| {
-            if !run.authorized(control) { return Ok(false); }
-            if prompt {
-                return run.change(tx, control, |s| { s.phase = ExecPhase::Invoking; s.effects = ExecEffects::Unknown; });
+            if !run.authorized(control) {
+                return Ok(false);
             }
-            let record = load(tx, run.scope(), &run.key.2)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
-            Ok(matches!(record.receipt, Receipt::Accepted { execution: Some(s), .. } if !s.cancel_requested && !s.released && !matches!(s.phase, ExecPhase::Finished | ExecPhase::Unknown)))
-        }).await.unwrap_or(false)
+            if prompt {
+                return run.change(tx, control, |s| {
+                    s.phase = ExecPhase::Invoking;
+                    s.effects = ExecEffects::Unknown;
+                });
+            }
+            let record =
+                load(tx, run.scope(), &run.key.2)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+            let allowed = matches!(record.receipt, Receipt::Accepted { execution: Some(s), .. }
+                if !s.cancel_requested && !s.released
+                    && !matches!(s.phase, ExecPhase::Finished | ExecPhase::Unknown));
+            if allowed && mcp {
+                // A server may start before the ACP session is bound, even without a prompt.
+                run.change(tx, control, |s| s.effects = ExecEffects::Unknown)?;
+            }
+            Ok(allowed)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub(crate) async fn allow_tool(&self) -> bool {

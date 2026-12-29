@@ -711,12 +711,16 @@ mod worker_sandbox {
             }
             if let Some(ext) = extra {
                 for (k, v) in ext {
-                    if !self.is_env_stripped(k) && !is_dangerous_caller_env(k) {
+                    if self.caller_env_allowed(k) {
                         out.insert(k.clone(), v.clone());
                     }
                 }
             }
             out
+        }
+
+        pub(crate) fn caller_env_allowed(&self, key: &str) -> bool {
+            !self.is_env_stripped(key) && !is_dangerous_caller_env(key)
         }
 
         pub fn is_env_stripped(&self, key: &str) -> bool {

@@ -29,6 +29,8 @@ const HANDSHAKES: TableDefinition<(&str, &str, &str, &str), &str> =
 pub(super) struct Control {
     leases: HashMap<ExecId, Lease>,
     active: receipts::Runs,
+    // Credentials are scoped to a live Worker, never serialized into a Session or receipt.
+    session_mcp: HashMap<ExecId, Vec<McpServerSpec>>,
     boot: Option<ExecId>,
 }
 
@@ -218,6 +220,8 @@ impl LocalSessionStore {
                 if method == "agent.exec.inspect_session" {
                     let query: ExecInspectSessionParams = parse(&params)?;
                     let (session, mut result) = receipts::inspect(db, key, &query.binding)?;
+                    result.healthy &= !session.requires_mcp
+                        || control.session_mcp.contains_key(&query.binding.session_id);
                     drop(inner);
                     session.authorize(ctx)?;
                     result.healthy &= session.healthy(worker);
@@ -270,15 +274,19 @@ impl LocalSessionStore {
                     if prepared.is_none() {
                         if let Some(session) = receipts::start_context(db, key, p)? {
                             // Never resolve directories, Git pointers or attachments in a transaction.
+                            let servers = control.session_mcp.get(&p.binding.session_id).cloned();
                             drop(inner);
                             prepared = Some(
                                 if session.authorize(ctx).is_err() || !session.healthy(worker) {
                                     Err(Reason::AccessDenied)
+                                } else if session.requires_mcp && servers.is_none() {
+                                    Err(Reason::BindingConflict)
                                 } else {
                                     harness.prepare_execution(
                                         worker,
                                         &session.info,
                                         &session.extra_dirs,
+                                        servers.as_deref().unwrap_or_default(),
                                         p,
                                     )
                                 },
@@ -295,7 +303,7 @@ impl LocalSessionStore {
                     &params,
                     action,
                     window,
-                    &mut control.active,
+                    control,
                     |p, turn, native_session_id| {
                         let Some(harness) = worker.harness else {
                             return admit(p).map(|_| None);
@@ -311,7 +319,7 @@ impl LocalSessionStore {
                     },
                 )?;
                 // The store lock spans commit and registration, not process startup or cleanup.
-                lease.changes.send_replace(());
+                control.leases[&domain].changes.send_replace(());
                 if let Some((harness, job, run, reservation)) = launch {
                     let key = run.key.clone();
                     let mut active = receipts::Active::new(reservation, run.cancel.clone());

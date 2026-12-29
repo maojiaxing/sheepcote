@@ -103,13 +103,18 @@ async fn crash_and_recover(root: &Path) -> Result<()> {
     let (transport, _) = connect_local_ipc_framed(&root.join("ipc"), "sc6").await?;
     let client = connect(transport);
     let old = acquire(&client, domain, new_id()?).await?;
+    let profile: Value = serde_json::from_slice(&fs::read(root.join("profile.json"))?)?;
+    let evidence = root.join("evidence");
+    fs::write(evidence.join("hold_orphan"), "")?;
     let opened = client
         .call_rpc(
             "agent.exec.session_open",
             json!({
                 "scope":old.scope, "window_id":old.delivery.window_id, "operation_id":new_id()?,
                 "profile_id":"sc6", "cwd":root.join("cwd"), "extra_dirs":[],
-                "mcp_servers":[], "access":"read_only"
+                "mcp_servers":[{"transport":"stdio", "name":"probe", "command":profile["binary"],
+                    "args":[profile["args"][0],"--mcp"], "env":{"FIXTURE_TOKEN":"sc6-probe"}}],
+                "access":"read_only"
             }),
         )
         .await?
@@ -181,31 +186,130 @@ async fn crash_and_recover(root: &Path) -> Result<()> {
     denied(start.clone(), Reason::OperationConflict).await?;
     start["operation_id"] = json!(new_id()?);
     start["prompt"][0]["text"] = json!("done");
-    denied(start, Reason::SessionBusy).await?;
+    denied(start.clone(), Reason::SessionBusy).await?;
     let after = check_session(&client, scope, binding, id).await?;
     ensure!(after["healthy"] == false && after["execution"] == *state);
-    println!("SIGKILL: same Start/Turn, unknown, unreleased, pending=0, B blocked");
+    // The leader is gone but a stdio MCP descendant still holds the process group.
+    let proc_dir = |name| -> Result<_> {
+        let pid = fs::read_to_string(evidence.join(name))?.parse::<u32>()?;
+        ensure!(pid > 1);
+        Ok(Path::new("/proc").join(pid.to_string()))
+    };
+    let leader = proc_dir("holding")?;
+    while leader.try_exists()? || !evidence.join("orphan").try_exists()? {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let orphan = proc_dir("orphan")?;
+    let mut cancel = json!({"scope":scope,"window_id":current.delivery.window_id,"operation_id":new_id()?,
+        "target_start_id":id,"binding":binding,"reason":"user_stop"});
+    let stop = client
+        .call_rpc("agent.exec.cancel", cancel.clone())
+        .await?
+        .result
+        .context("cancel denied")?;
+    ensure!(stop["value"]["disposition"] == "requested");
+    let held = check_session(&client, scope, binding, id).await?;
+    ensure!(
+        held["execution"]["cancel_requested"] == true && held["execution"]["phase"] == "unknown"
+    );
+    ensure!(held["execution"]["released"] == false && orphan.try_exists()?);
+    let fresh = client.call_rpc("agent.exec.session_open", json!({
+        "scope":scope,"window_id":current.delivery.window_id,"operation_id":new_id()?,
+        "profile_id":"sc6","cwd":root.join("cwd"),"extra_dirs":[],"mcp_servers":[],"access":"read_only"
+    })).await?.result.context("fresh open denied")?;
+    let mut b = start.clone();
+    b["binding"] = fresh["value"]["binding"].clone();
+    b["operation_id"] = json!(new_id()?);
+    denied(b.clone(), Reason::Capacity).await?;
+    println!("SIGKILL: same Start/Turn, unknown, pending=0, ACP gone, MCP alive, B blocked");
+    fs::remove_file(evidence.join("hold_orphan"))?;
+    while orphan.try_exists()? {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Replaying a committed operation must not run another check.
+    ensure!(
+        client
+            .call_rpc("agent.exec.cancel", cancel.clone())
+            .await?
+            .result
+            == Some(stop)
+    );
+    ensure!(check_session(&client, scope, binding, id).await? == held);
+    cancel["operation_id"] = json!(new_id()?);
+    ensure!(
+        client
+            .call_rpc("agent.exec.cancel", cancel)
+            .await?
+            .result
+            .is_some()
+    );
+    let released = inspect(&client, scope, binding).await?;
+    let result = &released["execution"];
+    ensure!(result["start_id"] == *id && result["turn_id"] == *turn && result["released"] == true);
+    ensure!(result["phase"] == "finished" && result["stop_reason"] == "interrupted");
+    ensure!(result["effects"] == "unknown" && released["healthy"] == false);
+    let ack = client
+        .call_rpc(
+            "agent.exec.ack",
+            json!({"scope":scope,"window_id":current.delivery.window_id,
+        "operation_id":new_id()?,"target_operation_id":id}),
+        )
+        .await?;
+    ensure!(super::decode_control_response::<Value>(ack) == Err(Reason::ExecutionUnknown));
+    // The old binding lost its volatile MCP configuration. Only a fresh explicit B can run.
+    start["operation_id"] = json!(new_id()?);
+    denied(start, Reason::BindingConflict).await?;
+    denied(b.clone(), Reason::Capacity).await?;
+    b["operation_id"] = json!(new_id()?);
+    let accepted_b = client
+        .call_rpc("agent.exec.start", b.clone())
+        .await?
+        .result
+        .context("fresh B denied")?;
+    ensure!(accepted_b["operation_id"] == b["operation_id"]);
+    loop {
+        let b_state = inspect(&client, scope, &b["binding"]).await?;
+        if b_state["execution"]["released"] == true {
+            ensure!(b_state["execution"]["stop_reason"] == "completed");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    println!(
+        "MCP gone: targeted recheck released A, interrupted, effects unknown, ack denied, fresh B completed"
+    );
     shutdown(second).await
 }
 
 fn configure(root: &Path, domain: Uuid) -> Result<()> {
     let profile: Value = serde_json::from_slice(&fs::read(root.join("profile.json"))?)?;
-    let config = json!({"worker": {
+    let mut config = json!({"worker": {
         "machine_allowed_roots": [root.join("cwd")], "max_concurrent_agent_turns": 1,
         "exec_domain_owners": {(domain.to_string()): "default"}, "agent_profiles": {"sc6": profile},
         "agent_max_turn_duration_s": 90, "agent_cancel_grace_s": 3
     }});
+    if env::var("SC6_MODE")? == "crash" {
+        config["worker"]["allowed_exec_prefixes"] =
+            json!([[profile["binary"], profile["args"][0], "--mcp"]]);
+    }
     fs::write(root.join("worker.toml"), toml::to_string(&config)?)?;
     Ok(())
 }
 
 async fn start_worker(root: &Path, generation: &str) -> Result<Child> {
     let ipc = root.join(generation);
-    let mut worker = Process::new(env::var("SC6_WORKER")?)
+    // Keep the same PID through exec so SIGKILL tests kill the Worker, not a wrapper.
+    let mut worker = Process::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "--propagation", "private", "--", "sh", "-ec",
+            r#"mount --bind cwd cwd
+               mount -o remount,bind,ro cwd
+               exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all "$@""#,
+            "sc6-read-only"])
+        .arg(env::var("SC6_WORKER")?)
         .current_dir(root)
         .env_clear()
         .env("HOME", root)
-        .env("PATH", env::var_os("PATH").unwrap())
+        .env("PATH", "/usr/bin:/bin")
         .args([
             "--config",
             "worker.toml",
@@ -228,7 +332,7 @@ async fn start_worker(root: &Path, generation: &str) -> Result<Child> {
         while !ipc.join("worker.json").exists() {
             ensure!(
                 worker.try_wait()?.is_none(),
-                "Worker exited before readiness"
+                "Worker exited before readiness (check unprivileged user/mount namespaces and util-linux)"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

@@ -414,6 +414,7 @@ fn commit_failure_lost_response_and_restart_never_reinvoke() {
     assert!(!f
         .change("start_a", |s| s.phase = ExecPhase::Invoking)
         .unwrap());
+    assert_eq!(f.request("get_a")["result"]["execution"]["released"], false);
 }
 
 #[test]
@@ -567,7 +568,7 @@ async fn unknown_tree_keeps_workspace_and_capacity_across_restart_and_reload() {
         run.key.clone(),
         Active::new(reservation, run.cancel.clone()),
     );
-    assert!(run.enter(true).await);
+    assert!(run.enter("session/prompt", &Value::Null).await);
     run.running(false).await.unwrap();
     assert!(!run.ask("edit".into(), Duration::from_millis(30)).await);
     assert_eq!(
@@ -595,6 +596,12 @@ async fn unknown_tree_keeps_workspace_and_capacity_across_restart_and_reload() {
     f.reopen(false);
     let manager = HarnessManager::new(MACHINE.into(), &cfg, sandbox);
     f.store.restore_reservations(&manager).unwrap();
+    f.acquire();
+    assert_eq!(
+        f.request("cancel_a")["result"]["value"]["disposition"],
+        "already_finished"
+    );
+    assert_eq!(f.request("get_a")["result"]["execution"]["released"], false);
     assert!(matches!(
         manager.reserve_execution(None, false),
         Err(Reason::Capacity)
@@ -603,6 +610,102 @@ async fn unknown_tree_keeps_workspace_and_capacity_across_restart_and_reload() {
         manager.reserve_execution(Some(scope), false),
         Err(Reason::WorkspaceBusy)
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn orphan_recheck_needs_every_registration_and_commits_before_releasing() {
+    use crate::harness::{acp::codec::AcpConn, manager::HarnessManager};
+    use std::sync::{Arc, RwLock};
+    for incomplete in [true, false] {
+        let mut f = Fixture::new();
+        let cfg = WorkerConfig {
+            max_concurrent_agent_turns: 1,
+            ..Default::default()
+        };
+        let sandbox = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+            vec![f.dir.path().into()],
+            vec![],
+            vec![],
+        )));
+        let manager = HarnessManager::new(MACHINE.into(), &cfg, sandbox);
+        let accepted = f.request("start_a");
+        let turn = parse(&accepted["result"]["value"]["turn_id"]).unwrap();
+        let run = Execution::new(f.store.clone(), OWNER, &f.pending[0], turn);
+        let reservation = manager.reserve_execution(None, false).unwrap();
+        f.store.inner.lock().unwrap().control.active.insert(
+            run.key.clone(),
+            Active::new(reservation, run.cancel.clone()),
+        );
+        assert!(run.begin_spawn().await);
+        let child =
+            AcpConn::spawn("/bin/true", &[], f.dir.path(), &Default::default(), vec![]).unwrap();
+        run.track(&child).unwrap();
+        assert!(child.terminate_and_wait().await);
+        if incomplete {
+            // Crash during a v1 fallback, after the first group has definitely exited.
+            assert!(run.begin_spawn().await);
+        } else {
+            f.prompt("start_a");
+            assert!(f.finish("start_a"));
+        }
+        drop(run);
+        f.reopen(false);
+        f.store.restore_reservations(&manager).unwrap();
+        f.acquire();
+        if incomplete {
+            assert_eq!(
+                f.request("cancel_a")["result"]["value"]["disposition"],
+                "requested"
+            );
+            assert_eq!(f.request("get_a")["result"]["execution"]["released"], false);
+            assert!(matches!(
+                manager.reserve_execution(None, false),
+                Err(Reason::Capacity)
+            ));
+            continue;
+        }
+        let mut wrong = f.prepare("cancel_a")["params"].clone();
+        wrong["operation_id"] = json!(new_exec_id());
+        wrong["binding"] = accepted["result"]["value"]["binding"].clone();
+        wrong["binding"]["binding_generation"] = json!("2");
+        assert_eq!(
+            f.call("agent.exec.cancel", wrong)["error"]["data"]["details"]["reason"],
+            "binding_conflict"
+        );
+        ABORT_BEFORE_COMMIT.set(true);
+        assert_eq!(
+            f.request("cancel_a")["error"]["data"]["details"]["reason"],
+            "storage_unavailable"
+        );
+        assert_eq!(f.request("get_a")["result"]["execution"]["released"], false);
+        assert!(f.claimed().is_some());
+        assert!(matches!(
+            manager.reserve_execution(None, false),
+            Err(Reason::Capacity)
+        ));
+        let cancel = f.request("cancel_a");
+        assert_eq!(cancel["result"]["value"]["disposition"], "already_finished");
+        assert!(manager.reserve_execution(None, false).is_ok());
+        let state = &f.request("get_a")["result"]["execution"];
+        assert_eq!(state["stop_reason"], "completed");
+        assert_eq!(state["effects"], "confirmed");
+        assert_eq!(state["cancel_requested"], false);
+        assert_eq!(state["released"], true);
+        let b = f.request("start_b");
+        assert_eq!(b["result"]["status"], "accepted");
+        assert_eq!(f.request("cancel_a"), cancel);
+        let mut late = f.prepare("cancel_a")["params"].clone();
+        late["operation_id"] = json!(new_exec_id());
+        assert_eq!(
+            f.call("agent.exec.cancel", late)["result"]["value"]["disposition"],
+            "already_finished"
+        );
+        assert_eq!(f.claimed().as_deref(), b["result"]["operation_id"].as_str());
+        f.reopen(false);
+        f.acquire();
+        assert_eq!(f.request("get_a")["result"]["execution"], *state);
+    }
 }
 
 #[test]

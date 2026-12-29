@@ -2514,7 +2514,7 @@ fn slow_consumer_close() -> ClosePayload {
 }
 
 /// R6 defense-in-depth validation for session-scoped dynamic MCP server specs.
-fn validate_session_mcp_specs(
+pub(crate) fn validate_session_mcp_specs(
     profile: &AgentProfileConfig,
     sb: &WorkerLocalSandbox,
     servers: &[McpServerSpec],
@@ -2564,9 +2564,19 @@ fn validate_session_mcp_specs(
                 let mut argv = Vec::with_capacity(1 + args.len());
                 argv.push(command.clone());
                 argv.extend(args.iter().cloned());
+                if argv.iter().any(|arg| arg.contains('\0'))
+                    || mcp_env.iter().any(|(key, value)| {
+                        key.is_empty() || key.contains(['=', '\0']) || value.contains('\0')
+                    })
+                {
+                    return Err(RpcError::from_kind(
+                        ErrorKind::InvalidParams,
+                        "invalid session MCP command or environment",
+                    ));
+                }
                 sb.validate_exec(&argv)?;
                 for key in mcp_env.keys() {
-                    if sb.is_env_stripped(key) {
+                    if !sb.caller_env_allowed(key) {
                         return Err(RpcError::from_kind(
                             ErrorKind::Forbidden,
                             format!(

@@ -24,7 +24,7 @@ impl Managed {
         secrets: Vec<String>,
     ) -> Result<Arc<AcpConn>, HarnessError> {
         let mut processes = self.processes.clone().lock_owned().await;
-        if !self.execution.enter(false).await {
+        if !self.execution.begin_spawn().await {
             return Err(HarnessError::Cancelled("start no longer authorized".into()));
         }
         let (program, args, cwd, env) = (
@@ -45,7 +45,9 @@ impl Managed {
             let conn = AcpConn::spawn(program, &args, &cwd, &env, secrets)?;
             processes.push(conn.clone());
             let _ = conn.execution.set(execution.clone());
-            execution.track(&conn);
+            execution.track(&conn).map_err(|_| {
+                HarnessError::Internal("could not register managed process group".into())
+            })?;
             if execution.cancel.is_cancelled() {
                 conn.force_kill_process_group_sync();
             }

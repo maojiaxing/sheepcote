@@ -4,16 +4,42 @@ const root = process.env.FIXTURE_ROOT;
 const stage = process.env.FIXTURE_STAGE;
 const event = (kind, extra = {}) => fs.appendFileSync(root+'/trace', JSON.stringify({kind,pid:process.pid,...extra})+'\n');
 const send = x => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...x})+'\n');
-let sid, text;
+if (stage === 'sc6') {
+  try { fs.writeFileSync('.sc6-write-check', 'x', {flag:'wx'}); process.exit(2); }
+  catch (e) { if (e.code !== 'EROFS') throw e; }
+}
+if (process.argv[2] === '--mcp') {
+  if (!process.env.FIXTURE_TOKEN) process.exit(2);
+  process.on('SIGTERM', () => { event('mcp_term'); process.exit(0); });
+  rl.on('close', () => {
+    if (!fs.existsSync(root+'/hold_orphan')) return process.exit(0);
+    event('orphan'); // Keep a non-leader alive after Worker and ACP have both exited.
+    fs.writeFileSync(root+'/orphan', String(process.pid));
+    setTimeout(() => process.exit(2), 15000).unref();
+    setInterval(() => { if (!fs.existsSync(root+'/hold_orphan')) process.exit(0); }, 10);
+  });
+  rl.on('line', line => {
+    const m = JSON.parse(line);
+    if (m.method === 'initialize') {
+      event('mcp_initialize');
+      if (stage !== 'mcp_wait') send({id:m.id, result:{protocolVersion:m.params.protocolVersion,
+        capabilities:{}, serverInfo:{name:'fixture',version:'1'}}});
+    } else if (m.method === 'notifications/initialized') event('mcp_ready');
+  });
+  return;
+}
+let sid, text, child;
 const idle = reason => send({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'state_update',state:'idle',stopReason:reason,background:[]}}});
 process.on('SIGTERM', () => {
   event('term');
+  if (child && child.exitCode === null) return child.once('exit', () => process.exit(0));
   if (fs.existsSync(root+'/hold_release')) {
     if (stage === 'sc6') fs.writeFileSync(root+'/holding', String(process.pid));
     setTimeout(() => process.exit(2), 5000).unref(); // Bound the hold even if the test driver dies.
     const timer = setInterval(() => { if (!fs.existsSync(root+'/hold_release')) {clearInterval(timer);process.exit(0)} },10);
   } else process.exit(0);
 });
+rl.on('close', () => process.exit(0));
 event('spawn');
 rl.on('line', line => {
   const m = JSON.parse(line), p = m.params || {};
@@ -29,9 +55,29 @@ rl.on('line', line => {
   event(m.method);
   const reply = result => send({id:m.id,result});
   if (stage === m.method) return;
-  if (m.method === 'initialize') return reply({protocolVersion:2,info:{name:'fixture'},capabilities:{session:{additionalDirectories:true}}});
+  if (m.method === 'initialize') return reply({protocolVersion:2,info:{name:'fixture'},capabilities:{session:{
+    additionalDirectories:true, mcp:{stdio:['mcp','mcp_wait','sc6'].includes(stage)}
+  }}});
   if (m.method === 'session/new' || m.method === 'session/resume') {
     sid = p.sessionId || 'fixture-native-'+process.pid;
+    if (p.mcpServers?.length) {
+      if (stage === 'sc6') fs.writeFileSync(root+'/holding', String(process.pid));
+      const [spec] = p.mcpServers;
+      if (p.mcpServers.length !== 1 || spec.type !== 'stdio' || spec.name !== 'probe') process.exit(2);
+      const env = Object.fromEntries(spec.env.map(({name,value}) => [name,value]));
+      child = require('child_process').spawn(spec.command, spec.args, {
+        env:{...env,FIXTURE_ROOT:root,FIXTURE_STAGE:stage}, stdio:['pipe','pipe','inherit']
+      });
+      const write = msg => child.stdin.write(JSON.stringify({jsonrpc:'2.0',...msg})+'\n');
+      require('readline').createInterface({input:child.stdout}).once('line', line => {
+        const response = JSON.parse(line);
+        if (response.id !== 1 || response.result.protocolVersion !== '2025-06-18') process.exit(2);
+        write({method:'notifications/initialized'});
+        reply({sessionId:sid});
+      });
+      return write({id:1,method:'initialize',params:{protocolVersion:'2025-06-18',
+        capabilities:{},clientInfo:{name:'fixture-acp',version:'1'}}});
+    }
     return reply({sessionId:sid});
   }
   if (m.method === 'session/set_config_option') return reply({});
