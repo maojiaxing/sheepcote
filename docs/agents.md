@@ -50,7 +50,7 @@ max_access = "workspace"
 
 ## 受管执行的只读订阅（本机）
 
-[SC6 本机联调与验收记录](../tests/sc6/README.md)区分真实 Worker + 可控 ACP 回归和待执行的真实 Pi ACP 验收。
+[SC6 交付与独立回归](../tests/sc6/README.md)说明了如何在不依赖 ewe 的情况下运行本仓测试。正式验收由 ewe 统一进行，不阻塞 Sheepcote 的 SC7 等后续任务。
 
 仅当本机 framed 连接上的 `agent.exec.capabilities` 对目标 Profile 返回 `replay` 时，使用以下接口。两者都需要当前控制租约的 `scope`，允许多个读者；关闭通道只取消订阅。不要向通道发送取消或审批指令。
 

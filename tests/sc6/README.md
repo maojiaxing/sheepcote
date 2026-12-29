@@ -1,16 +1,41 @@
-# SC6 本机联调：A → Stop → B、受管 MCP 与崩溃恢复
+# SC6 交付：A → Stop → B、受管 MCP 与崩溃恢复
 
-**已验证真实 Worker + ewe E1/E2 + 可控 ACP 和 stdio MCP 子进程。未通过真实 Pi ACP 验收。** 这不是更新 ewe 正式依赖、启用受管执行或宣布 P0/P1 完成的依据。
+## SC6.5 交付边界
 
-## 复现 SC6.1–6.4
+**Sheepcote 侧已交付，正式验收由 ewe 统一组织和记录。** Worker 候选提交为 `3408c61a910d6d0e3904197614bb70caf7ccd9ac`（0.2.4）。本仓负责实现、协议契约和独立回归，不要求检出 ewe，也不以 ewe 的版本、联调或验收结果作为 SC7 等后续开发的前置条件。
 
-在 Sheepcote 根目录执行以下测试。需要 Linux、Python ≥ 3.11、Node、Rust 和两个锁文件所需的本地 Cargo 缓存。探针要求可用的用户和挂载命名空间、`/proc`、inotify、系统路径 `/usr/bin:/bin` 中的 util-linux（`unshare`、`mount`、`setpriv`）以及能回收孤儿的 PID 1。可指定 `CARGO_TARGET_DIR` 和短的 `TMPDIR`（Unix socket 路径有限）。
+ewe 负责端到端验收，包括 E1/E2、生命周期、真实 Pi ACP 和 MCP、故障矩阵及依赖升级决策。本仓交付不表示这些项目已通过，不据此启用受管执行或宣布 P0/P1 完成。
+
+## Sheepcote 独立回归
+
+在 Sheepcote 根目录执行。候选提交在 Linux 上通过 135 项测试；加上本次 `cancel_before_prompt_response_then_resume` 回归后共 136 项，不含 `real_pi_` 用例。先检查 Node，避免子进程用例因缺少 Node 而跳过。
 
 ```sh
-python3 tests/sc6/run.py
-node --version && cargo test --offline --locked -p sheepcote-runtime --test managed_acp -- --test-threads=1
-cargo test --offline --locked -p sheepcote-runtime --lib -- local_sessions::exec::receipts
+node --version &&
+cargo test --offline --locked -p sheepcote-proto &&
+cargo test --offline --locked -p sheepcote-runtime --lib --test managed_acp \
+  --test turn_execution_v1 --test agent_harness_acp --test cloud_worker_architecture -- --skip real_pi_
 ```
+
+## Worker → 本机 Pi ACP（独立探针，需在 Pi 之外运行）
+
+在 Linux 的独立终端、Sheepcote 根目录执行，参数是可信的本地 `pi-tachikoma` 包目录。需要 `pi` 和兼容的 Node 在 PATH 中、Python ≥ 3.11、Rust 离线依赖、可用的用户和挂载命名空间、inotify 及 util-linux。无需 ewe 或独立的 `pi-acp`。
+
+```sh
+python3 -B tests/sc6/pi_local.py ../pi-tachikoma
+```
+
+脚本只编译并运行 `managed_acp` 中显式忽略的 `real_pi_acp_stop_then_continue`。它在临时 HOME 中加载指定插件，用 `pi --mode rpc --acp` 启动真实后端，模型由 `127.0.0.1` 上的流式服务代替，不继承个人模型配置或密钥。旧 `real_pi_acp_process_integration` 只查独立的 `pi-acp`，不能替代此检查。
+
+- A：通过 `agent.exec.output_attach` 看到根会话的 `user_message` 和首段 `HOLD` 后发 Stop。插件可能在 `idle` 后才返回 `session/prompt`，因此不等 `input_ack` 才取消，但终态仍须有 `input_ack`、`cancelled`、`effects=confirmed` 和释放证据。
+- B：A 释放后复用绑定，冷启动续接原生会话，收到 `OK`、`completed` 并释放。两次 Start 各重试一次，回环服务必须只收到 A、B 各一次，并观察到 A 的连接被中断。
+- 仅当插件会话映射只有一个会话、两个独立进程组均已退出、只读空工作区全程无变更时才报告成功。脚本拒绝在 Pi 会话内运行；找不到后端或测试未执行均不算通过。此项不覆盖真实模型、MCP 或 ewe 端到端验收。
+
+**本机独立验证通过（操作员在外部终端运行，据终端截图记录）。** `sheepcote-runtime` 0.2.4 的 `real_pi_acp_stop_then_continue` 通过（1 通过，0 失败，0 忽略，12.13 秒）。真实 Pi 经 `pi-tachikoma` 连接回环模型，A、B 各请求一次：A 在 Stop 后取消（`cancelled`），B 续接同一会话并完成（`completed`）。两轮均为 `input_ack=true`、`released=true`，工作区无写入，两个进程组均已退出。
+
+## 供 ewe 复用的跨仓探针（非本仓必跑项）
+
+以下是既有探针的使用说明和历史联调记录。由 ewe 侧从其仓库根目录显式调用 `python3 /path/to/sheepcote/tests/sc6/run.py --ewe .`。需要 Linux、Python ≥ 3.11、Node、Rust 和两个锁文件所需的本地 Cargo 缓存。探针要求可用的用户和挂载命名空间、`/proc`、inotify、系统路径 `/usr/bin:/bin` 中的 util-linux（`unshare`、`mount`、`setpriv`）以及能回收孤儿的 PID 1。可指定 `CARGO_TARGET_DIR` 和短的 `TMPDIR`（Unix socket 路径有限）。
 
 - `run.py` 默认读取 `../ewe`，可用 `--ewe` 指向冻结副本。用 `--offline --locked` 构建当前 `sheepcote-runtime`，只在临时 ewe 副本的 `exec_v1::control` 下加入测试模块，不改依赖、锁文件或生产代码。缺少依赖、未运行指定测试、缺少后端证据均失败。
 - `cancel`、`complete`、`crash` 各自使用独立的只读 Profile、状态库、HOME、IPC、工作目录、证据目录和域绑定，只有一个执行槽。前两例由 ewe `TurnScheduler` 和 `AgentRuntime` 提交命令，监听 `agent.exec.watch` 并查收据。`crash` 通过 ewe 的本机 framed IPC 和控制租约直接调用 Worker，强杀的只是本例启动的 Worker 子进程。
@@ -47,7 +72,7 @@ cargo test --offline --locked -p sheepcote-runtime --lib -- local_sessions::exec
 | 旧控制器迟到 | `managed_acp`：重新获取控制权后，旧 Start、定向 Cancel 和审批均返回 `stale_control`。新控制器不能重答旧审批，且可使用未被旧请求占用或禁止的 B ID。 |
 | Start 回包丢失 | `cancel`、`complete` 都在帧层丢弃 A 首次 `accepted`，由 ewe 自行查询找回审批。Stop 后同 ID 提交 B 两次；在 A 已完成但进程仍被屏障挡住时，A 为 `Settling`、B 为 `Queued` 且无 Start。解除屏障后，B 收到 Prompt 时检查 A 进程组已消失。 |
 
-## 本次记录（冻结的脏工作树，不是发布提交）
+## 历史联调记录（冻结的脏工作树，不是正式验收）
 
 | 项目 | 观测 |
 |---|---|
@@ -82,13 +107,13 @@ cargo test --offline --locked -p sheepcote-runtime --lib -- local_sessions::exec
 
 四个会话用例通过时仍有 8 次动态 MCP 请求被 `allowed_exec_prefixes` 拒绝并回退，后端收到 8 次 Prompt；未放宽权限。这不证明动态 MCP 可用。当时仅在 SC6.1 快照的另一份副本上应用既有外部补丁后复测，5 通过、2 过滤；未重跑未修正版本的旧生命周期测试。**未修改 ewe 工作树或锁文件**；合入与复测仍需 ewe 侧完成，`run.py` 不应用上述修正。
 
-## 真实 Pi：仅由外部操作员显式运行
+## 跨仓真实 Pi：仅供 ewe 侧获授权的操作员使用
 
-在允许启动 Pi 的隔离机上，固定两仓候选提交，审计启动器、模型授权、硬只读限制和进程树归属后，运行 `python3 tests/sc6/run.py --pi-profile /path/to/profile.toml`。文件只含一个 Profile 本身（不含 `[worker]` 外层），必须指定 `preset = "pi"`、可执行的绝对 `binary`、`managed_execution = true`、`max_access = "read_only"` 和启动器实际支持的非空 `access_args.read_only`。不要照搬夹具参数。Worker 不继承调用者的凭据或 HOME；凭据由受信启动器从安全渠道取得，不能写入 Profile。
+在允许启动 Pi 的隔离机上，固定两仓候选提交，审计启动器、模型授权、硬只读限制和进程树归属后，在 ewe 仓库根目录运行 `python3 /path/to/sheepcote/tests/sc6/run.py --ewe . --pi-profile /path/to/profile.toml`。文件只含一个 Profile 本身（不含 `[worker]` 外层），必须指定 `preset = "pi"`、可执行的绝对 `binary`、`managed_execution = true`、`max_access = "read_only"` 和启动器实际支持的非空 `access_args.read_only`。不要照搬夹具参数。Worker 不继承调用者的凭据或 HOME；凭据由受信启动器从安全渠道取得，不能写入 Profile。
 
-此模式只运行原有 A → Stop → B，A 收到 `input_ack` 后发 Stop，不运行夹具的迟到完成和 SIGKILL 场景。必须由可信的外部观察端在 `SC6_TRACE_DIR` 提供以下证据（临时目录随测试清除）：
+此模式只运行 A → Stop → B，不运行夹具的迟到完成和 SIGKILL 场景。A 收到 `input_ack` 后发 Stop；若 `tachikoma-acp` 延迟回包，也可在 A 运行中看到独立观察端实时写入的 A 输入记录后发 Stop，仍核对 A 的最终 `input_ack`。必须由可信的外部观察端在 `SC6_TRACE_DIR` 提供以下证据（临时目录随测试清除）：
 
-- `trace`：每次后端实际收到 Prompt 追加一行 JSON，字段 `kind="prompt"`、`slot`（A/B）、`sid`（原生会话的稳定匿名标识）、`pid`（Worker 启动的进程组长 PID）、`backend="pi-acp"`、`version`。不得用 RPC 发送次数推算。
+- `trace`：每次后端实际收到 Prompt 追加一行 JSON，字段 `kind="prompt"`、`slot`（A/B）、`sid`（原生会话的稳定匿名标识）、`pid`（Worker 启动的进程组长 PID）、`backend`（`pi-acp` 或 `tachikoma-acp`）、非空 `version`。两轮后端及版本必须一致，不得用 RPC 发送次数推算。
 - `audit.json`：监测完整工作区写入后报告 `{"writes":0,"complete":true}`；不能只检查最终目录是否为空。观察端不能由模型写入或替换。正文、附件、凭据及完整命令行均不得进入证据和日志。
 
 脚本不提供或认证外部启动器和审计端。缺失证据不回退到夹具；即使探针成功，仍须人工核对真实后端和审计链。真实 Pi 的取消先到、终态先到、写进程未退出及故障恢复矩阵仍待验证；Windows、真实 MCP、Cloud 和长稳不在本次结果内。

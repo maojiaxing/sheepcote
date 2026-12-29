@@ -103,7 +103,10 @@ def check_evidence(root, pi, crash):
         raise SystemExit('ACP process group still alive')
     require(not any((root / 'cwd').iterdir()), 'unexpected workspace changes')
     if pi:
-        require(all(p['backend'] == 'pi-acp' and p['version'] for p in prompts), 'missing Pi identity')
+        backend, version = prompts[0]['backend'], prompts[0]['version']
+        require(backend in ('pi-acp', 'tachikoma-acp') and isinstance(version, str) and version.strip()
+                and all((p['backend'], p['version']) == (backend, version) for p in prompts),
+                'missing or inconsistent Pi identity')
         require(json.loads((evidence / 'audit.json').read_text()) == {'writes': 0, 'complete': True},
                 'missing or failed external workspace write audit')
     else:

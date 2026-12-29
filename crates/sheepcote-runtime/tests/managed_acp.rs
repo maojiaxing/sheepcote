@@ -1,4 +1,4 @@
-//! Real Worker RPCs and a controllable ACP subprocess; never needs model credentials.
+//! Real Worker RPCs with a controllable ACP subprocess or an opt-in, loopback-only Pi.
 #![cfg(unix)]
 use serde_json::{json, Value};
 use sheepcote_core::config::{AgentProfileConfig, WorkerConfig};
@@ -6,6 +6,7 @@ use sheepcote_core::ports::{
     CallContext, InMemoryTransport, PrincipalRecord, RpcDispatcher, SessionAcceptor, TransportKind,
 };
 use sheepcote_proto::frame::{Frame, FrameKind};
+use sheepcote_proto::methods::AgentAccessLevel;
 use sheepcote_proto::{RpcId, RpcRequest};
 use sheepcote_runtime::{
     spawn_framed_session, SessionConfig, SessionHandle, SessionHandler, SessionRegistry,
@@ -79,6 +80,7 @@ struct Fixture {
     scope: Value,
     window: Value,
     binding: Value,
+    access: AgentAccessLevel,
     requests: Value,
 }
 
@@ -92,10 +94,6 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fixture.js");
         std::fs::write(&script, ACP).unwrap();
-        let cases: Value = serde_json::from_str(include_str!(
-            "../../sheepcote-proto/tests/fixtures/turn_execution_v1_cases.json"
-        ))
-        .unwrap();
         let profile = AgentProfileConfig {
             binary: Some("node".into()),
             args: vec![script.to_string_lossy().into_owned()],
@@ -117,14 +115,34 @@ impl Fixture {
             .into(),
             ..Default::default()
         };
+        let cwd = dir.path().to_owned();
+        Some(Self::with_profile(dir, cwd, profile, limit).await)
+    }
+
+    async fn with_profile(
+        dir: tempfile::TempDir,
+        cwd: PathBuf,
+        profile: AgentProfileConfig,
+        limit: usize,
+    ) -> Self {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../sheepcote-proto/tests/fixtures/turn_execution_v1_cases.json"
+        ))
+        .unwrap();
+        let access = profile.max_access;
+        let cancel_grace = if profile.preset.as_deref() == Some("pi") {
+            5
+        } else {
+            1
+        };
         let worker = WorkerRuntime::new(
             "test-worker".into(),
             WorkerConfig {
                 state_dir: dir.path().join("state"),
-                machine_allowed_roots: vec![dir.path().into()],
+                machine_allowed_roots: vec![cwd.clone()],
                 allowed_exec_prefixes: vec![vec![
                     "node".into(),
-                    script.to_string_lossy().into_owned(),
+                    dir.path().join("fixture.js").to_string_lossy().into_owned(),
                     "--mcp".into(),
                 ]],
                 strip_env_prefixes: vec!["PRIVATE_".into()],
@@ -141,7 +159,7 @@ impl Fixture {
                 agent_turn_event_buffer: "384KiB".into(),
                 agent_total_event_buffer: "384KiB".into(),
                 agent_attach_stall_timeout_s: 1,
-                agent_cancel_grace_s: 1,
+                agent_cancel_grace_s: cancel_grace,
                 agent_max_turn_duration_s: 20,
                 ..Default::default()
             },
@@ -157,6 +175,7 @@ impl Fixture {
             scope: Value::Null,
             window: Value::Null,
             binding: Value::Null,
+            access,
             requests: cases["requests"].clone(),
         };
         let caps = f
@@ -185,8 +204,8 @@ impl Fixture {
         acquire["control_generation"] = grant["control_generation"].clone();
         f.scope = acquire;
         f.window = grant["window_id"].clone();
-        f.binding = f.open(f.dir.path().into()).await;
-        Some(f)
+        f.binding = f.open(cwd).await;
+        f
     }
 
     async fn call(&self, method: &str, params: Value) -> Value {
@@ -217,7 +236,7 @@ impl Fixture {
     }
 
     async fn open(&self, cwd: PathBuf) -> Value {
-        self.ok("session_open",json!({"scope":self.scope,"window_id":self.window,"operation_id":id(),"profile_id":"fixture","cwd":cwd,"extra_dirs":[],"mcp_servers":[],"access":"workspace"})).await["value"]["binding"].clone()
+        self.ok("session_open",json!({"scope":self.scope,"window_id":self.window,"operation_id":id(),"profile_id":"fixture","cwd":cwd,"extra_dirs":[],"mcp_servers":[],"access":self.access})).await["value"]["binding"].clone()
     }
 
     fn mcp_open(&self) -> Value {
@@ -681,6 +700,113 @@ async fn accepted_retry_cancel_finish_release_then_b_and_historical_busy() {
     assert!(alias.error.is_some());
     f.ok("cancel",json!({"scope":f.scope,"window_id":f.window,"operation_id":id(),"target_start_id":b["operation_id"],"reason":"shutdown"})).await;
     f.released(&b["operation_id"]).await;
+}
+
+async fn stop_after_live_input(f: &Fixture) {
+    for (slot, token, reason) in [("A", "HOLD", "cancelled"), ("B", "OK", "completed")] {
+        let request = f.request(if slot == "A" { "start_a" } else { "start_b" });
+        let start = f.ok("start", request.clone()).await;
+        assert_eq!(f.ok("start", request).await, start);
+        let id = &start["operation_id"];
+        let (header, mut output) = f
+            .subscribe(
+                "output_attach",
+                json!({
+                    "scope":f.scope,"start_id":id,"after_seq":"0"
+                }),
+            )
+            .await;
+        assert_eq!(header["truncated"], false);
+        let mut input = false;
+        let mut reply = String::new();
+        // Do not wait for input_ack to stop: Tachikoma returns session/prompt after idle.
+        while !input || reply != token {
+            let frame = tokio::time::timeout(Duration::from_secs(20), output.rx.recv())
+                .await
+                .expect("no Pi output")
+                .expect("output channel ended");
+            assert_eq!(
+                frame.kind,
+                FrameKind::Data,
+                "{slot}: missing live prompt or reply"
+            );
+            f.client
+                .send_credit(output.channel, frame.payload.len() as u32);
+            let event: Value = serde_json::from_slice(&frame.payload).unwrap();
+            if !event["scope_session_id"].is_null() || !event["scope_tool_call_id"].is_null() {
+                continue;
+            }
+            let e = &event["event"];
+            match e["type"].as_str() {
+                Some("user_message") => {
+                    assert!(!input && e["text"] == slot);
+                    assert!(e["message_id"].as_str().is_some_and(|s| !s.is_empty()));
+                    input = true;
+                }
+                Some("text_delta") => {
+                    reply.push_str(e["text"].as_str().unwrap());
+                    assert!(token.starts_with(&reply), "unexpected model output");
+                }
+                _ => {}
+            }
+        }
+        if slot == "A" {
+            let cancel = f.ok("cancel", f.request("cancel_a")).await;
+            assert_eq!(cancel["value"]["disposition"], "requested");
+        }
+        f.released(id).await;
+        let result = f
+            .ok("get_operation", json!({"scope":f.scope,"operation_id":id}))
+            .await;
+        let state = &result["execution"];
+        assert_eq!(state["input_ack"], true);
+        assert_eq!(state["effects"], "confirmed");
+        assert_eq!(state["stop_reason"], reason);
+        assert_eq!(state["cancel_requested"], slot == "A");
+        eprintln!("{slot}: input_ack=true stop_reason={reason} released=true");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_before_prompt_response_then_resume() {
+    let Some(f) = Fixture::new("delayed_ack", 1).await else {
+        return;
+    };
+    stop_after_live_input(&f).await;
+    let prompts: Vec<_> = f
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "prompt")
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0]["sid"], prompts[1]["sid"]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "operator only: run tests/sc6/pi_local.py with an isolated Pi home and loopback model"]
+async fn real_pi_acp_stop_then_continue() {
+    let root = PathBuf::from(std::env::var_os("SC6_PI_ROOT").expect("run tests/sc6/pi_local.py"));
+    let profile = AgentProfileConfig {
+        preset: Some("pi".into()),
+        binary: Some("/usr/bin/unshare".into()),
+        args: ["--user", "--map-root-user", "--mount", "--propagation", "private", "--", "/bin/sh", "-ec"]
+            .map(String::from).into(),
+        managed_execution: true,
+        max_access: AgentAccessLevel::ReadOnly,
+        access_args: sheepcote_core::config::AgentAccessArgsConfig {
+            read_only: vec![r#"mount --bind "$PWD" "$PWD"
+                mount -o remount,bind,ro "$PWD"
+                cd "$PWD"
+                echo $$ >> "$SC6_PI_ROOT/groups"
+                exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all "$PI_ACP_PI_COMMAND" --mode rpc --acp"#.into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let f = Fixture::with_profile(tempfile::tempdir().unwrap(), root.join("cwd"), profile, 1).await;
+    stop_after_live_input(&f).await;
+    std::fs::write(root.join("finished"), "ok").unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

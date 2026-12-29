@@ -543,6 +543,30 @@ async fn exercise(root: &Path, store: TurnScheduler, mode: &str) -> Result<()> {
         println!("{cursor} {label} {kind} {state}{cancel}{ack}");
         let ready = if fixture {
             pending.is_some()
+        } else if !stopped && p["phase"] == "running" && p["input_ack"] != true {
+            // Tachikoma returns session/prompt after idle. Its live backend trace can precede the ACK.
+            loop {
+                let current = inspect(&client, &scope, &binding).await?;
+                ensure!(
+                    current["active_start_id"] == starts[0],
+                    "A ended before Stop"
+                );
+                if current["execution"]["input_ack"] == true {
+                    break;
+                }
+                let trace = fs::read_to_string(root.join("evidence/trace")).unwrap_or_default();
+                if trace
+                    .lines()
+                    .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+                    .any(|e| {
+                        e["kind"] == "prompt" && e["slot"] == "A" && e["backend"] == "tachikoma-acp"
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            true
         } else {
             p["input_ack"] == true
         };
@@ -584,6 +608,10 @@ async fn exercise(root: &Path, store: TurnScheduler, mode: &str) -> Result<()> {
             finished = true;
             if slot == 0 {
                 ensure!(p["cancel_reason"] == "user_stop");
+                ensure!(
+                    fixture || p["input_ack"] == true,
+                    "missing final Pi input ACK"
+                );
                 if fixture {
                     while !root.join("evidence/holding").exists() {
                         tokio::time::sleep(Duration::from_millis(10)).await;

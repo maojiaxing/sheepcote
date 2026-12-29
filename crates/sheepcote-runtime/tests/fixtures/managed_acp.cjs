@@ -28,7 +28,7 @@ if (process.argv[2] === '--mcp') {
   });
   return;
 }
-let sid, text, child;
+let sid, text, child, pendingPrompt;
 const idle = reason => send({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'state_update',state:'idle',stopReason:reason,background:[]}}});
 process.on('SIGTERM', () => {
   event('term');
@@ -89,6 +89,15 @@ rl.on('line', line => {
       catch (e) { if (e.code !== 'ESRCH') throw e; }
     }
     event('prompt', stage === 'sc6' ? {sid,slot:text === 'permission' ? 'A' : text === 'done' ? 'B' : '?'} : {text,sid});
+    if (stage === 'delayed_ack') {
+      // Tachikoma emits user_message live, but does not return messageId until after idle.
+      const messageId = 'msg-'+process.pid;
+      send({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'user_message',messageId,content:p.prompt}}});
+      send({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'agent_message_chunk',messageId:'out',content:{type:'text',text:text === 'A' ? 'HOLD' : 'OK'}}}});
+      pendingPrompt = () => reply({messageId});
+      if (text === 'B') { idle('end_turn'); pendingPrompt(); }
+      return;
+    }
     reply({messageId:'msg-'+process.pid});
     if (text === 'permission') return send({id:900,method:'session/request_permission',params:{sessionId:sid,subject:{type:'tool_call',toolCall:{toolCallId:'tool',title:'secret full command',kind:stage === 'sc6' ? 'read' : 'edit',locations:[{path:process.cwd()+'/file'}]}},options:[{optionId:'once',kind:'allow_once',name:'Allow once'},{optionId:'forever',kind:'allow_always',name:'Always'}]}});
     const chunk = value => send({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:value}}}});
@@ -100,6 +109,9 @@ rl.on('line', line => {
     chunk('answer');
     return;
   }
-  if (m.method === 'session/cancel') return idle(process.env.FIXTURE_CANCEL_REASON || 'cancelled');
+  if (m.method === 'session/cancel') {
+    idle(process.env.FIXTURE_CANCEL_REASON || 'cancelled');
+    return pendingPrompt?.();
+  }
   if (m.id !== undefined) reply({});
 });
