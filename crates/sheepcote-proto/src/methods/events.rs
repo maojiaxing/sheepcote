@@ -1,10 +1,32 @@
 //! `events` namespace RPC contracts, `(epoch_id, seq)` cursor, and 9-variant `EventPayload`.
 
-use crate::methods::agent::{AgentPresence, AgentProfileInfo, AgentSessionState, AgentTurnState};
+use crate::methods::agent::{
+    AgentPresence, AgentProfileInfo, AgentSessionState, AgentTurnState, ExecCounter, ExecExecution,
+    ExecId, ExecPermission,
+};
 use crate::methods::inbox::InboxState;
 use crate::methods::terminal::{TerminalForeground, TerminalStatus};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// Worker control facts are separate from Cloud events and per-execution output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecControlEvent {
+    pub worker_store_id: ExecId,
+    pub domain_id: ExecId,
+    pub cursor: ExecCounter,
+    #[serde(flatten)]
+    pub event: ExecControlPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum ExecControlPayload {
+    ExecutionChanged(ExecExecution),
+    PermissionChanged(ExecPermission),
+    TurnFinished(ExecExecution),
+    ExecutionReleased(ExecExecution),
+}
 
 /// Event stream cursor bound to an in-memory Cloud boot `epoch_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

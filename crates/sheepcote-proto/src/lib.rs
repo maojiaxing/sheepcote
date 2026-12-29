@@ -25,6 +25,7 @@ pub use openrpc::{
     OPENRPC_NAMESPACES,
 };
 pub use rpc::{
-    canonical_params_bytes, ErrorKind, RequestMeta, RpcError, RpcErrorData, RpcId, RpcMessage,
-    RpcNotification, RpcRequest, RpcResponse, JSONRPC_VERSION,
+    canonical_params_bytes, ErrorKind, ExecErrorDetails, ExecErrorReason, ExecOutcome, RequestMeta,
+    RpcError, RpcErrorData, RpcId, RpcMessage, RpcNotification, RpcRequest, RpcResponse,
+    JSONRPC_VERSION,
 };

@@ -4130,6 +4130,1459 @@
       ],
       "type": "object"
     },
+    "ExecAckParams": {
+      "additionalProperties": false,
+      "properties": {
+        "operation_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "scope": {
+          "$ref": "#/schemas/ExecScope"
+        },
+        "target_operation_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "window_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "operation_id",
+        "scope",
+        "target_operation_id",
+        "window_id"
+      ],
+      "type": "object"
+    },
+    "ExecAckValue": {
+      "properties": {
+        "acknowledged": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "acknowledged"
+      ],
+      "type": "object"
+    },
+    "ExecBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "binding_generation": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "session_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "binding_generation",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "ExecCancelDisposition": {
+      "enum": [
+        "prevented",
+        "requested",
+        "already_finished"
+      ],
+      "type": "string"
+    },
+    "ExecCancelParams": {
+      "additionalProperties": false,
+      "properties": {
+        "binding": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ExecBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operation_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "reason": {
+          "$ref": "#/schemas/ExecCancelReason"
+        },
+        "scope": {
+          "$ref": "#/schemas/ExecScope"
+        },
+        "target_start_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "window_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "operation_id",
+        "reason",
+        "scope",
+        "target_start_id",
+        "window_id"
+      ],
+      "type": "object"
+    },
+    "ExecCancelReason": {
+      "enum": [
+        "user_stop",
+        "superseded",
+        "parent_stop",
+        "handoff",
+        "timeout",
+        "shutdown",
+        "emergency"
+      ],
+      "type": "string"
+    },
+    "ExecCancelValue": {
+      "properties": {
+        "disposition": {
+          "$ref": "#/schemas/ExecCancelDisposition"
+        },
+        "target_start_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "disposition",
+        "target_start_id"
+      ],
+      "type": "object"
+    },
+    "ExecCapabilitiesParams": {
+      "additionalProperties": false,
+      "properties": {
+        "machine_id": {
+          "type": "string"
+        },
+        "profile_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "machine_id",
+        "profile_id"
+      ],
+      "type": "object"
+    },
+    "ExecCapabilitiesResult": {
+      "properties": {
+        "features": {
+          "items": {
+            "$ref": "#/schemas/ExecFeature"
+          },
+          "type": "array"
+        },
+        "lease_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "protocol": {
+          "$ref": "#/schemas/ExecProtocol"
+        },
+        "window_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "worker_store_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "features",
+        "lease_ms",
+        "machine_id",
+        "protocol",
+        "window_ms",
+        "worker_store_id"
+      ],
+      "type": "object"
+    },
+    "ExecCommittedValue": {
+      "anyOf": [
+        {
+          "$ref": "#/schemas/ExecSessionOpenValue"
+        },
+        {
+          "$ref": "#/schemas/ExecSessionCloseValue"
+        },
+        {
+          "$ref": "#/schemas/ExecCancelValue"
+        },
+        {
+          "$ref": "#/schemas/ExecPermissionReplyValue"
+        },
+        {
+          "$ref": "#/schemas/ExecAckValue"
+        }
+      ]
+    },
+    "ExecCommitted_for_ExecAckValue": {
+      "oneOf": [
+        {
+          "properties": {
+            "operation_id": {
+              "$ref": "#/schemas/ExecId"
+            },
+            "status": {
+              "enum": [
+                "committed"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/schemas/ExecAckValue"
+            }
+          },
+          "required": [
+            "operation_id",
+            "status",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExecCommitted_for_ExecCancelValue": {
+      "oneOf": [
+        {
+          "properties": {
+            "operation_id": {
+              "$ref": "#/schemas/ExecId"
+            },
+            "status": {
+              "enum": [
+                "committed"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/schemas/ExecCancelValue"
+            }
+          },
+          "required": [
+            "operation_id",
+            "status",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExecCommitted_for_ExecPermissionReplyValue": {
+      "oneOf": [
+        {
+          "properties": {
+            "operation_id": {
+              "$ref": "#/schemas/ExecId"
+            },
+            "status": {
+              "enum": [
+                "committed"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/schemas/ExecPermissionReplyValue"
+            }
+          },
+          "required": [
+            "operation_id",
+            "status",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExecCommitted_for_ExecSessionCloseValue": {
+      "oneOf": [
+        {
+          "properties": {
+            "operation_id": {
+              "$ref": "#/schemas/ExecId"
+            },
+            "status": {
+              "enum": [
+                "committed"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/schemas/ExecSessionCloseValue"
+            }
+          },
+          "required": [
+            "operation_id",
+            "status",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExecCommitted_for_ExecSessionOpenValue": {
+      "oneOf": [
+        {
+          "properties": {
+            "operation_id": {
+              "$ref": "#/schemas/ExecId"
+            },
+            "status": {
+              "enum": [
+                "committed"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/schemas/ExecSessionOpenValue"
+            }
+          },
+          "required": [
+            "operation_id",
+            "status",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExecControlAcquireParams": {
+      "additionalProperties": false,
+      "properties": {
+        "domain_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "request_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "runtime_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "worker_store_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "domain_id",
+        "machine_id",
+        "request_id",
+        "runtime_id",
+        "worker_store_id"
+      ],
+      "type": "object"
+    },
+    "ExecControlAcquireResult": {
+      "properties": {
+        "control_generation": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "lease_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "window_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "window_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "control_generation",
+        "lease_ms",
+        "window_id",
+        "window_ms"
+      ],
+      "type": "object"
+    },
+    "ExecControlEvent": {
+      "description": "Worker control facts are separate from Cloud events and per-execution output.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "execution_changed"
+              ],
+              "type": "string"
+            },
+            "payload": {
+              "$ref": "#/schemas/ExecExecution"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "permission_changed"
+              ],
+              "type": "string"
+            },
+            "payload": {
+              "$ref": "#/schemas/ExecPermission"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "turn_finished"
+              ],
+              "type": "string"
+            },
+            "payload": {
+              "$ref": "#/schemas/ExecExecution"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "execution_released"
+              ],
+              "type": "string"
+            },
+            "payload": {
+              "$ref": "#/schemas/ExecExecution"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "cursor": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "domain_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "worker_store_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "cursor",
+        "domain_id",
+        "worker_store_id"
+      ],
+      "type": "object"
+    },
+    "ExecControlReleaseResult": {
+      "properties": {
+        "released": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "released"
+      ],
+      "type": "object"
+    },
+    "ExecControlRenewParams": {
+      "additionalProperties": false,
+      "properties": {
+        "request_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "scope": {
+          "$ref": "#/schemas/ExecScope"
+        }
+      },
+      "required": [
+        "request_id",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "ExecControlRenewResult": {
+      "properties": {
+        "lease_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "window_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "window_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "lease_ms",
+        "window_id",
+        "window_ms"
+      ],
+      "type": "object"
+    },
+    "ExecCounter": {
+      "description": "Preserve counters without a JSON number or platform integer precision limit.",
+      "pattern": "^[0-9]+$",
+      "type": "string"
+    },
+    "ExecEffects": {
+      "enum": [
+        "none",
+        "confirmed",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "ExecErrorDetails": {
+      "properties": {
+        "operation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ExecId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outcome": {
+          "$ref": "#/schemas/ExecOutcome"
+        },
+        "reason": {
+          "$ref": "#/schemas/ExecErrorReason"
+        },
+        "target_start_id": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ExecId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "outcome",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "ExecErrorReason": {
+      "enum": [
+        "session_busy",
+        "workspace_busy",
+        "capacity",
+        "start_prevented",
+        "invalid_spec",
+        "access_denied",
+        "unsupported",
+        "binding_conflict",
+        "permission_stale",
+        "control_conflict",
+        "stale_control",
+        "store_mismatch",
+        "window_expired",
+        "operation_conflict",
+        "not_found",
+        "receipt_retired",
+        "cursor_gap",
+        "storage_unavailable",
+        "execution_unknown"
+      ],
+      "type": "string"
+    },
+    "ExecExecution": {
+      "properties": {
+        "binding": {
+          "$ref": "#/schemas/ExecBinding"
+        },
+        "cancel_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ExecCancelReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cancel_requested": {
+          "type": "boolean"
+        },
+        "effects": {
+          "$ref": "#/schemas/ExecEffects"
+        },
+        "input_ack": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "last_seq": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "phase": {
+          "$ref": "#/schemas/ExecPhase"
+        },
+        "released": {
+          "type": "boolean"
+        },
+        "start_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "stop_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ExecStopReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turn_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ExecUsage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "binding",
+        "cancel_requested",
+        "effects",
+        "last_seq",
+        "phase",
+        "released",
+        "start_id",
+        "turn_id"
+      ],
+      "type": "object"
+    },
+    "ExecFeature": {
+      "enum": [
+        "control",
+        "durable_receipts",
+        "cancel_by_start",
+        "release_evidence",
+        "replay",
+        "managed_session",
+        "workspace_exclusion",
+        "enforced_read_only",
+        "scoped_approval",
+        "parallel_sessions",
+        "input_ack",
+        "in_place_model",
+        "in_place_effort"
+      ],
+      "type": "string"
+    },
+    "ExecGetOperationParams": {
+      "additionalProperties": false,
+      "properties": {
+        "operation_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "scope": {
+          "$ref": "#/schemas/ExecScope"
+        }
+      },
+      "required": [
+        "operation_id",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "ExecGetOperationResult": {
+      "oneOf": [
+        {
+          "properties": {
+            "execution": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/ExecExecution"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "operation_id": {
+              "$ref": "#/schemas/ExecId"
+            },
+            "status": {
+              "enum": [
+                "accepted"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/schemas/ExecStartValue"
+            }
+          },
+          "required": [
+            "operation_id",
+            "status",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "operation_id": {
+              "$ref": "#/schemas/ExecId"
+            },
+            "status": {
+              "enum": [
+                "committed"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/schemas/ExecCommittedValue"
+            }
+          },
+          "required": [
+            "operation_id",
+            "status",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "operation_id": {
+              "$ref": "#/schemas/ExecId"
+            },
+            "status": {
+              "enum": [
+                "rejected"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/schemas/ExecErrorDetails"
+            }
+          },
+          "required": [
+            "operation_id",
+            "status",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "operation_id": {
+              "$ref": "#/schemas/ExecId"
+            },
+            "status": {
+              "enum": [
+                "prevented"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/schemas/ExecPreventedValue"
+            }
+          },
+          "required": [
+            "operation_id",
+            "status",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExecId": {
+      "description": "Canonical UUID v4. Existing machine, profile and backend IDs remain opaque.",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "ExecInspectSessionParams": {
+      "additionalProperties": false,
+      "properties": {
+        "binding": {
+          "$ref": "#/schemas/ExecBinding"
+        },
+        "scope": {
+          "$ref": "#/schemas/ExecScope"
+        }
+      },
+      "required": [
+        "binding",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "ExecInspectSessionResult": {
+      "properties": {
+        "active_start_id": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ExecId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "binding": {
+          "$ref": "#/schemas/ExecBinding"
+        },
+        "cursor": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "effective_access": {
+          "$ref": "#/schemas/AgentAccessLevel"
+        },
+        "effective_cwd": {
+          "type": "string"
+        },
+        "effective_profile_id": {
+          "type": "string"
+        },
+        "execution": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ExecExecution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "healthy": {
+          "type": "boolean"
+        },
+        "pending_permissions": {
+          "items": {
+            "$ref": "#/schemas/ExecPermission"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "binding",
+        "cursor",
+        "effective_access",
+        "effective_cwd",
+        "effective_profile_id",
+        "healthy",
+        "pending_permissions"
+      ],
+      "type": "object"
+    },
+    "ExecListUnsettledParams": {
+      "additionalProperties": false,
+      "properties": {
+        "page_token": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/schemas/ExecScope"
+        }
+      },
+      "required": [
+        "scope"
+      ],
+      "type": "object"
+    },
+    "ExecListUnsettledResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/schemas/ExecGetOperationResult"
+          },
+          "type": "array"
+        },
+        "next_page_token": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshot_cursor": {
+          "$ref": "#/schemas/ExecCounter"
+        }
+      },
+      "required": [
+        "items",
+        "snapshot_cursor"
+      ],
+      "type": "object"
+    },
+    "ExecOutcome": {
+      "description": "Evidence for the target operation, not the success of this delivery.",
+      "enum": [
+        "not_started",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "ExecOutputAttachParams": {
+      "additionalProperties": false,
+      "properties": {
+        "after_seq": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "scope": {
+          "$ref": "#/schemas/ExecScope"
+        },
+        "start_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "after_seq",
+        "scope",
+        "start_id"
+      ],
+      "type": "object"
+    },
+    "ExecOutputAttachResult": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "earliest_seq": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "last_seq": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "channel",
+        "earliest_seq",
+        "last_seq",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "ExecPermission": {
+      "properties": {
+        "expires_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "permission_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "permission_revision": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "start_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "state": {
+          "$ref": "#/schemas/ExecPermissionState"
+        },
+        "tool_summary": {
+          "type": "string"
+        },
+        "turn_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "expires_at_ms",
+        "permission_id",
+        "permission_revision",
+        "start_id",
+        "state",
+        "tool_summary",
+        "turn_id"
+      ],
+      "type": "object"
+    },
+    "ExecPermissionDecision": {
+      "enum": [
+        "allow",
+        "deny"
+      ],
+      "type": "string"
+    },
+    "ExecPermissionDisposition": {
+      "enum": [
+        "allowed",
+        "denied"
+      ],
+      "type": "string"
+    },
+    "ExecPermissionReplyParams": {
+      "additionalProperties": false,
+      "properties": {
+        "decision": {
+          "$ref": "#/schemas/ExecPermissionDecision"
+        },
+        "operation_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "permission_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "permission_revision": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "scope": {
+          "$ref": "#/schemas/ExecScope"
+        },
+        "start_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "turn_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "window_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "decision",
+        "operation_id",
+        "permission_id",
+        "permission_revision",
+        "scope",
+        "start_id",
+        "turn_id",
+        "window_id"
+      ],
+      "type": "object"
+    },
+    "ExecPermissionReplyValue": {
+      "properties": {
+        "disposition": {
+          "$ref": "#/schemas/ExecPermissionDisposition"
+        },
+        "permission_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "disposition",
+        "permission_id"
+      ],
+      "type": "object"
+    },
+    "ExecPermissionState": {
+      "enum": [
+        "pending",
+        "allowed",
+        "denied",
+        "revoked",
+        "expired"
+      ],
+      "type": "string"
+    },
+    "ExecPhase": {
+      "enum": [
+        "preparing",
+        "invoking",
+        "running",
+        "waiting_permission",
+        "finished",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "ExecPreventedValue": {
+      "properties": {
+        "start_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "start_id"
+      ],
+      "type": "object"
+    },
+    "ExecProtocol": {
+      "enum": [
+        "turn_execution_v1"
+      ],
+      "type": "string"
+    },
+    "ExecScope": {
+      "additionalProperties": false,
+      "properties": {
+        "control_generation": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "domain_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "runtime_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "worker_store_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "control_generation",
+        "domain_id",
+        "machine_id",
+        "runtime_id",
+        "worker_store_id"
+      ],
+      "type": "object"
+    },
+    "ExecSessionCloseParams": {
+      "additionalProperties": false,
+      "properties": {
+        "binding": {
+          "$ref": "#/schemas/ExecBinding"
+        },
+        "operation_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "scope": {
+          "$ref": "#/schemas/ExecScope"
+        },
+        "window_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "binding",
+        "operation_id",
+        "scope",
+        "window_id"
+      ],
+      "type": "object"
+    },
+    "ExecSessionCloseValue": {
+      "properties": {
+        "closed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "closed"
+      ],
+      "type": "object"
+    },
+    "ExecSessionOpenParams": {
+      "additionalProperties": false,
+      "description": "Session-scoped MCP configuration is sensitive and must not be logged or persisted.",
+      "properties": {
+        "access": {
+          "$ref": "#/schemas/AgentAccessLevel"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "extra_dirs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mcp_servers": {
+          "items": {
+            "$ref": "#/schemas/McpServerSpec"
+          },
+          "type": "array"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operation_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/schemas/ExecScope"
+        },
+        "window_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "access",
+        "cwd",
+        "extra_dirs",
+        "mcp_servers",
+        "operation_id",
+        "profile_id",
+        "scope",
+        "window_id"
+      ],
+      "type": "object"
+    },
+    "ExecSessionOpenValue": {
+      "properties": {
+        "binding": {
+          "$ref": "#/schemas/ExecBinding"
+        },
+        "effective_access": {
+          "$ref": "#/schemas/AgentAccessLevel"
+        },
+        "effective_cwd": {
+          "type": "string"
+        },
+        "effective_profile_id": {
+          "type": "string"
+        },
+        "healthy": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "binding",
+        "effective_access",
+        "effective_cwd",
+        "effective_profile_id",
+        "healthy"
+      ],
+      "type": "object"
+    },
+    "ExecStartParams": {
+      "additionalProperties": false,
+      "properties": {
+        "access": {
+          "$ref": "#/schemas/AgentAccessLevel"
+        },
+        "approval_mode": {
+          "$ref": "#/schemas/ApprovalMode"
+        },
+        "binding": {
+          "$ref": "#/schemas/ExecBinding"
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operation_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "permission_timeout_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "prompt": {
+          "items": {
+            "$ref": "#/schemas/AgentPromptBlock"
+          },
+          "type": "array"
+        },
+        "scope": {
+          "$ref": "#/schemas/ExecScope"
+        },
+        "window_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "access",
+        "approval_mode",
+        "binding",
+        "operation_id",
+        "prompt",
+        "scope",
+        "window_id"
+      ],
+      "type": "object"
+    },
+    "ExecStartResult": {
+      "description": "A Start receipt fixes the Turn identity; it is not proof of prompt delivery.",
+      "oneOf": [
+        {
+          "properties": {
+            "operation_id": {
+              "$ref": "#/schemas/ExecId"
+            },
+            "status": {
+              "enum": [
+                "accepted"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/schemas/ExecStartValue"
+            }
+          },
+          "required": [
+            "operation_id",
+            "status",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExecStartValue": {
+      "properties": {
+        "binding": {
+          "$ref": "#/schemas/ExecBinding"
+        },
+        "effective_access": {
+          "$ref": "#/schemas/AgentAccessLevel"
+        },
+        "start_id": {
+          "$ref": "#/schemas/ExecId"
+        },
+        "turn_id": {
+          "$ref": "#/schemas/ExecId"
+        }
+      },
+      "required": [
+        "binding",
+        "effective_access",
+        "start_id",
+        "turn_id"
+      ],
+      "type": "object"
+    },
+    "ExecStopReason": {
+      "enum": [
+        "completed",
+        "cancelled",
+        "superseded",
+        "failed",
+        "interrupted"
+      ],
+      "type": "string"
+    },
+    "ExecUsage": {
+      "properties": {
+        "context_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ExecCounter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "context_tokens": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ExecCounter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input_tokens": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "output_tokens": {
+          "$ref": "#/schemas/ExecCounter"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens"
+      ],
+      "type": "object"
+    },
+    "ExecWatchParams": {
+      "additionalProperties": false,
+      "properties": {
+        "after_cursor": {
+          "$ref": "#/schemas/ExecCounter"
+        },
+        "scope": {
+          "$ref": "#/schemas/ExecScope"
+        }
+      },
+      "required": [
+        "after_cursor",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "ExecWatchResult": {
+      "properties": {
+        "channel": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
     "FeatureFlag": {
       "description": "Open feature flag (known: framed_binary, automatic_input, resize_notifications, long_poll, idempotency, reverse_tunnel, exec_stderr_frame).",
       "type": "string"

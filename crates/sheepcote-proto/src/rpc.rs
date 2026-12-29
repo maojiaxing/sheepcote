@@ -1,5 +1,6 @@
 //! Strict JSON-RPC 2.0 envelope, `params._meta`, and open `ErrorKind` mapping.
 
+use crate::methods::ExecId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -427,6 +428,68 @@ impl JsonSchema for ErrorKind {
                 .to_string(),
         );
         schemars::schema::Schema::Object(obj)
+    }
+}
+
+/// Evidence for the target operation, not the success of this delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecOutcome {
+    NotStarted,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecErrorReason {
+    SessionBusy,
+    WorkspaceBusy,
+    Capacity,
+    StartPrevented,
+    InvalidSpec,
+    AccessDenied,
+    Unsupported,
+    BindingConflict,
+    PermissionStale,
+    ControlConflict,
+    StaleControl,
+    StoreMismatch,
+    WindowExpired,
+    OperationConflict,
+    NotFound,
+    ReceiptRetired,
+    CursorGap,
+    StorageUnavailable,
+    ExecutionUnknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecErrorDetails {
+    pub reason: ExecErrorReason,
+    pub outcome: ExecOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<ExecId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_start_id: Option<ExecId>,
+}
+
+impl ExecErrorDetails {
+    pub fn into_rpc_error(self, hint: impl Into<String>) -> RpcError {
+        use ExecErrorReason::*;
+        let kind = match self.reason {
+            SessionBusy | WorkspaceBusy | Capacity => ErrorKind::Busy,
+            InvalidSpec => ErrorKind::InvalidParams,
+            AccessDenied => ErrorKind::Forbidden,
+            Unsupported => ErrorKind::UnsupportedMode,
+            StartPrevented | BindingConflict | PermissionStale | ControlConflict | StaleControl
+            | StoreMismatch | WindowExpired | OperationConflict | ReceiptRetired | CursorGap => {
+                ErrorKind::Conflict
+            }
+            NotFound => ErrorKind::NotFound,
+            StorageUnavailable | ExecutionUnknown => ErrorKind::Unavailable,
+        };
+        RpcError::from_kind(kind, hint)
+            .with_details(serde_json::to_value(self).expect("serializable execution error"))
     }
 }
 

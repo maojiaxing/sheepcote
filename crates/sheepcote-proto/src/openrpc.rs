@@ -94,6 +94,19 @@ pub fn all_method_descriptors() -> Vec<MethodDescriptor> {
 fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) {
     use ErrorKind::*;
     let mut gen = shared_schema_generator();
+    let exec_errors = || {
+        vec![
+            InvalidParams,
+            Unauthorized,
+            Forbidden,
+            UnsupportedMode,
+            Conflict,
+            Busy,
+            NotFound,
+            Unavailable,
+            RateLimited,
+        ]
+    };
     let methods = vec![
         // ---- system ----
         desc::<HelloParams, HelloResult>(
@@ -524,6 +537,97 @@ fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) 
                 Internal,
             ],
         ),
+        // ---- agent.exec (turn_execution_v1) ----
+        desc::<ExecCapabilitiesParams, ExecCapabilitiesResult>(
+            &mut gen,
+            "agent.exec.capabilities",
+            "Discover execution support for a Worker and profile",
+            exec_errors(),
+        ),
+        desc::<ExecControlAcquireParams, ExecControlAcquireResult>(
+            &mut gen,
+            "agent.exec.control_acquire",
+            "Acquire a control lease and initial delivery window",
+            exec_errors(),
+        ),
+        desc::<ExecControlRenewParams, ExecControlRenewResult>(
+            &mut gen,
+            "agent.exec.control_renew",
+            "Renew control and issue a window for new operations",
+            exec_errors(),
+        ),
+        desc::<ExecControlReleaseParams, ExecControlReleaseResult>(
+            &mut gen,
+            "agent.exec.control_release",
+            "Release only the specified control generation",
+            exec_errors(),
+        ),
+        desc::<ExecSessionOpenParams, ExecSessionOpenResult>(
+            &mut gen,
+            "agent.exec.session_open",
+            "Register a managed session without launching ACP",
+            exec_errors(),
+        ),
+        desc::<ExecSessionCloseParams, ExecSessionCloseResult>(
+            &mut gen,
+            "agent.exec.session_close",
+            "Close an idle managed session",
+            exec_errors(),
+        ),
+        desc::<ExecStartParams, ExecStartResult>(
+            &mut gen,
+            "agent.exec.start",
+            "Reserve execution and accept one turn without queuing",
+            exec_errors(),
+        ),
+        desc::<ExecCancelParams, ExecCancelResult>(
+            &mut gen,
+            "agent.exec.cancel",
+            "Prevent or request cancellation of a single Start",
+            exec_errors(),
+        ),
+        desc::<ExecPermissionReplyParams, ExecPermissionReplyResult>(
+            &mut gen,
+            "agent.exec.permission_reply",
+            "Decide one pending permission revision",
+            exec_errors(),
+        ),
+        desc::<ExecAckParams, ExecAckResult>(
+            &mut gen,
+            "agent.exec.ack",
+            "Acknowledge durable consumption of a settled operation",
+            exec_errors(),
+        ),
+        desc::<ExecGetOperationParams, ExecGetOperationResult>(
+            &mut gen,
+            "agent.exec.get_operation",
+            "Read the original operation receipt and latest execution evidence",
+            exec_errors(),
+        ),
+        desc::<ExecInspectSessionParams, ExecInspectSessionResult>(
+            &mut gen,
+            "agent.exec.inspect_session",
+            "Inspect session ownership, execution and pending permissions",
+            exec_errors(),
+        ),
+        desc::<ExecListUnsettledParams, ExecListUnsettledResult>(
+            &mut gen,
+            "agent.exec.list_unsettled",
+            "Page through a fixed snapshot of unsettled receipts",
+            exec_errors(),
+        ),
+        desc::<ExecWatchParams, ExecWatchResult>(
+            &mut gen,
+            "agent.exec.watch",
+            "Subscribe to read-only domain control events after a cursor",
+            exec_errors(),
+        ),
+        desc::<ExecOutputAttachParams, ExecOutputAttachResult>(
+            &mut gen,
+            "agent.exec.output_attach",
+            "Subscribe to read-only per-execution output after a sequence number",
+            exec_errors(),
+        ),
         // ---- inbox ----
         desc::<InboxSendParams, InboxSendResult>(
             &mut gen,
@@ -652,6 +756,7 @@ fn build_openrpc_registry() -> (Vec<MethodDescriptor>, BTreeMap<String, Value>) 
     let _ = gen.subschema_for::<EventPayload>();
     let _ = gen.subschema_for::<AgentTurnStreamEnvelope>();
     let _ = gen.subschema_for::<AgentTurnClientFrame>();
+    let _ = gen.subschema_for::<ExecControlEvent>();
 
     let schemas: BTreeMap<String, Value> = gen
         .take_definitions()

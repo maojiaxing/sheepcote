@@ -195,6 +195,51 @@
       "$ref": "./agent.json#/methods/19"
     },
     {
+      "$ref": "./agent.json#/methods/20"
+    },
+    {
+      "$ref": "./agent.json#/methods/21"
+    },
+    {
+      "$ref": "./agent.json#/methods/22"
+    },
+    {
+      "$ref": "./agent.json#/methods/23"
+    },
+    {
+      "$ref": "./agent.json#/methods/24"
+    },
+    {
+      "$ref": "./agent.json#/methods/25"
+    },
+    {
+      "$ref": "./agent.json#/methods/26"
+    },
+    {
+      "$ref": "./agent.json#/methods/27"
+    },
+    {
+      "$ref": "./agent.json#/methods/28"
+    },
+    {
+      "$ref": "./agent.json#/methods/29"
+    },
+    {
+      "$ref": "./agent.json#/methods/30"
+    },
+    {
+      "$ref": "./agent.json#/methods/31"
+    },
+    {
+      "$ref": "./agent.json#/methods/32"
+    },
+    {
+      "$ref": "./agent.json#/methods/33"
+    },
+    {
+      "$ref": "./agent.json#/methods/34"
+    },
+    {
       "$ref": "./inbox.json#/methods/0"
     },
     {

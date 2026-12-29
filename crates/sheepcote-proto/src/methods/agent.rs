@@ -1,5 +1,8 @@
 //! `agent` namespace RPC contracts (logical participant registry & selectors).
 
+pub mod exec;
+pub use exec::*;
+
 use crate::methods::machine::MachineSelector;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
