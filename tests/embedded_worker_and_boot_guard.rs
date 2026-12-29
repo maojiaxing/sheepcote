@@ -174,7 +174,7 @@ fn launcher_boot_guard_auto_rolls_back_crashing_manual_update_real_binary() {
     std::fs::copy(&launcher_src, &installed_launcher).unwrap();
 
     let data_home = dir.path().join("xdg-data");
-    let runtime_root = data_home.join("sheepcote");
+    let runtime_root = common::user_launcher_runtime_root(dir.path(), &data_home);
     let v1_dir = runtime_root.join("versions/1.0.0");
     std::fs::create_dir_all(&v1_dir).unwrap();
     let v1_bin = v1_dir.join("sheepcote-runtime");

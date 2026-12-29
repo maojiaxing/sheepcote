@@ -152,7 +152,7 @@ fn launcher_real_binary_validates_install_path_state_json_and_execs_runtime() {
     std::fs::copy(&launcher_src, &installed_launcher).unwrap();
 
     let data_home = dir.path().join("xdg-data");
-    let runtime_root = data_home.join("sheepcote");
+    let runtime_root = common::user_launcher_runtime_root(dir.path(), &data_home);
     std::fs::create_dir_all(&runtime_root).unwrap();
 
     // Missing state.json -> error
@@ -174,6 +174,11 @@ fn launcher_real_binary_validates_install_path_state_json_and_execs_runtime() {
         .output()
         .unwrap();
     assert!(!out_corrupt.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_corrupt.stderr).contains("corrupt state.json"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out_corrupt.stderr)
+    );
 
     // Valid state.json + real Runtime binary -> transparent exec!
     let vdir = runtime_root.join("versions/1.0.0");

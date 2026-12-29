@@ -93,6 +93,26 @@ pub fn launcher_bin() -> std::path::PathBuf {
     candidate
 }
 
+/// Resolves the platform-standard User-mode `runtime_root` that the real `sheepcote`
+/// Launcher expects for a given fake `HOME` and `XDG_DATA_HOME` (Linux uses
+/// `$XDG_DATA_HOME/sheepcote`, macOS uses `$HOME/Library/Application Support/Sheepcote`).
+#[cfg(unix)]
+pub fn user_launcher_runtime_root(
+    home: &std::path::Path,
+    xdg_data_home: &std::path::Path,
+) -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = xdg_data_home;
+        home.join("Library/Application Support/Sheepcote")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = home;
+        xdg_data_home.join("sheepcote")
+    }
+}
+
 /// Connects a `WorkerRuntime` to a `CloudRuntime` as `machine_id = "local"` over a local
 /// framed `InMemoryTransport` using the §4.2 `machine.register_tunnel` handshake (replacing
 /// the removed `CloudRuntime::attach_local_worker`).
