@@ -8,14 +8,19 @@
 
 ## Sheepcote 独立回归
 
-在 Sheepcote 根目录执行，排除 `real_pi_` 用例。先检查 Node，避免子进程用例因缺少 Node 而跳过。
+在 Linux 的 Sheepcote 根目录执行下列命令。需要已缓存的锁定依赖、Node、回环网络、Unix socket、可读的 `/proc` 和能回收孤儿进程的 PID 1。临时目录路径应足够短，避免超出 Unix socket 路径限制。
 
 ```sh
-node --version &&
-cargo test --offline --locked -p sheepcote-proto &&
-cargo test --offline --locked -p sheepcote-runtime --lib --test managed_acp \
-  --test turn_execution_v1 --test agent_harness_acp --test cloud_worker_architecture -- --skip real_pi_
+./tests/exec_linux.sh
 ```
+
+[脚本](../exec_linux.sh)先运行 Node 并检查 ACP 夹具语法，任一步失败即退出。用 `--offline --locked` 跑协议、Runtime 单测和指定集成测试，过滤 `real_pi_`，最后跑 `parity_stage2_stub` 和 `exec_linux`。无需外部仓库、真实 Pi、额外挂载或填满磁盘。
+
+- Unix 上的 [Cloud V01–V08 和故障回归](../../crates/sheepcote-runtime/src/services/router/exec_tests.rs)在 `--lib` 中，不在 `cloud_worker_architecture` 测试二进制中。内存 framed 连接承载 Cloud → Worker，真实 Node 夹具记录 Prompt。测试推进已有租约和窗口，覆盖控制器替换、Worker 已提交而响应丢失、模拟本地凭据接管、重连、过期通道关闭和中继配额归零。不是实机断网或跨设备验收。
+- `parity_stage2_stub` 使用回环 SSH/WSS 和临时凭据：仅正确固定指纹的反向隧道报告 `authenticated_cloud()`；错误指纹连接失败，未固定指纹的连接和直连都不受信任。
+- [exec_linux](../exec_linux.rs) 使用实际 Unix socket、固定指纹的 SSH/WSS 和 Node。洪峰为 64 × 8192 字节，测试用 384 KiB 输出缓存、256 KiB 初始信用和 1 秒停滞阈值。不给信用的读者收到 `slow_consumer`；补充信用的读者读完截断后的连续后缀。客户端断开时保持隧道在线，等待中继对数和预留字节都降至零。
+- Worker 子进程是测试二进制中的 `WorkerRuntime`，不是 Supervisor 或正式 CLI。崩溃用例在收到输入确认后 SIGKILL，等原进程组消失后同库重启。短跑另用两次进程生命周期，每次 12 轮重新连接、接管、交替取消和正常完成，逐轮核对 Prompt 数和进程组退出。跳过前两轮预热后，FD 与 RSS 相对首个样本最多允许增加 3 个和 32 MiB。用 `cargo test --offline --locked -p sheepcote --test exec_linux repeated_reconnect -- --nocapture` 查看采样。这是泄漏回归阈值，不是长期内存上限。
+- Windows 原生验证另运行 `cargo test --offline --locked -p sheepcote-runtime --lib windows_job_retains_child_and_grandchild_after_launcher_exit`。该测试要求启动器先退出、子孙进程仍在同一 Job，终止后活动数归零。未在 Windows 运行不算通过，受管执行仍禁用。
 
 ## Worker → 本机 Pi ACP（可选独立探针，需在 Pi 之外运行）
 
@@ -55,9 +60,9 @@ python3 -B tests/sc6/pi_local.py ../pi-tachikoma
 
 ## SC6.4 崩溃后核对
 
-每次启动（包括协议回退）先持久登记未完成的尝试，启动后在首个 ACP 请求前补记 Linux boot ID、PID 命名空间和进程组。重启先恢复占用、撤销审批，不重发 Prompt。当前控制者用**新操作 ID** 对原 `target_start_id` 发 `agent.exec.cancel` 可触发一次核对；同 ID 只重放原收据。用 `get_operation` / `inspect_session` 或 `watch` 核对释放，不把 Cancel 回包当成退出。
+每次启动（包括协议回退）先持久登记未完成的尝试，启动后在首个 ACP 请求前补记 Linux boot ID、PID 命名空间和进程组。重启时撤销未决审批，不重发 Prompt。能证明尚未跨过创建进程边界的 Start 可直接结算；否则 Linux 在恢复占用前主动核对全部登记，无法证明已退出才保留占用。此后当前控制者用**新操作 ID** 对原 `target_start_id` 发 `agent.exec.cancel` 可触发一次核对；同 ID 只重放原收据。用 `get_operation` / `inspect_session` 或 `watch` 核对释放，不把 Cancel 回包当成退出。
 
-只有重启恢复的占用且所有登记完整、同一次系统启动和 PID 命名空间、每个 `killpg(pgid, 0)` 都返回 `ESRCH` 时，才在同一事务中按原占用条件释放，提交后归还工作区和并发槽。不向旧进程发终止信号。已有终态原样保留，否则记为 `interrupted`；效果未知仍拒绝 `ack`，需人工核对，不自动继续。旧库无证据、半登记、组仍存在或被复用、权限不足、跨系统启动、非 Linux、提交失败均不能据此放行。仅适用于可信启动器把所有本地写进程留在同组的契约，不覆盖自行脱组的后代或外部副作用。
+对于已进入启动流程的占用，只有登记非空且全部完整、同一次系统启动和 PID 命名空间、每个 `killpg(pgid, 0)` 都返回 `ESRCH` 时，才在同一事务中按原占用条件释放，提交后归还工作区和并发槽。不向旧进程发终止信号。已有终态原样保留，否则记为 `interrupted`；效果未知仍拒绝 `ack`，需人工核对，不自动继续。旧库无证据、半登记、组仍存在或被复用、权限不足、跨系统启动、非 Linux、提交失败均不能据此放行。仅适用于可信启动器把所有本地写进程留在同组的契约，不覆盖自行脱组的后代或外部副作用。
 
 ## 故障矩阵
 

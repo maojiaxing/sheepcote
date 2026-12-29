@@ -312,6 +312,19 @@ impl HarnessManager {
         output
     }
 
+    pub(crate) fn active_turn_count(&self) -> u32 {
+        let legacy = self.active_turn_ids().len();
+        let managed = self
+            .inner
+            .exec_outputs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|output| output.completed_at.is_none())
+            .count();
+        (legacy + managed) as u32
+    }
+
     pub(crate) fn execution_output(
         &self,
         turn: &str,

@@ -2,6 +2,8 @@
 //! The same store lock serializes lease validation, handoff and operation commits.
 pub(super) mod receipts;
 use crate::harness::manager::{HarnessManager, Prepared};
+#[cfg(all(test, feature = "cloud", unix))]
+pub(crate) use receipts::tests::projection;
 pub(crate) use receipts::Execution;
 
 use super::{new_exec_id, LocalSessionStore, LocalSessionStoreInner};
@@ -16,7 +18,7 @@ use sheepcote_proto::methods::*;
 use sheepcote_proto::rpc::{
     strip_meta, ExecErrorDetails, ExecErrorReason as Reason, ExecOutcome, RpcError, RpcRequest,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub(crate) const LEASE_MS: u64 = 30_000;
@@ -114,11 +116,32 @@ pub(crate) fn control_channel(ctx: &CallContext) -> bool {
     ctx.is_framed && ctx.conn_id != 0
 }
 
+pub(crate) fn owner<'a>(ctx: &'a CallContext, config: &'a WorkerConfig) -> Option<&'a str> {
+    let principal = &ctx.principal;
+    if let Some(owner) = config.exec_local_owner_user_id.as_deref() {
+        if ctx.transport_kind == sheepcote_core::ports::TransportKind::Local
+            && principal.is_admin()
+            && principal.id == "local-admin"
+        {
+            return (ctx.peer_uid.is_some() || ctx.peer_pid.is_some_and(|pid| pid > 0))
+                .then_some(owner);
+        }
+    }
+    principal.owner_user_id.as_deref()
+}
+
 pub(crate) fn authorized(ctx: &CallContext, method: &str) -> bool {
     let p = &ctx.principal;
     p.is_admin()
         || (p.roles.iter().any(|role| role == "member")
             && crate::security::pattern_list_matches(&p.allowed_methods, method))
+}
+
+fn profile_filter(ctx: &CallContext) -> Option<&[String]> {
+    ctx.principal
+        .allowed_agent_profiles
+        .as_deref()
+        .filter(|ids| !ctx.principal.is_admin() && !ids.iter().any(|id| id == "*"))
 }
 
 pub(crate) fn control_allowed(ctx: &CallContext) -> bool {
@@ -152,17 +175,33 @@ pub(crate) fn replay_allowed(ctx: &CallContext, framed: bool) -> bool {
 }
 
 impl LocalSessionStore {
-    pub(crate) fn revoke_changed_domains(
-        &self,
-        old: &BTreeMap<String, String>,
-        new: &BTreeMap<String, String>,
-    ) {
+    pub(crate) fn revoke_changed_domains(&self, old: &WorkerConfig, new: &WorkerConfig) {
         self.inner
             .lock()
             .unwrap()
             .control
             .leases
-            .retain(|id, _| old.get(id.as_str()) == new.get(id.as_str()));
+            .retain(|id, lease| {
+                old.exec_domain_owners.get(id.as_str()) == new.exec_domain_owners.get(id.as_str())
+                    && (lease.principal != "local-admin"
+                        || old.exec_local_owner_user_id == new.exec_local_owner_user_id)
+            });
+    }
+
+    #[cfg(all(test, unix, feature = "cloud"))]
+    pub(crate) fn elapse_exec_time(&self, elapsed: Duration) {
+        // Age only existing grants; brand-new renewals still receive the full interval.
+        let mut inner = self.inner.lock().unwrap();
+        for lease in inner.control.leases.values_mut() {
+            lease.expires -= elapsed;
+            lease.expiry.send_replace(lease.expires);
+            for window in lease.windows.values_mut() {
+                window.expires -= elapsed;
+            }
+            if let Some(snapshot) = lease.snapshot.as_mut() {
+                snapshot.expires -= elapsed;
+            }
+        }
     }
 
     pub(crate) fn sweep_exec_leases(&self, now: Instant) {
@@ -176,8 +215,13 @@ impl LocalSessionStore {
             else {
                 return;
             };
+            tracing::debug!(
+                exec_active_leases = control.leases.len(),
+                exec_unreleased = control.active.len(),
+                "execution store snapshot"
+            );
             if let Err(error) = receipts::sweep(db, control, now) {
-                tracing::warn!(%error,"could not compact acknowledged execution receipts");
+                tracing::warn!(exec_sweep_failures = 1, %error,"could not compact acknowledged execution receipts");
             }
         }
     }
@@ -208,10 +252,7 @@ impl LocalSessionStore {
             let acquire = method == "agent.exec.control_acquire";
             let target = if acquire { &params } else { &params["scope"] };
             let domain: ExecId = parse(&target["domain_id"])?;
-            let owner = ctx
-                .principal
-                .owner_user_id
-                .as_deref()
+            let owner = owner(ctx, worker.config)
                 .filter(|id| owners.get(domain.as_str()).map(String::as_str) == Some(*id))
                 .ok_or_else(|| fail(Reason::AccessDenied))?;
             if target["machine_id"] != machine {
@@ -272,11 +313,25 @@ impl LocalSessionStore {
                 }
                 if method == "agent.exec.list_unsettled" {
                     let query: ExecListUnsettledParams = parse(&params)?;
-                    return receipts::list(db, key, lease, &control.active, query.page_token);
+                    return receipts::list(
+                        db,
+                        key,
+                        lease,
+                        &control.active,
+                        query.page_token,
+                        profile_filter(ctx),
+                    );
                 }
                 if method == "agent.exec.get_operation" {
                     let query: ExecGetOperationParams = parse(&params)?;
-                    let mut receipt = receipts::get(db, key, &query.operation_id, lease, now)?;
+                    let mut receipt = receipts::get(
+                        db,
+                        key,
+                        &query.operation_id,
+                        lease,
+                        now,
+                        profile_filter(ctx),
+                    )?;
                     if let ExecGetOperationResult::Accepted {
                         execution: Some(state),
                         ..
@@ -350,6 +405,7 @@ impl LocalSessionStore {
                     &params,
                     action,
                     window,
+                    profile_filter(ctx),
                     control,
                     |p, turn, native_session_id| {
                         let Some(harness) = worker.harness else {

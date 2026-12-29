@@ -29,11 +29,34 @@ const CLAIMS: TableDefinition<&str, (&str, &str, &str)> =
 const CURSORS: TableDefinition<(&str, &str), u64> = TableDefinition::new("exec_cursors");
 const EVENTS: TableDefinition<(&str, &str, u64), &[u8]> = TableDefinition::new("exec_events");
 
+// Missing evidence in a legacy receipt is not proof that the operation was domain-wide.
+#[derive(Clone, Default, Serialize, Deserialize)]
+enum Visibility {
+    #[default]
+    Legacy,
+    Domain,
+    Profile(String),
+}
+
+impl Visibility {
+    fn authorize(&self, profiles: Option<&[String]>) -> Result<()> {
+        match (self, profiles) {
+            (_, None) | (Self::Domain, _) => Ok(()),
+            (Self::Profile(id), Some(ids)) if crate::security::pattern_list_matches(ids, id) => {
+                Ok(())
+            }
+            _ => Err(fail(Reason::AccessDenied)),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record {
     window: ExecId,
     digest: String,
     acknowledged: bool,
+    #[serde(default)]
+    visibility: Visibility,
     receipt: Receipt,
     #[serde(skip_serializing_if = "Option::is_none")]
     prevention_reason: Option<ExecCancelReason>,
@@ -56,6 +79,13 @@ impl Record {
         let mut record: Self = serde_json::from_slice(bytes)?;
         if let Receipt::Prevented { value, .. } = &mut record.receipt {
             value.reason = value.reason.or(record.prevention_reason.take());
+        }
+        if let Receipt::Committed {
+            value: ExecCommittedValue::SessionOpen(open),
+            ..
+        } = &record.receipt
+        {
+            record.visibility = Visibility::Profile(open.effective_profile_id.clone());
         }
         Ok(record)
     }
@@ -102,9 +132,11 @@ pub(super) fn get(
     id: &ExecId,
     lease: &Lease,
     now: Instant,
+    profiles: Option<&[String]>,
 ) -> Result<Receipt> {
     let tx = db.begin_write()?;
     let record = load(&tx, key, id)?.ok_or_else(|| fail(Reason::NotFound))?;
+    record.visibility.authorize(profiles)?;
     if retire(&tx, (key.0, key.1, id.as_str()), &record, Some(lease), now)? {
         tx.commit()?;
         return Err(fail(Reason::ReceiptRetired));
@@ -196,6 +228,7 @@ pub(super) fn list(
     lease: &mut Lease,
     active: &Runs,
     token: Option<String>,
+    profiles: Option<&[String]>,
 ) -> Result<Value> {
     const PAGE_SIZE: usize = 64;
     let (tx, next_id, expires, sequences) = if let Some(token) = token {
@@ -232,6 +265,7 @@ pub(super) fn list(
         if record.acknowledged {
             continue;
         }
+        record.visibility.authorize(profiles)?;
         if items.len() == PAGE_SIZE {
             let token = new_exec_id();
             next_page_token = Some(token.as_str().to_owned());
@@ -297,6 +331,40 @@ pub(super) enum Action {
 }
 
 impl Action {
+    fn visibility(
+        &self,
+        tx: &WriteTransaction,
+        key: Domain,
+        profiles: Option<&[String]>,
+    ) -> Result<Visibility> {
+        let binding = match self {
+            Self::Open { params, .. } => return Ok(Visibility::Profile(params.profile_id.clone())),
+            Self::Start(p) => Some(&p.binding),
+            Self::Close(p) => Some(&p.binding),
+            Self::Cancel(p) => p.binding.as_ref(),
+            _ => None,
+        };
+        let mut visibility = Visibility::Domain;
+        if let Some(binding) = binding {
+            if let Some(s) = Session::find(tx, key, binding)? {
+                visibility = Visibility::Profile(s.info.effective_profile_id);
+            }
+        }
+        let target = match self {
+            Self::Cancel(p) => Some(&p.target_start_id),
+            Self::Permission(p) => Some(&p.start_id),
+            Self::Ack(p) => Some(&p.target_operation_id),
+            _ => None,
+        };
+        if let Some(id) = target {
+            if let Some(record) = load_record(tx, key, id)? {
+                visibility.authorize(profiles)?;
+                return Ok(record.visibility);
+            }
+        }
+        Ok(visibility)
+    }
+
     pub(super) fn parse(method: &str, params: &Value) -> Option<Self> {
         match method {
             "agent.exec.start" => ExecStartParams::deserialize(params).map(Self::Start),
@@ -345,6 +413,7 @@ pub(super) fn write(
     params: &Value,
     action: Option<Action>,
     window: ExecId,
+    profiles: Option<&[String]>,
     control: &mut super::Control,
     admit: impl FnOnce(&ExecStartParams, &ExecId, Option<String>) -> Result<Option<WriteScope>, Reason>,
 ) -> Result<Value> {
@@ -356,7 +425,12 @@ pub(super) fn write(
     };
     let tx = db.begin_write()?;
     if let Some(record) = load(&tx, key, &id)? {
+        record.visibility.authorize(profiles)?;
         if matches!(record.receipt, Receipt::Prevented { .. }) && method == "agent.exec.start" {
+            // An unbound Cancel can precede a Start for a restricted binding.
+            if let Some(action) = &action {
+                action.visibility(&tx, key, profiles)?.authorize(profiles)?;
+            }
             return Err(ExecErrorDetails {
                 reason: Reason::StartPrevented,
                 outcome: ExecOutcome::NotStarted,
@@ -371,6 +445,11 @@ pub(super) fn write(
         }
         return replay(&record.receipt);
     }
+    let visibility = match &action {
+        Some(a) => a.visibility(&tx, key, profiles)?,
+        None => Visibility::Domain,
+    };
+    visibility.authorize(profiles)?;
     let operation_id = id.clone();
     let start_generation = match &action {
         Some(Action::Start(p)) => Some(p.scope.control_generation.clone()),
@@ -381,7 +460,7 @@ pub(super) fn write(
     let active = &mut control.active;
     let decision = match action {
         Some(Action::Start(p)) => start(&tx, key, p, admit)?,
-        Some(Action::Cancel(p)) => cancel(&tx, key, active, p, &mut released)?,
+        Some(Action::Cancel(p)) => cancel(&tx, key, active, p, &mut released, visibility.clone())?,
         Some(Action::Ack(p)) => ack(&tx, key, p)?,
         Some(Action::Open { prepared, params }) => {
             match *prepared.ok_or_else(|| fail(Reason::InvalidSpec))? {
@@ -421,6 +500,7 @@ pub(super) fn write(
     let record = Record {
         window,
         digest: hash,
+        visibility,
         acknowledged: method == "agent.exec.ack",
         before_spawn: matches!(receipt, Receipt::Accepted { .. }),
         receipt,
@@ -508,12 +588,23 @@ fn start(
     }))
 }
 
+fn release_orphan(tx: &WriteTransaction, key: Domain, state: &mut ExecExecution) -> Result<()> {
+    state.phase = ExecPhase::Finished;
+    if state.stop_reason.is_none() {
+        state.stop_reason = Some(ExecStopReason::Interrupted);
+        publish(tx, key, state, None)?;
+    }
+    state.released = true;
+    publish(tx, key, state, None)
+}
+
 fn cancel(
     tx: &WriteTransaction,
     key: Domain,
     active: &Runs,
     p: ExecCancelParams,
     released: &mut Option<ExecId>,
+    visibility: Visibility,
 ) -> Result<Decision> {
     use ExecCancelDisposition as Disposition;
     let target = &p.target_start_id;
@@ -554,13 +645,7 @@ fn cancel(
                     && !state.released
                     && live.is_some_and(|run| run.orphan_exited(&record.groups))
                 {
-                    state.phase = ExecPhase::Finished;
-                    if !finished {
-                        state.stop_reason = Some(ExecStopReason::Interrupted);
-                        publish(tx, key, state, live)?;
-                    }
-                    state.released = true;
-                    publish(tx, key, state, live)?;
+                    release_orphan(tx, key, state)?;
                     *released = Some(target.clone());
                 } else if request {
                     publish(tx, key, state, live)?;
@@ -586,6 +671,7 @@ fn cancel(
         let marker = Record {
             window: p.window_id,
             digest: String::new(),
+            visibility,
             acknowledged: false,
             receipt: Receipt::Prevented {
                 operation_id: target.clone(),
@@ -758,20 +844,51 @@ pub(crate) fn recover(tx: &WriteTransaction) -> Result<()> {
             ExecId::try_from(id.to_owned()).map_err(anyhow::Error::msg)?,
         ));
     }
+    let space = execution::PidSpace::current();
     for (owner, domain, id) in claims {
         let key = (owner.as_str(), domain.as_str());
-        let record = load(tx, key, &id)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
-        if record.before_spawn
+        let mut record = load(tx, key, &id)?.ok_or_else(|| fail(Reason::ExecutionUnknown))?;
+        let Receipt::Accepted {
+            execution: Some(state),
+            ..
+        } = &mut record.receipt
+        else {
+            return Err(fail(Reason::ExecutionUnknown));
+        };
+        if state.start_id != id || state.released {
+            return Err(fail(Reason::BindingConflict));
+        }
+        let backfill = matches!(record.visibility, Visibility::Legacy);
+        if backfill {
+            if let Some(s) = Session::find(tx, key, &state.binding)? {
+                record.visibility = Visibility::Profile(s.info.effective_profile_id);
+            }
+        }
+        let unspawned = record.before_spawn
             && record.groups.is_empty()
             && record.pending.is_empty()
-            && matches!(record.receipt,Receipt::Accepted {execution: Some(s), ..} if s.phase == ExecPhase::Preparing && s.effects == ExecEffects::None && !s.released && s.stop_reason.is_none())
+            && state.phase == ExecPhase::Preparing
+            && state.effects == ExecEffects::None
+            && state.stop_reason.is_none();
+        if unspawned
+            || space
+                .as_ref()
+                .is_some_and(|s| s.groups_exited(&record.groups))
         {
-            transition(tx, key, &id, None, None, |s| {
-                s.phase = ExecPhase::Finished;
-                s.stop_reason = Some(ExecStopReason::Interrupted);
-            })?;
-            transition(tx, key, &id, None, None, |s| s.released = true)?;
+            execution::revoke(tx, key, &mut record.pending)?;
+            // Process exit proves release, not whether an in-flight external call took effect.
+            if matches!(
+                state.phase,
+                ExecPhase::Invoking | ExecPhase::Running | ExecPhase::WaitingPermission
+            ) {
+                state.effects = ExecEffects::Unknown;
+            }
+            release_orphan(tx, key, state)?;
+            save(tx, key, &id, &record)?;
             continue;
+        }
+        if backfill {
+            save(tx, key, &id, &record)?;
         }
         transition(tx, key, &id, None, None, |state| {
             if !matches!(
@@ -787,4 +904,4 @@ pub(crate) fn recover(tx: &WriteTransaction) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

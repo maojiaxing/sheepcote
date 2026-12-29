@@ -88,18 +88,36 @@ pub(super) fn batch(
     tx: redb::ReadTransaction,
     key: Domain,
     after: u64,
+    profiles: Option<&[String]>,
 ) -> Result<Option<Vec<ExecControlPayload>>> {
     let last = tx.open_table(CURSORS)?.get(key)?.map_or(0, |v| v.value());
     if after > last || last - after > HISTORY {
         return Ok(None);
     }
     let events = tx.open_table(EVENTS)?;
+    let records = profiles.map(|_| tx.open_table(OPERATIONS)).transpose()?;
     let mut result = Vec::new();
     for cursor in (after..last).take(BATCH) {
         let Some(bytes) = events.get((key.0, key.1, cursor + 1))? else {
             return Ok(None);
         };
-        result.push(serde_json::from_slice(bytes.value())?);
+        let payload = serde_json::from_slice(bytes.value())?;
+        if let Some(records) = &records {
+            // A domain cursor must stay contiguous: never silently skip a forbidden event.
+            let start = match &payload {
+                ExecControlPayload::PermissionChanged(p) => &p.start_id,
+                ExecControlPayload::ExecutionChanged(s)
+                | ExecControlPayload::ExecutionReleased(s)
+                | ExecControlPayload::TurnFinished(s) => &s.start_id,
+            };
+            let Some(record) = records.get((key.0, key.1, start.as_str()))? else {
+                return Ok(None);
+            };
+            Record::decode(record.value())?
+                .visibility
+                .authorize(profiles)?;
+        }
+        result.push(payload);
     }
     Ok(Some(result))
 }
@@ -116,8 +134,14 @@ pub(in crate::local_sessions::exec) fn watch(
     let worker_store_id = query.scope.worker_store_id;
     let owner = lease.owner.clone();
     let mut changes = lease.changes.subscribe();
-    let mut events = batch(db.begin_read()?, (&owner, domain_id.as_str()), cursor)?
-        .ok_or_else(|| fail(Reason::CursorGap))?;
+    let profiles = crate::local_sessions::exec::profile_filter(worker.ctx).map(<[_]>::to_vec);
+    let mut events = batch(
+        db.begin_read()?,
+        (&owner, domain_id.as_str()),
+        cursor,
+        profiles.as_deref(),
+    )?
+    .ok_or_else(|| fail(Reason::CursorGap))?;
     let store = store.downgrade();
     let channel = Stream::open(worker, lease, move |stream| async move {
         loop {
@@ -141,6 +165,7 @@ pub(in crate::local_sessions::exec) fn watch(
             }
             let store = store.clone();
             let key = (owner.clone(), domain_id.clone());
+            let allowed = profiles.clone();
             events = tokio::task::spawn_blocking(move || -> Result<_> {
                 let store = store
                     .upgrade()
@@ -153,11 +178,19 @@ pub(in crate::local_sessions::exec) fn watch(
                     .as_ref()
                     .ok_or_else(|| fail(Reason::StorageUnavailable))?
                     .begin_read()?;
-                batch(tx, (&key.0, key.1.as_str()), cursor)
+                batch(tx, (&key.0, key.1.as_str()), cursor, allowed.as_deref())
             })
             .await
             .map_err(|_| STORAGE)?
-            .map_err(|_| STORAGE)?
+            .map_err(|e| {
+                if e.downcast_ref::<sheepcote_proto::RpcError>()
+                    .is_some_and(|err| err.kind() == ErrorKind::Forbidden)
+                {
+                    (ErrorKind::Forbidden, "access_denied")
+                } else {
+                    STORAGE
+                }
+            })?
             .ok_or(GAP)?;
         }
     })?;
@@ -194,6 +227,9 @@ pub(in crate::local_sessions::exec) fn output_attach(
     let key = (lease.owner.as_str(), query.scope.domain_id.as_str());
     let record =
         load(&db.begin_write()?, key, &query.start_id)?.ok_or_else(|| fail(Reason::NotFound))?;
+    record
+        .visibility
+        .authorize(crate::local_sessions::exec::profile_filter(worker.ctx))?;
     let Receipt::Accepted {
         execution: Some(state),
         ..

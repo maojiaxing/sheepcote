@@ -1218,6 +1218,10 @@ async fn concurrent_cancel_and_approval_resolve_once() {
         return;
     };
     let reply = f.request_write(f.request("start_a")).await;
+    let status = || f.client.call_rpc("system.status", json!({}));
+    let before = status().await.unwrap().result.unwrap();
+    assert_eq!(before["active_agent_turns"], 1);
+    assert_eq!(before["pending_approvals"], 1);
     let (answer, cancel) = tokio::join!(
         f.call("permission_reply", reply.clone()),
         f.ok("cancel", f.request("cancel_a")),
@@ -1240,6 +1244,10 @@ async fn concurrent_cancel_and_approval_resolve_once() {
         }
     };
     assert_eq!(settled["stop_reason"], "cancelled");
+    assert_eq!(
+        status().await.unwrap().result.unwrap()["pending_approvals"],
+        0
+    );
     assert_eq!(f.inspect().await["pending_permissions"], json!([]));
     let writes = f.dir.path().join("writes");
     if answer["result"]["value"]["disposition"] == "allowed" {

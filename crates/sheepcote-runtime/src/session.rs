@@ -105,6 +105,7 @@ struct SessionInner {
     conn_id: u64,
     principal: PrincipalRecord,
     transport_kind: TransportKind,
+    #[cfg(feature = "worker")]
     authenticated_cloud: bool,
     peer_cred: Option<LocalPeerCred>,
     scheduler: OutboundScheduler,
@@ -638,6 +639,7 @@ pub fn spawn_framed_session(
 ) -> SessionHandle {
     let conn_id = next_conn_id();
     let transport_kind = transport.kind();
+    #[cfg(feature = "worker")]
     let authenticated_cloud = cfg.is_initiator && transport.authenticated_cloud();
     let peer_cred = transport.peer_credentials();
     let mut initial_features = transport.initial_features();
@@ -651,6 +653,7 @@ pub fn spawn_framed_session(
             conn_id,
             principal: principal.clone(),
             transport_kind,
+            #[cfg(feature = "worker")]
             authenticated_cloud,
             peer_cred,
             scheduler: OutboundScheduler::new(),
@@ -858,6 +861,7 @@ mod tests {
                     allowed_agent_profiles: None,
                 },
                 transport_kind: TransportKind::Local,
+                #[cfg(feature = "worker")]
                 authenticated_cloud: false,
                 peer_cred: None,
                 scheduler: OutboundScheduler::new(),

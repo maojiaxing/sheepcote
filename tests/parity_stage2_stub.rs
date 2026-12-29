@@ -353,6 +353,36 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
     let ssh_url = format!("ssh://{ssh_addr}");
     let https_url = format!("https://{https_addr}");
 
+    // A valid client credential alone does not authenticate the upstream Cloud.
+    assert!(connect_ssh_tunnel_with_key(
+        &ssh_url,
+        "node",
+        client_ssh_key.clone(),
+        Some(&client_ssh_fp),
+    )
+    .await
+    .is_err());
+    assert!(connect_ws_tunnel(
+        &https_url,
+        "worker-ws",
+        bearer_token,
+        Some(&"00".repeat(32)),
+    )
+    .await
+    .is_err());
+    assert!(
+        !connect_ssh_tunnel_with_key(&ssh_url, "node", client_ssh_key.clone(), None)
+            .await
+            .unwrap()
+            .authenticated_cloud()
+    );
+    assert!(
+        !connect_ws_tunnel(&https_url, "worker-ws", bearer_token, None)
+            .await
+            .unwrap()
+            .authenticated_cloud()
+    );
+
     // ---- Connect Worker 1 via SSH Reverse Tunnel (`SshReverseTunnel`) ----
     let w_ssh_transport = connect_ssh_tunnel_with_key(
         &ssh_url,
@@ -362,6 +392,7 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
     )
     .await
     .expect("worker ssh reverse tunnel");
+    assert!(w_ssh_transport.authenticated_cloud());
     let w_ssh_sess = spawn_framed_session(
         admin.clone(),
         w_ssh_transport,
@@ -396,6 +427,7 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
     )
     .await
     .expect("worker ws reverse tunnel");
+    assert!(w_ws_transport.authenticated_cloud());
     let w_ws_sess = spawn_framed_session(
         admin.clone(),
         w_ws_transport,
@@ -441,6 +473,7 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
     )
     .await
     .expect("spawn_via_pipe with stdio_bridge");
+    assert!(!via_transport.authenticated_cloud());
     let via_sess = spawn_framed_session(
         admin.clone(),
         via_transport,
@@ -498,6 +531,7 @@ async fn parity_stage2_all_transports_and_multi_hop_relay() {
 
     let workers = ["worker-ssh", "worker-ws", "worker-via"];
     for (mode_name, transport) in client_modes {
+        assert!(!transport.authenticated_cloud(), "{mode_name}");
         let client = spawn_framed_session(
             admin.clone(),
             transport,
@@ -597,6 +631,7 @@ fn find_or_build_stdio_bridge() -> std::path::PathBuf {
         .args([
             "build",
             "--offline",
+            "--locked",
             "--package",
             "sheepcote-transport",
             "--example",

@@ -24,12 +24,14 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
-/// Unix sets the group before exec. Windows attaches the Job *after* spawn, so
-/// a launcher may already have started children outside it. Gate managed starts on this.
+#[cfg(windows)]
+mod windows;
+
+/// Keep Windows managed admission off until native process-tree tests pass.
 pub(crate) const MANAGED_TREE_SUPPORTED: bool = cfg!(unix);
 
 const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const EXIT_POLL: Duration = Duration::from_millis(10);
 
 /// Bounded stderr diagnostic ring buffer capacity (32 KiB).
@@ -115,30 +117,11 @@ pub struct AcpConn {
     closed: Arc<AtomicBool>,
     child_pid: Option<u32>,
     #[cfg(windows)]
-    job_handle: Option<WindowsJobGuard>,
+    job_handle: Arc<windows::Job>,
     child: Arc<Mutex<Option<Child>>>,
     termination: OnceLock<Shared<oneshot::Receiver<bool>>>,
     pub(super) execution: OnceLock<Execution>,
     pub(super) legacy_claim: OnceLock<WorkspaceClaim>,
-}
-
-#[cfg(windows)]
-struct WindowsJobGuard(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-unsafe impl Send for WindowsJobGuard {}
-#[cfg(windows)]
-unsafe impl Sync for WindowsJobGuard {}
-
-#[cfg(windows)]
-impl Drop for WindowsJobGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
 }
 
 impl AcpConn {
@@ -158,29 +141,20 @@ impl AcpConn {
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
 
         #[cfg(unix)]
         {
             cmd.process_group(0);
         }
 
+        let unavailable =
+            |e| HarnessError::Unavailable(format!("failed to spawn ACP process `{program}`: {e}"));
+        #[cfg(not(windows))]
+        let mut child = cmd.kill_on_drop(true).spawn().map_err(unavailable)?;
         #[cfg(windows)]
-        {
-            // Prevent GUI hosts (e.g. embedded in ewe) from flashing a cmd console window.
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd.spawn().map_err(|e| {
-            HarnessError::Unavailable(format!("failed to spawn ACP process `{program}`: {e}"))
-        })?;
-
+        let (mut child, job) = windows::Job::spawn(&mut cmd).map_err(unavailable)?;
         let child_pid = child.id();
-
-        #[cfg(windows)]
-        let job_handle = attach_windows_kill_on_close_job(&child);
 
         let mut stdin = child
             .stdin
@@ -366,7 +340,7 @@ impl AcpConn {
             closed,
             child_pid,
             #[cfg(windows)]
-            job_handle,
+            job_handle: Arc::new(job),
             child: Arc::new(Mutex::new(Some(child))),
             termination: OnceLock::new(),
             execution: OnceLock::new(),
@@ -481,11 +455,18 @@ impl AcpConn {
             self.force_kill_process_group_sync();
 
             let child = Arc::clone(&self.child);
+            #[cfg(windows)]
+            let job = Arc::clone(&self.job_handle);
             let claim = self.legacy_claim.get().cloned();
             let (tx, rx) = oneshot::channel();
             tokio::spawn(async move {
-                let exited = terminate_child(child).await;
-                if !exited && MANAGED_TREE_SUPPORTED {
+                let exited = terminate_child(
+                    child,
+                    #[cfg(windows)]
+                    job,
+                )
+                .await;
+                if !exited {
                     if let Some(claim) = claim {
                         claim.quarantine();
                     }
@@ -503,9 +484,7 @@ impl AcpConn {
         #[cfg(unix)]
         let _ = signal_group(&self.child, Signal::SIGKILL);
         #[cfg(windows)]
-        if let Some(job) = &self.job_handle {
-            unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job.0, 1) };
-        }
+        self.job_handle.terminate();
         #[cfg(not(unix))]
         if let Some(child) = self.child.lock().unwrap().as_mut() {
             let _ = child.start_kill();
@@ -542,7 +521,10 @@ fn signal_group(slot: &Mutex<Option<Child>>, signal: Signal) -> Option<Pid> {
     Some(pgid)
 }
 
-async fn terminate_child(slot: Arc<Mutex<Option<Child>>>) -> bool {
+async fn terminate_child(
+    slot: Arc<Mutex<Option<Child>>>,
+    #[cfg(windows)] job: Arc<windows::Job>,
+) -> bool {
     #[cfg(unix)]
     let group = {
         if let Some(pgid) = signal_group(&slot, Signal::SIGTERM) {
@@ -561,8 +543,16 @@ async fn terminate_child(slot: Arc<Mutex<Option<Child>>>) -> bool {
         return false;
     };
     tokio::time::timeout(EXIT_TIMEOUT, async {
-        if child.wait().await.is_err() || !MANAGED_TREE_SUPPORTED {
+        if child.wait().await.is_err() {
             return false;
+        }
+        #[cfg(windows)]
+        loop {
+            match job.active_processes() {
+                Ok(0) => return true,
+                Ok(_) => tokio::time::sleep(EXIT_POLL).await,
+                Err(_) => return false,
+            }
         }
         #[cfg(unix)]
         if let Some(pgid) = group {
@@ -574,44 +564,11 @@ async fn terminate_child(slot: Arc<Mutex<Option<Child>>>) -> bool {
                 }
             }
         }
+        #[cfg(not(windows))]
         false
     })
     .await
     .unwrap_or(false)
-}
-
-#[cfg(windows)]
-fn attach_windows_kill_on_close_job(child: &Child) -> Option<WindowsJobGuard> {
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-    let raw_handle = child.raw_handle()?;
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() {
-            return None;
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const _,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        );
-        if ok == 0 {
-            windows_sys::Win32::Foundation::CloseHandle(job);
-            return None;
-        }
-        let assigned = AssignProcessToJobObject(job, raw_handle as _);
-        if assigned == 0 {
-            windows_sys::Win32::Foundation::CloseHandle(job);
-            return None;
-        }
-        Some(WindowsJobGuard(job))
-    }
 }
 
 #[cfg(all(test, unix))]
@@ -691,15 +648,57 @@ mod tests {
 
 #[cfg(all(test, windows))]
 #[tokio::test]
-async fn post_spawn_job_cannot_prove_tree_exit() {
+async fn windows_job_retains_child_and_grandchild_after_launcher_exit() {
+    const DEPTH: &str = "SHEEPCOTE_JOB_TEST_DEPTH";
+    const TEST: &str = "windows_job_retains_child_and_grandchild_after_launcher_exit";
+    let exe = std::env::current_exe().unwrap();
+    // Reuse the test executable as the launcher, child and grandchild; no shell or Node needed.
+    if let Ok(depth) = std::env::var(DEPTH) {
+        if depth != "2" {
+            let _child = std::process::Command::new(exe)
+                .arg(TEST)
+                .env(DEPTH, if depth == "0" { "1" } else { "2" })
+                .spawn()
+                .unwrap();
+        }
+        if depth != "0" {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        return;
+    }
     let conn = AcpConn::spawn(
-        &std::env::var("COMSPEC").unwrap(),
-        &["/d".into(), "/c".into(), "exit".into()],
+        exe.to_str().unwrap(),
+        &[TEST.into()],
         Path::new("."),
-        &BTreeMap::new(),
+        &BTreeMap::from([
+            (DEPTH.into(), "0".into()),
+            ("SystemRoot".into(), std::env::var("SystemRoot").unwrap()),
+        ]),
         vec![],
     )
     .unwrap();
-    assert!(!conn.terminate_and_wait().await);
-    assert!(!conn.terminate_and_wait().await);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let exited = conn
+                .child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap();
+            if let Some(status) = exited {
+                assert!(status.success());
+                if conn.job_handle.active_processes().unwrap() == 2 {
+                    break;
+                }
+            }
+            tokio::time::sleep(EXIT_POLL).await;
+        }
+    })
+    .await
+    .unwrap();
+    let results = tokio::join!(conn.terminate_and_wait(), conn.terminate_and_wait());
+    assert_eq!(results, (true, true));
+    assert_eq!(conn.job_handle.active_processes().unwrap(), 0);
 }

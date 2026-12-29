@@ -102,6 +102,10 @@ state_dir = "./state/sheepcote/worker"
 # Remote control requires a trusted upstream (pin the SSH host key or WSS certificate).
 # Removing a binding revokes its lease. This does not enable ACP execution.
 # exec_domain_owners = { "b57e8729-4ca5-4c30-a5ca-757b2d4cc14b" = "default" }
+# [RELOADABLE] Optional: map the OS-gated IPC admin to one owner from the table
+# above for Cloud/local handoff. Requires verified peer credentials. Only use
+# on a machine where that OS account is trusted for this owner.
+# exec_local_owner_user_id = "default"
 
 # [RELOADABLE] Hard local sandbox filesystem roots (enforced even against a compromised Cloud)
 machine_allowed_roots = ["/tmp/sheepcote-work"]

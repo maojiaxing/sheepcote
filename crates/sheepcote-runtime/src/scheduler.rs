@@ -159,6 +159,7 @@ impl OutboundScheduler {
 
     /// Keep lease and timeout checks alive until even the last frame passes the credit gate.
     /// Used by revocable streams with one producer per channel.
+    #[cfg(feature = "worker")]
     pub(crate) async fn enqueue_and_wait(&self, frame: Frame) -> bool {
         let channel = frame.channel;
         if !self.enqueue(frame) {

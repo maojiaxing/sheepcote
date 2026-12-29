@@ -132,11 +132,26 @@ impl Fixture {
     fn reopen(&mut self, rebuild: bool) {
         let path = self.dir.path();
         // Drop the last database handle before reopening the same store.
-        self.store = LocalSessionStore::open_with_lock_policy(path, false).unwrap();
+        self.store.inner.lock().unwrap().db.take();
         if rebuild {
             std::fs::remove_file(path.join("worker_sessions.redb")).unwrap();
         }
         self.store = LocalSessionStore::open_with_lock_policy(path, true).unwrap();
+    }
+
+    fn edit_record(&self, id: &Value, edit: impl FnOnce(&mut Value)) {
+        let inner = self.store.inner.lock().unwrap();
+        let tx = inner.db.as_ref().unwrap().begin_write().unwrap();
+        let key = (OWNER, self.domain(), id.as_str().unwrap());
+        let mut records = tx.open_table(OPERATIONS).unwrap();
+        let mut raw: Value =
+            serde_json::from_slice(records.get(key).unwrap().unwrap().value()).unwrap();
+        edit(&mut raw);
+        records
+            .insert(key, serde_json::to_vec(&raw).unwrap().as_slice())
+            .unwrap();
+        drop(records);
+        tx.commit().unwrap();
     }
 
     fn change(&self, name: &str, update: impl FnOnce(&mut ExecExecution)) -> Result<bool> {
@@ -205,7 +220,7 @@ impl Fixture {
     }
 }
 
-fn projection(expected: &Value, actual: &Value, turns: &mut HashMap<String, Value>) {
+pub(crate) fn projection(expected: &Value, actual: &Value, turns: &mut HashMap<String, Value>) {
     if let Some(map) = expected.as_object() {
         for (k, v) in map {
             let got = actual
@@ -309,6 +324,211 @@ fn v01_through_v08_real_transactions_fake_executor() {
 }
 
 #[test]
+fn handoff_does_not_grant_another_profiles_receipts_or_binding() {
+    let mut f = Fixture::new();
+    let a = f.request("start_a")["result"].clone();
+    f.prompt("start_a");
+    assert!(f.finish("start_a") && f.release("start_a"));
+    f.now += Duration::from_secs(31);
+    f.ctx.principal.roles = vec!["member".into()];
+    f.ctx.principal.allowed_agent_profiles = Some(vec!["other".into()]);
+    f.ctx.conn_id += 1;
+    f.acquire();
+    let binding = &a["value"]["binding"];
+    let start = &a["operation_id"];
+    let mut close = json!({"scope": f.scope, "window_id": f.window, "operation_id":new_exec_id(),"binding":binding});
+    for (method, params) in [
+        (
+            "get_operation",
+            json!({"scope":f.scope,"operation_id":start}),
+        ),
+        ("list_unsettled", json!({"scope":f.scope})),
+        ("watch", json!({"scope":f.scope,"after_cursor":"0"})),
+        (
+            "output_attach",
+            json!({"scope":f.scope,"start_id":start,"after_seq":"0"}),
+        ),
+        (
+            "inspect_session",
+            json!({"scope":f.scope,"binding":binding}),
+        ),
+        (
+            "ack",
+            json!({"scope":f.scope,"window_id":f.window,"operation_id":new_exec_id(),"target_operation_id":start}),
+        ),
+        ("cancel", f.prepare("cancel_a")["params"].clone()),
+        ("session_close", close.clone()),
+    ] {
+        let r = f.call(&format!("agent.exec.{method}"), params);
+        assert_eq!(
+            r["error"]["data"]["details"]["reason"], "access_denied",
+            "{method}: {r}"
+        );
+    }
+    f.ctx.principal.allowed_agent_profiles = Some(vec!["pi".into()]);
+    close["operation_id"] = json!(new_exec_id());
+    assert_eq!(
+        f.call("agent.exec.session_close", close)["result"]["value"]["closed"],
+        true
+    );
+    assert_eq!(f.request("get_a")["result"]["operation_id"], *start);
+    f.ctx.principal.allowed_agent_profiles = Some(vec![]);
+    assert_eq!(
+        f.request("get_a")["error"]["data"]["details"]["reason"],
+        "access_denied"
+    );
+}
+
+#[test]
+fn unbound_prevention_does_not_bypass_binding_acl() {
+    let mut f = Fixture::new();
+    assert_eq!(
+        f.request("cancel_a")["result"]["value"]["disposition"],
+        "prevented"
+    );
+    f.ctx.principal.roles = vec!["member".into()];
+    f.ctx.principal.allowed_agent_profiles = Some(vec!["other".into()]);
+    assert_eq!(f.request("get_a")["result"]["status"], "prevented");
+    assert_eq!(
+        f.request("start_a")["error"]["data"]["details"]["reason"],
+        "access_denied"
+    );
+    f.ctx.principal.allowed_agent_profiles = Some(vec!["pi".into()]);
+    assert_eq!(
+        f.request("start_a")["error"]["data"]["details"]["reason"],
+        "start_prevented"
+    );
+}
+
+#[test]
+fn legacy_receipt_needs_profile_evidence_after_restart() {
+    for active in [true, false] {
+        let mut f = Fixture::new();
+        let a = f.request("start_a")["result"].clone();
+        if !active {
+            assert!(f.finish("start_a") && f.release("start_a"));
+        }
+        f.edit_record(&a["operation_id"], |old| {
+            let fields = old.as_object_mut().unwrap();
+            for field in ["visibility", "before_spawn", "start_generation"] {
+                fields.remove(field).unwrap();
+            }
+        });
+        f.reopen(false);
+        f.ctx.principal.roles = vec!["member".into()];
+        f.ctx.principal.allowed_agent_profiles = Some(vec!["pi".into()]);
+        f.acquire();
+        let read = f.request("get_a");
+        let list = f.call("agent.exec.list_unsettled", json!({"scope":f.scope}));
+        if active {
+            assert_eq!(read["result"]["operation_id"], a["operation_id"]);
+            assert_eq!(read["result"]["execution"]["phase"], "unknown");
+            assert_eq!(read["result"]["execution"]["released"], false);
+            assert!(list["result"]["items"]
+                .as_array()
+                .unwrap()
+                .contains(&read["result"]));
+        } else {
+            for response in [read, list] {
+                assert_eq!(
+                    response["error"]["data"]["details"]["reason"],
+                    "access_denied"
+                );
+            }
+        }
+        f.ctx.principal.allowed_agent_profiles = Some(vec!["other".into()]);
+        assert_eq!(
+            f.request("get_a")["error"]["data"]["details"]["reason"],
+            "access_denied"
+        );
+    }
+}
+
+#[test]
+fn legacy_prevention_reason_and_unsettled_receipts_survive_restart() {
+    let mut f = Fixture::new();
+    let stop = f.request("cancel_a");
+    let start = &stop["result"]["value"]["target_start_id"];
+    let cancel = &stop["result"]["operation_id"];
+    for id in [start, cancel] {
+        f.edit_record(id, |old| {
+            let reason = old["receipt"]["value"]
+                .as_object_mut()
+                .unwrap()
+                .remove("reason")
+                .unwrap();
+            if id == start {
+                old["prevention_reason"] = reason;
+            }
+            old.as_object_mut().unwrap().remove("visibility");
+            old.as_object_mut().unwrap().remove("before_spawn");
+        });
+    }
+    f.reopen(false);
+    f.acquire();
+    let target = &f.request("get_a")["result"];
+    assert_eq!(target["value"]["reason"], "user_stop");
+    assert_eq!(
+        f.request("start_a")["error"]["data"]["details"]["reason"],
+        "start_prevented"
+    );
+    let list = f.call("agent.exec.list_unsettled", json!({"scope":f.scope}));
+    let items = list["result"]["items"].as_array().unwrap();
+    assert!(items.contains(target));
+    let old = items.iter().find(|v| v["operation_id"] == *cancel).unwrap();
+    assert_eq!(old["value"]["disposition"], "prevented");
+    assert!(old["value"].get("reason").is_none());
+    assert!(f.pending.is_empty());
+}
+
+#[test]
+fn retained_storage_after_renew_start_and_ack() {
+    use crate::local_sessions::exec::HANDSHAKES;
+    use redb::ReadableTableMetadata;
+    const TURNS: u64 = 32;
+    let mut f = Fixture::new();
+    for _ in 0..TURNS {
+        let grant = f.call(
+            "agent.exec.control_renew",
+            json!({"scope":f.scope,"request_id":new_exec_id()}),
+        );
+        f.window = grant["result"]["window_id"].clone();
+        f.requests["start_a"]["params"]["operation_id"] = json!(new_exec_id());
+        let a = f.request("start_a");
+        f.prompt("start_a");
+        assert!(f.finish("start_a") && f.release("start_a"));
+        let ack = f.call(
+            "agent.exec.ack",
+            json!({"scope":f.scope,"operation_id":new_exec_id(),
+            "window_id":f.window,"target_operation_id":a["result"]["operation_id"]}),
+        );
+        assert_eq!(ack["result"]["value"]["acknowledged"], true);
+    }
+    let stats = |table: &dyn ReadableTableMetadata, count: u64| {
+        assert_eq!(table.len().unwrap(), count);
+        table.stats().unwrap().stored_bytes()
+    };
+    let full = {
+        let inner = f.store.inner.lock().unwrap();
+        let tx = inner.db.as_ref().unwrap().begin_read().unwrap();
+        stats(&tx.open_table(OPERATIONS).unwrap(), 2 * TURNS + 1)
+    };
+    f.now += Duration::from_secs(31);
+    // 64 acknowledged operations plus the unsettled SessionOpen span two passes.
+    f.store.sweep_exec_leases(f.now);
+    f.store.sweep_exec_leases(f.now);
+    f.reopen(false);
+    let inner = f.store.inner.lock().unwrap();
+    let tx = inner.db.as_ref().unwrap().begin_read().unwrap();
+    let remaining = stats(&tx.open_table(OPERATIONS).unwrap(), 1);
+    let retired = stats(&tx.open_table(RETIRED).unwrap(), 2 * TURNS);
+    let handshakes = stats(&tx.open_table(HANDSHAKES).unwrap(), TURNS + 1);
+    let events = stats(&tx.open_table(EVENTS).unwrap(), 5 * TURNS);
+    assert!(retired > 0 && retired + remaining < full);
+    eprintln!("redb stored_bytes: turns={TURNS} receipts={full} remaining={remaining} retired={retired} handshakes={handshakes} events={events}");
+}
+
+#[test]
 fn watch_history_is_durable_bounded_and_domain_scoped() {
     let mut f = Fixture::new();
     let a = f.request("start_a")["result"].clone();
@@ -321,27 +541,31 @@ fn watch_history_is_durable_bounded_and_domain_scoped() {
     {
         let inner = f.store.inner.lock().unwrap();
         let db = inner.db.as_ref().unwrap();
-        let events = streams::batch(db.begin_read().unwrap(), key, 0)
+        let events = streams::batch(db.begin_read().unwrap(), key, 0, None)
             .unwrap()
             .unwrap();
         assert!(
             matches!(events.last(), Some(ExecControlPayload::ExecutionReleased(e)) if json!(e.start_id) == a["operation_id"])
         );
         for other in [("other", key.1), (OWNER, "other")] {
-            assert!(streams::batch(db.begin_read().unwrap(), other, 0)
+            assert!(streams::batch(db.begin_read().unwrap(), other, 0, None)
                 .unwrap()
                 .unwrap()
                 .is_empty());
         }
         let tx = db.begin_write().unwrap();
-        // Advance to the retention boundary without creating thousands of turns.
-        tx.open_table(CURSORS)
-            .unwrap()
-            .insert(key, streams::HISTORY)
-            .unwrap();
-        publish_event(&tx, key, events[0].clone()).unwrap();
+        for _ in events.len() as u64..=streams::HISTORY {
+            publish_event(&tx, key, events[0].clone()).unwrap();
+        }
         tx.commit().unwrap();
         let tx = db.begin_read().unwrap();
+        use redb::ReadableTableMetadata;
+        let history = tx.open_table(EVENTS).unwrap();
+        assert_eq!(history.len().unwrap(), streams::HISTORY);
+        eprintln!(
+            "redb history stored_bytes={}",
+            history.stats().unwrap().stored_bytes()
+        );
         assert!(tx
             .open_table(EVENTS)
             .unwrap()
@@ -349,7 +573,9 @@ fn watch_history_is_durable_bounded_and_domain_scoped() {
             .unwrap()
             .is_none());
         assert_eq!(
-            streams::batch(tx, key, streams::HISTORY).unwrap().unwrap(),
+            streams::batch(tx, key, streams::HISTORY, None)
+                .unwrap()
+                .unwrap(),
             events[..1]
         );
     }
@@ -415,6 +641,108 @@ fn commit_failure_lost_response_and_restart_never_reinvoke() {
         .change("start_a", |s| s.phase = ExecPhase::Invoking)
         .unwrap());
     assert_eq!(f.request("get_a")["result"]["execution"]["released"], false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_redb_writes_do_not_launch_or_release() {
+    use redb::backends::FileBackend;
+    use std::io;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    #[derive(Debug)]
+    struct Fault(FileBackend, Arc<AtomicBool>);
+    impl redb::StorageBackend for Fault {
+        fn len(&self) -> io::Result<u64> {
+            self.0.len()
+        }
+        fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            self.0.read(offset, len)
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.0.set_len(len)
+        }
+        fn sync_data(&self, eventual: bool) -> io::Result<()> {
+            self.0.sync_data(eventual)
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+            if self.1.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::from_raw_os_error(nix::libc::ENOSPC));
+            }
+            self.0.write(offset, data)
+        }
+    }
+
+    for stage in ["start", "terminal", "release"] {
+        let mut f = Fixture::new();
+        let armed = Arc::new(AtomicBool::new(false));
+        {
+            let mut inner = f.store.inner.lock().unwrap();
+            inner.db.take();
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(f.dir.path().join("worker_sessions.redb"))
+                .unwrap();
+            let backend = Fault(FileBackend::new(file).unwrap(), armed.clone());
+            inner.db = Some(Database::builder().create_with_backend(backend).unwrap());
+        }
+        if stage != "start" {
+            f.request("start_a");
+            f.prompt("start_a");
+            if stage == "release" {
+                assert!(f.finish("start_a"));
+            }
+        }
+        armed.store(true, Ordering::SeqCst);
+        if stage == "start" {
+            let error = &f.request("start_a")["error"]["data"]["details"];
+            assert_eq!(error["reason"], "storage_unavailable");
+            assert_eq!(error["outcome"], "unknown");
+            assert!(f.pending.is_empty() && f.prompts.is_empty());
+        } else {
+            f.change("start_a", |s| {
+                if stage == "release" {
+                    s.released = true;
+                } else {
+                    s.phase = ExecPhase::Finished;
+                    s.stop_reason = Some(ExecStopReason::Completed);
+                    s.effects = ExecEffects::Confirmed;
+                }
+            })
+            .unwrap_err();
+        }
+        assert!(!armed.load(Ordering::SeqCst));
+        f.reopen(false);
+        f.acquire();
+        let reply = f.request("get_a");
+        if stage == "start" {
+            assert!(f.claimed().is_none());
+            assert_eq!(reply["error"]["data"]["details"]["reason"], "not_found");
+            assert_eq!(f.request("start_a")["result"]["status"], "accepted");
+            assert_eq!(f.pending.len(), 1);
+        } else {
+            let s = &reply["result"]["execution"];
+            assert_eq!(s["phase"], "unknown");
+            assert_eq!(s["released"], false);
+            assert_eq!(f.claimed().as_deref(), s["start_id"].as_str());
+            assert_eq!(
+                f.request("start_b")["error"]["data"]["details"]["reason"],
+                "session_busy"
+            );
+            assert_eq!(f.prompts.len(), 1);
+            if stage == "release" {
+                assert_eq!(s["stop_reason"], "completed");
+                assert_eq!(s["effects"], "confirmed");
+            } else {
+                assert!(s["stop_reason"].is_null());
+                assert_eq!(s["effects"], "unknown");
+            }
+        }
+    }
 }
 
 #[test]
@@ -861,7 +1189,15 @@ async fn unknown_tree_keeps_workspace_and_capacity_across_restart_and_reload() {
 async fn orphan_recheck_needs_every_registration_and_commits_before_releasing() {
     use crate::harness::{acp::codec::AcpConn, manager::HarnessManager};
     use std::sync::{Arc, RwLock};
-    for incomplete in [true, false] {
+    for case in [
+        "incomplete",
+        "mixed",
+        "boot",
+        "namespace",
+        "finished",
+        "invoking",
+    ] {
+        let incomplete = case == "incomplete";
         let mut f = Fixture::new();
         let cfg = WorkerConfig {
             max_concurrent_agent_turns: 1,
@@ -882,26 +1218,102 @@ async fn orphan_recheck_needs_every_registration_and_commits_before_releasing() 
             Active::new(reservation, run.cancel.clone()),
         );
         assert!(run.begin_spawn().await);
-        let child =
-            AcpConn::spawn("/bin/true", &[], f.dir.path(), &Default::default(), vec![]).unwrap();
+        let spawn = || {
+            AcpConn::spawn(
+                "/bin/sleep",
+                &["60".into()],
+                f.dir.path(),
+                &Default::default(),
+                vec![],
+            )
+            .unwrap()
+        };
+        if case == "mixed" {
+            let previous = spawn();
+            run.track(&previous).unwrap();
+            assert!(previous.terminate_and_wait().await);
+            assert!(run.begin_spawn().await);
+        }
+        let child = spawn();
         run.track(&child).unwrap();
-        assert!(child.terminate_and_wait().await);
+        if case != "mixed" {
+            assert!(child.terminate_and_wait().await);
+        }
         if incomplete {
             // Crash during a v1 fallback, after the first group has definitely exited.
             assert!(run.begin_spawn().await);
         } else {
             f.prompt("start_a");
-            assert!(f.finish("start_a"));
+            if case != "invoking" {
+                assert!(f.finish("start_a"));
+            }
         }
         drop(run);
+        if matches!(case, "boot" | "namespace") {
+            f.edit_record(&accepted["result"]["operation_id"], |record| {
+                let space = &mut record["groups"][0]["space"];
+                space[case] = if case == "boot" {
+                    json!(new_exec_id())
+                } else {
+                    json!(space[case].as_u64().unwrap() ^ 1)
+                };
+            });
+        }
+        if matches!(case, "finished" | "invoking") {
+            let inner = f.store.inner.lock().unwrap();
+            let tx = inner.db.as_ref().unwrap().begin_write().unwrap();
+            recover(&tx).unwrap();
+            assert!(tx
+                .open_table(CLAIMS)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .next()
+                .is_none());
+            tx.abort().unwrap();
+            drop(inner);
+            assert!(f.claimed().is_some());
+        }
         f.reopen(false);
         f.store.restore_reservations(&manager).unwrap();
         f.acquire();
-        if incomplete {
+        if matches!(case, "finished" | "invoking") {
+            let state = &f.request("get_a")["result"]["execution"];
+            assert_eq!(state["released"], true);
+            assert_eq!(
+                state["stop_reason"],
+                if case == "finished" {
+                    "completed"
+                } else {
+                    "interrupted"
+                }
+            );
+            assert_eq!(
+                state["effects"],
+                if case == "finished" {
+                    "confirmed"
+                } else {
+                    "unknown"
+                }
+            );
+            assert!(f.claimed().is_none());
+            assert!(manager.reserve_execution(None, false).is_ok());
+            continue;
+        }
+        if case != "mixed" {
+            assert_eq!(
+                f.request("get_a")["result"]["execution"]["phase"],
+                "unknown"
+            );
             assert_eq!(
                 f.request("cancel_a")["result"]["value"]["disposition"],
-                "requested"
+                if incomplete {
+                    "requested"
+                } else {
+                    "already_finished"
+                }
             );
+            assert!(f.claimed().is_some());
             assert_eq!(f.request("get_a")["result"]["execution"]["released"], false);
             assert!(matches!(
                 manager.reserve_execution(None, false),
@@ -909,6 +1321,15 @@ async fn orphan_recheck_needs_every_registration_and_commits_before_releasing() 
             ));
             continue;
         }
+        assert_eq!(f.request("get_a")["result"]["execution"]["released"], false);
+        let mut probe = f.prepare("cancel_a")["params"].clone();
+        probe["operation_id"] = json!(new_exec_id());
+        assert_eq!(
+            f.call("agent.exec.cancel", probe)["result"]["value"]["disposition"],
+            "already_finished"
+        );
+        assert!(f.claimed().is_some());
+        assert!(child.terminate_and_wait().await);
         let mut wrong = f.prepare("cancel_a")["params"].clone();
         wrong["operation_id"] = json!(new_exec_id());
         wrong["binding"] = accepted["result"]["value"]["binding"].clone();
@@ -1007,6 +1428,13 @@ fn cancellation_precedes_prompt_and_ack_waits_for_release() {
         assert!(tx.open_table(RETIRED).unwrap().get(key).unwrap().is_some());
     }
     f.acquire();
+    f.ctx.principal.roles = vec!["member".into()];
+    f.ctx.principal.allowed_agent_profiles = Some(vec!["pi".into()]);
+    let watch = f.call(
+        "agent.exec.watch",
+        json!({"scope": f.scope, "after_cursor":"0"}),
+    );
+    assert_eq!(watch["error"]["data"]["details"]["reason"], "cursor_gap");
     assert_eq!(
         f.request("get_a")["error"]["data"]["details"]["reason"],
         "receipt_retired"

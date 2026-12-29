@@ -12,14 +12,14 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PidSpace {
+pub(super) struct PidSpace {
     boot: ExecId,
     namespace: u64,
 }
 
 impl PidSpace {
     #[cfg(target_os = "linux")]
-    fn current() -> Option<Self> {
+    pub(super) fn current() -> Option<Self> {
         use std::{fs, os::unix::fs::MetadataExt};
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
         Some(Self {
@@ -29,7 +29,7 @@ impl PidSpace {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn current() -> Option<Self> {
+    pub(super) fn current() -> Option<Self> {
         None
     }
 }
@@ -67,8 +67,20 @@ impl Active {
         }
     }
 
-    // Only a restored reservation can be reconciled. A recycled ID or EPERM keeps it held.
     pub(super) fn orphan_exited(&self, groups: &[Option<ProcessGroup>]) -> bool {
+        self.recovered_space
+            .as_ref()
+            .is_some_and(|space| space.groups_exited(groups))
+    }
+
+    pub(super) fn last_seq(&self) -> Option<ExecCounter> {
+        self.output.upgrade().map(|log| log.latest_seq().into())
+    }
+}
+
+impl PidSpace {
+    // No signals: a recycled ID, missing registration or EPERM keeps the claim held.
+    pub(super) fn groups_exited(&self, groups: &[Option<ProcessGroup>]) -> bool {
         #[cfg(target_os = "linux")]
         {
             use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
@@ -76,7 +88,7 @@ impl Active {
                 && groups.iter().all(|group| {
                     group.as_ref().is_some_and(|g| {
                         g.id > 1
-                            && self.recovered_space.as_ref() == Some(&g.space)
+                            && self == &g.space
                             && killpg(Pid::from_raw(g.id), None) == Err(Errno::ESRCH)
                     })
                 })
@@ -86,10 +98,6 @@ impl Active {
             let _ = groups;
             false
         }
-    }
-
-    pub(super) fn last_seq(&self) -> Option<ExecCounter> {
-        self.output.upgrade().map(|log| log.latest_seq().into())
     }
 }
 
@@ -114,6 +122,23 @@ pub(crate) struct Execution {
 }
 
 impl LocalSessionStore {
+    pub(crate) async fn pending_exec_approvals(&self) -> u32 {
+        // The store lock also spans durable commits; never wait for it on a Tokio worker.
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let inner = store.inner.lock().unwrap();
+            inner
+                .control
+                .active
+                .values()
+                .flat_map(|run| run.waiting.values())
+                .filter(|(_, reply)| !reply.is_closed())
+                .count() as u32
+        })
+        .await
+        .expect("execution status task failed")
+    }
+
     pub(crate) fn restore_reservations(&self, harness: &HarnessManager) -> Result<()> {
         let space = PidSpace::current();
         let mut inner = self.inner.lock().unwrap();
@@ -145,6 +170,12 @@ impl LocalSessionStore {
             active.insert((owner.to_owned(), domain.to_owned(), id), restored);
         }
         drop(tx);
+        if !active.is_empty() {
+            tracing::warn!(
+                exec_recovered_unknown = active.len(),
+                "retained unproven execution reservations"
+            );
+        }
         inner.control.active = active;
         Ok(())
     }
@@ -506,6 +537,11 @@ impl Execution {
             // No reader can observe release before the in-memory permits drop.
             if changed && exited {
                 inner.control.active.remove(&run.key);
+            } else if changed {
+                tracing::warn!(
+                    exec_unknown = 1,
+                    "execution release not proven; retaining reservation"
+                );
             }
             if let Some(lease) = inner.control.leases.get(&run.domain) {
                 lease.changes.send_replace(());

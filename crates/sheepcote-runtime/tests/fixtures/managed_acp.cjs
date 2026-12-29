@@ -107,6 +107,12 @@ rl.on('line', line => {
       for (let i=0; i<64; i++) chunk('x'.repeat(8192));
       return idle('end_turn');
     }
+    if (stage === 'vectors' && text === 'A') {
+      const timer = setInterval(() => {
+        if (fs.existsSync(root+'/finish_a')) { clearInterval(timer); idle('end_turn'); }
+      }, 10);
+      timer.unref();
+    }
     if (text === 'done') return idle('end_turn');
     chunk('answer');
     return;

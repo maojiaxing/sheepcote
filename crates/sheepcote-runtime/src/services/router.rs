@@ -297,6 +297,9 @@ const CLOUD_IDEMPOTENT_METHODS: &[&str] = &[
     "machine.add",
 ];
 
+#[cfg(all(test, unix, feature = "cloud", feature = "worker"))]
+mod exec_tests;
+
 // Private tunnel envelope. Never serialize the authenticated principal's credentials.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -320,18 +323,22 @@ fn exec_machine(req: &RpcRequest) -> Option<&str> {
 }
 
 // Never turn an uncertain delivery into evidence that the operation did not start.
-fn exec_rejected(req: RpcRequest, reason: ExecErrorReason, hint: &str) -> RpcResponse {
+fn exec_unknown(req: &RpcRequest, reason: ExecErrorReason) -> ExecErrorDetails {
     let id = |key: &str| {
         req.params
             .get(key)
             .and_then(|v| ExecId::deserialize(v).ok())
     };
-    let details = ExecErrorDetails {
+    ExecErrorDetails {
         reason,
         outcome: ExecOutcome::Unknown,
         operation_id: id("operation_id"),
         target_start_id: id("target_start_id"),
-    };
+    }
+}
+
+fn exec_rejected(req: RpcRequest, reason: ExecErrorReason, hint: &str) -> RpcResponse {
+    let details = exec_unknown(&req, reason);
     RpcResponse::err(Some(req.id), details.into_rpc_error(hint))
 }
 
@@ -886,6 +893,14 @@ impl CloudRuntime {
                     "per-principal RPC rate limit exceeded",
                 )
                 .with_retry_after(retry_ms);
+                let err = if req.method.starts_with("agent.exec.") {
+                    err.with_details(serde_json::json!(exec_unknown(
+                        &req,
+                        ExecErrorReason::Capacity
+                    )))
+                } else {
+                    err
+                };
                 self.audit.record(
                     &ctx.principal.id,
                     &req.method,
@@ -972,6 +987,15 @@ impl CloudRuntime {
             };
 
         let method = req.method.clone();
+        if self.is_draining()
+            && matches!(
+                method.as_str(),
+                "agent.exec.session_open" | "agent.exec.start"
+            )
+        {
+            // Cloud cannot distinguish a retry from new work; keep Worker queries and Stop available.
+            return exec_rejected(req, ExecErrorReason::Capacity, "cloud is draining");
+        }
         // Reject new mutating work while Cloud is draining (§7.2); allow control, cancellation, approvals, read-only status
         if self.is_draining()
             && matches!(
@@ -3258,6 +3282,8 @@ impl HealthMetricsSource for CloudRuntime {
                 "sheepcote_active_sessions {}\n",
                 "# TYPE sheepcote_active_tunnels gauge\n",
                 "sheepcote_active_tunnels {}\n",
+                "# TYPE sheepcote_active_relay_pairs gauge\n",
+                "sheepcote_active_relay_pairs {}\n",
                 "# TYPE sheepcote_relay_buffer_reserved_bytes gauge\n",
                 "sheepcote_relay_buffer_reserved_bytes {}\n",
                 "# TYPE sheepcote_credit_stalled_channels gauge\n",
@@ -3273,6 +3299,7 @@ impl HealthMetricsSource for CloudRuntime {
             ),
             self.registry.count(),
             self.relay.active_tunnels_count(),
+            self.relay.active_relay_pairs_count(),
             self.relay.reserved_bytes(),
             self.registry.credit_stalled_channels(),
             stats.held_leases_count,
@@ -3531,9 +3558,22 @@ impl WorkerRuntime {
         );
         let harness = HarnessManager::new(machine_id.clone(), &cfg, Arc::clone(&sandbox));
         let local_sessions =
-            LocalSessionStore::open_with_lock_policy(&cfg.state_dir, strict_session_db_lock)?;
+            LocalSessionStore::open_with_lock_policy(&cfg.state_dir, strict_session_db_lock)
+                .inspect_err(|_| {
+                    tracing::warn!(
+                        exec_recovery_failures = 1,
+                        "worker session store open or recovery failed"
+                    )
+                })?;
         harness.set_local_sessions(&local_sessions);
-        local_sessions.restore_reservations(&harness)?;
+        local_sessions
+            .restore_reservations(&harness)
+            .inspect_err(|_| {
+                tracing::warn!(
+                    exec_recovery_failures = 1,
+                    "execution reservation recovery failed"
+                );
+            })?;
         let audit = AuditLogger::spawn(&cfg.state_dir, "worker");
         let (local_event_tx, _) = tokio::sync::broadcast::channel(512);
         let epoch_id = format!("wep_{}", ulid::Ulid::new());
@@ -4049,7 +4089,7 @@ impl WorkerRuntime {
         );
         self.harness.update_config(&new_cfg);
         self.local_sessions
-            .revoke_changed_domains(&config.exec_domain_owners, &new_cfg.exec_domain_owners);
+            .revoke_changed_domains(&config, &new_cfg);
         *config = new_cfg;
         Ok(vec![
             "worker.machine_allowed_roots".into(),
@@ -4061,6 +4101,7 @@ impl WorkerRuntime {
             "worker.max_terminals_per_node".into(),
             "worker.agent_profiles".into(),
             "worker.exec_domain_owners".into(),
+            "worker.exec_local_owner_user_id".into(),
         ])
     }
 
@@ -4234,10 +4275,7 @@ impl WorkerRuntime {
         let config = self.config.read().unwrap();
         let mut features = Vec::new();
         if exec::control_allowed(ctx)
-            && ctx
-                .principal
-                .owner_user_id
-                .as_ref()
+            && exec::owner(ctx, &config)
                 .is_some_and(|id| config.exec_domain_owners.values().any(|owner| owner == id))
         {
             features.push(ExecFeature::Control);
@@ -4464,7 +4502,8 @@ impl WorkerRuntime {
             ),
             "rpc.discover" => RpcResponse::ok(req.id, sheepcote_proto::generate_openrpc_document()),
             "system.status" => {
-                let active_turns = self.harness.active_turn_ids().len() as u32;
+                let pending_approvals = self.local_sessions.pending_exec_approvals().await;
+                let active_turns = self.harness.active_turn_count();
                 let upstream_online = self
                     .upstream_session
                     .lock()
@@ -4491,7 +4530,7 @@ impl WorkerRuntime {
                         holder_status,
                         listener_health: None,
                         active_agent_turns: Some(active_turns),
-                        pending_approvals: Some(0),
+                        pending_approvals: Some(pending_approvals),
                         active_transfers: Some(
                             self.control.in_flight.load(AtomicOrdering::Acquire),
                         ),
@@ -4511,11 +4550,15 @@ impl WorkerRuntime {
                             reason: p.reason.clone(),
                             draining: true,
                         });
-                        let active_turns = self.harness.active_turn_ids().len() as u32;
+                        let pending_approvals = self.local_sessions.pending_exec_approvals().await;
+                        let active_turns = self.harness.active_turn_count();
                         let active_reqs = self.control.in_flight.load(AtomicOrdering::Acquire);
                         let mut blocking = Vec::new();
                         if active_turns > 0 {
                             blocking.push(format!("{active_turns} active agent turns"));
+                        }
+                        if pending_approvals > 0 {
+                            blocking.push(format!("{pending_approvals} pending approvals"));
                         }
                         if active_reqs > 0 {
                             blocking.push(format!("{active_reqs} active worker requests"));
@@ -4524,10 +4567,10 @@ impl WorkerRuntime {
                             req.id,
                             DrainResult {
                                 draining: true,
-                                drained: active_turns == 0 && active_reqs == 0,
+                                drained: blocking.is_empty(),
                                 active_requests: active_reqs,
                                 active_agent_turns: active_turns,
-                                pending_approvals: 0,
+                                pending_approvals,
                                 active_transfers: active_reqs,
                                 blocking_reasons: blocking,
                             },

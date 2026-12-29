@@ -54,5 +54,9 @@ max_access = "workspace"
 
 通过本机或已认证的 Cloud framed 连接调用 `agent.exec.capabilities`，仅当目标 Profile 返回 `replay` 时使用以下接口。远程转发要求 Worker 绑定可信上游；使用 SSH 或 WSS 反向隧道时必须固定并校验服务端指纹。两者都需要当前控制租约的 `scope`，允许多个读者；关闭通道只取消订阅。不要向通道发送取消或审批指令。
 
+本机管理员默认使用 `default`。需与非默认 Cloud 所有者交接时，可在 Worker 配置 [`exec_local_owner_user_id`](../sheepcote.example.toml)，取值必须已在 `exec_domain_owners` 中绑定。映射只用于受操作系统保护的本机 `local-admin`，要求传输提供 UID 或非零 PID，不接受客户端声明。仅在信任该系统账户管理此所有者时启用。重载变更映射会撤销本地租约，变更域绑定会撤销该域租约；接管后先按原操作 ID 核对，不能因 `unknown` 重发 Prompt。
+
+受限控制者只能查看和操作获准的 Profile。`list_unsettled` 遇到越权记录拒绝该页，`watch` 不跳过越权事件，均返回 `access_denied`。旧记录无法确定 Profile 时也拒绝访问；若事件引用的 Start 已压缩，受限订阅返回 `cursor_gap`。
+
 - `agent.exec.watch`：用 `list_unsettled` 的 `snapshot_cursor` 或 `inspect_session` 的 `cursor` 作为 `after_cursor`，读取该所有者和域内后续控制事件。遇到 `cursor_gap` 重新取快照。终态和释放分别以 `turn_finished` 和 `execution_released` 为准。
 - `agent.exec.output_attach`：传 `start_id` 和最后已处理的 `after_seq`（从头读用 `"0"`）。数据帧使用 `ExecOutputFrame`，`seq` 与游标一样是十进制字符串。输出只保留有界的内存后缀；`truncated=true` 表示不能完整续读，仍可从 `earliest_seq` 读取剩余内容。无缓存时 `earliest_seq` 为 `last_seq + 1`。输出通道关闭不代表执行已结束或已释放。

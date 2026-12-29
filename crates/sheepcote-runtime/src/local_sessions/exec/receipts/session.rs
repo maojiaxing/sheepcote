@@ -76,10 +76,9 @@ impl Session {
             })?;
         }
         Ok(Self {
-            owner: principal
-                .owner_user_id
-                .clone()
-                .ok_or(Reason::AccessDenied)?,
+            owner: crate::local_sessions::exec::owner(worker.ctx, worker.config)
+                .ok_or(Reason::AccessDenied)?
+                .to_owned(),
             domain: p.scope.domain_id.clone(),
             info: ExecSessionOpenValue {
                 binding: ExecBinding {

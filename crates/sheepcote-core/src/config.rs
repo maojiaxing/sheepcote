@@ -817,6 +817,8 @@ pub struct WorkerConfig {
     pub agent_profiles: BTreeMap<String, AgentProfileConfig>,
     /// Explicit execution domain UUID -> authenticated owner_user_id; empty denies control.
     pub exec_domain_owners: BTreeMap<String, String>,
+    /// Bind the OS-gated local administrator to one stable execution owner, not a client claim.
+    pub exec_local_owner_user_id: Option<String>,
 }
 
 impl Default for WorkerConfig {
@@ -849,6 +851,7 @@ impl Default for WorkerConfig {
             agent_detach_grace_s: 0,
             agent_profiles: BTreeMap::new(),
             exec_domain_owners: BTreeMap::new(),
+            exec_local_owner_user_id: None,
         }
     }
 }
@@ -908,6 +911,14 @@ impl WorkerConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(owner) = &self.exec_local_owner_user_id {
+            if !self.exec_domain_owners.values().any(|id| id == owner) {
+                return Err(ConfigError::Validation(
+                    "worker.exec_local_owner_user_id must name an explicitly bound execution owner"
+                        .into(),
+                ));
+            }
+        }
         for (domain, owner) in &self.exec_domain_owners {
             if sheepcote_proto::methods::ExecId::try_from(domain.clone()).is_err()
                 || owner.trim().is_empty()
