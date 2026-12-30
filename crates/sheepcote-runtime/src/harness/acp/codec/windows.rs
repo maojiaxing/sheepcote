@@ -12,7 +12,8 @@ use windows_sys::Win32::System::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     },
     Threading::{
         GetProcessIdOfThread, OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED,
@@ -30,17 +31,7 @@ impl Job {
                 return Err(io::Error::last_os_error());
             }
             let job = Self(OwnedHandle::from_raw_handle(handle));
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of_val(&limits) as u32,
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+            job.set_limits(None)?;
 
             // kill_on_drop also covers failure before assignment, while the child is suspended.
             let child = cmd
@@ -62,6 +53,27 @@ impl Job {
                 u32::MAX => Err(io::Error::last_os_error()),
                 _ => Err(io::Error::other("unexpected ACP thread suspend count")),
             }
+        }
+    }
+
+    fn set_limits(&self, max_processes: Option<u32>) -> io::Result<()> {
+        unsafe {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if let Some(max) = max_processes {
+                limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                limits.BasicLimitInformation.ActiveProcessLimit = max;
+            }
+            if SetInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         }
     }
 
@@ -132,5 +144,77 @@ fn initial_thread(pid: u32) -> io::Result<OwnedHandle> {
             return Err(io::Error::other("ACP thread owner changed"));
         }
         Ok(thread)
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn windows_job_contains_node_acp_and_mcp_or_refuses_the_child() {
+    use super::AcpConn;
+    use crate::harness::acp::presets::resolve_binary_in_path;
+    use serde_json::json;
+    use std::time::Duration;
+
+    let node = resolve_binary_in_path("node", None).expect("Node is required for the Job test");
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/managed_acp.cjs"
+    );
+    for restricted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = AcpConn::spawn(
+            node.to_str().unwrap(),
+            &[script.into()],
+            dir.path(),
+            &[
+                ("SystemRoot".into(), std::env::var("SystemRoot").unwrap()),
+                ("FIXTURE_ROOT".into(), dir.path().display().to_string()),
+                ("FIXTURE_STAGE".into(), "mcp".into()),
+            ]
+            .into(),
+            vec![],
+        )
+        .unwrap();
+        let job = &conn.job_handle;
+        if restricted {
+            // Only the already assigned launcher may run. MCP must not escape into a second Job.
+            job.set_limits(Some(1)).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            conn.request("initialize", json!({"protocolVersion":2}))
+                .await
+                .unwrap();
+            let result = conn
+                .request(
+                    "session/new",
+                    json!({"mcpServers":[{
+                        "type":"stdio", "name":"probe", "command":node, "args":[script,"--mcp"],
+                        "env":[{"name":"FIXTURE_TOKEN","value":"test"}]
+                    }]}),
+                )
+                .await;
+            if restricted {
+                assert!(result.is_err(), "restricted Job accepted MCP");
+                let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+                assert!(trace.contains("session/new"));
+                assert!(!trace.contains("mcp_initialize"));
+            } else {
+                let session = result.unwrap();
+                let ack = conn
+                    .request(
+                        "session/prompt",
+                        json!({"sessionId":session["sessionId"],
+                    "prompt":[{"type":"text","text":"A"}]}),
+                    )
+                    .await
+                    .unwrap();
+                assert!(ack["messageId"].is_string());
+                assert_eq!(job.active_processes().unwrap(), 2);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(conn.terminate_and_wait().await);
+        assert_eq!(job.active_processes().unwrap(), 0);
     }
 }

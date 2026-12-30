@@ -361,6 +361,7 @@ async fn start_requires_replay_and_mode_specific_approval_rights() {
     };
     let mut member = PrincipalRecord::local_admin();
     member.roles = vec!["member".into()];
+    member.allowed_agent_profiles = Some(vec!["fixture".into()]);
     member.allowed_methods = [
         "capabilities",
         "control_*",
@@ -410,6 +411,25 @@ async fn start_requires_replay_and_mode_specific_approval_rights() {
         let grant = f.ok("control_acquire", acquire).await;
         f.scope["control_generation"] = grant["control_generation"].clone();
         f.window = grant["window_id"].clone();
+        if replay {
+            let mut open = json!({"scope":f.scope,"window_id":f.window,"operation_id":id(),
+                "profile_id":"fixture","cwd":f.dir.path(),"extra_dirs":[],"mcp_servers":[],"access":"read_only"});
+            let readonly = f.ok("session_open", open.clone()).await;
+            let mut start = f.request("start_b");
+            start["binding"] = readonly["value"]["binding"].clone();
+            start["approval_mode"] = json!("policy");
+            start["access"] = json!("workspace");
+            f.denied("start", start, "access_denied").await;
+
+            // A client cannot assert a parent or override the authenticated profile grant.
+            open["operation_id"] = id();
+            open["parent_session_id"] = f.binding["session_id"].clone();
+            f.denied("session_open", open, "invalid_spec").await;
+            let mut forged = f.request("retry_b");
+            forged["profile_id"] = json!("fixture");
+            f.denied("start", forged, "invalid_spec").await;
+            assert!(f.events().is_empty());
+        }
         for mode in ["interactive", "hybrid", "policy"] {
             let mut start = f.request("start_a");
             start["operation_id"] = id();
@@ -694,6 +714,33 @@ async fn output_stall_and_global_eviction_do_not_lose_terminal_evidence() {
     let state = &f.get().await["execution"];
     assert_eq!(state["last_seq"], last.to_string());
     assert_eq!(state["released"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usage_merges_partial_reply_but_not_resume_history() {
+    let Some(f) = Fixture::new("usage", 1).await else {
+        return;
+    };
+    f.ok("start", f.request("start_a")).await;
+    let a = f.state("released", json!(true)).await;
+    assert_eq!(
+        a["execution"]["usage"],
+        json!({
+            "input_tokens":"7", "output_tokens":"3", "context_tokens":"12", "context_limit":"128"
+        })
+    );
+    let mut b = f.request("start_b");
+    b["prompt"] = json!([{"type":"text","text":"done"}]);
+    f.ok("start", b.clone()).await;
+    f.released(&b["operation_id"]).await;
+    assert!(f.events().iter().any(|e| e["kind"] == "session/resume"));
+    let result = f
+        .ok(
+            "get_operation",
+            json!({"scope":f.scope,"operation_id":b["operation_id"]}),
+        )
+        .await;
+    assert!(result["execution"].get("usage").is_none(), "{result}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1112,7 +1159,7 @@ async fn workspace_capacity_and_old_start_share_the_reservation() {
     let response=f.worker.dispatch(&f.ctx,RpcRequest::new(RpcId::Number(1),"agent.turn_start",json!({"session_id":legacy["session_id"],"prompt":[{"type":"text","text":"bypass"}]}))).await;
     assert_eq!(
         response.error.unwrap().message,
-        "workspace reserved by managed execution"
+        "workspace reserved by another execution"
     );
     let mut read = f.request("retry_b");
     read["binding"] = other;

@@ -919,17 +919,16 @@ impl HarnessManager {
         let (profile, harness) = self.get_profile(&params.profile_id)?;
         let mut session_mcps = self.get_session_mcp_servers(&params.from_session_id);
         session_mcps.extend(params.session_mcp_servers.iter().cloned());
-        let (cwd, extra_dirs, _, effective_access, env, mcp_servers) =
-            Self::validate_and_resolve_context(
-                &self.inner.sandbox.read().unwrap(),
-                &profile,
-                params.cwd.as_deref(),
-                &params.extra_dirs,
-                &[],
-                params.access,
-                &params.mcp_servers,
-                &session_mcps,
-            )?;
+        let context = Self::validate_and_resolve_context(
+            &self.inner.sandbox.read().unwrap(),
+            &profile,
+            params.cwd.as_deref(),
+            &params.extra_dirs,
+            &[],
+            params.access,
+            &params.mcp_servers,
+            &session_mcps,
+        )?;
 
         // Serialize against active turns on the source session
         let lock = self.session_lock(&params.from_session_id);
@@ -944,8 +943,21 @@ impl HarnessManager {
             .with_retry_after(500)
         })?;
 
-        let runner = self.legacy_harness(&harness, &cwd, &extra_dirs, effective_access)?;
         self.reject_managed_native(Some(&params.from_native_session_id))?;
+        let _target_guard = self
+            .session_lock(&params.new_session_id)
+            .try_lock_owned()
+            .map_err(|_| RpcError::from_kind(ErrorKind::Busy, "fork target session is in use"))?;
+        let runner = self
+            .legacy_harness(
+                &harness,
+                &params.from_session_id,
+                &context,
+                params.model.as_deref(),
+                Some(&params),
+            )
+            .await?;
+        let (cwd, extra_dirs, _, effective_access, env, mcp_servers) = context;
         let result = runner
             .fork_session(ForkSessionRequest {
                 new_session_id: params.new_session_id,
@@ -1008,17 +1020,16 @@ impl HarnessManager {
         let (profile, harness) = self.get_profile(&params.profile_id)?;
         let mut session_mcps = self.get_session_mcp_servers(&params.session_id);
         session_mcps.extend(params.session_mcp_servers.iter().cloned());
-        let (cwd, extra_dirs, prompt, effective_access, env, mcp_servers) =
-            Self::validate_and_resolve_context(
-                &self.inner.sandbox.read().unwrap(),
-                &profile,
-                params.cwd.as_deref(),
-                &params.extra_dirs,
-                &params.prompt,
-                params.access,
-                &params.mcp_servers,
-                &session_mcps,
-            )?;
+        let context = Self::validate_and_resolve_context(
+            &self.inner.sandbox.read().unwrap(),
+            &profile,
+            params.cwd.as_deref(),
+            &params.extra_dirs,
+            &params.prompt,
+            params.access,
+            &params.mcp_servers,
+            &session_mcps,
+        )?;
 
         // 3) Acquire per-session exclusive lock & global concurrency permit (non-blocking Busy)
         let sess_lock = self.session_lock(&params.session_id);
@@ -1047,8 +1058,17 @@ impl HarnessManager {
             .with_retry_after(500)
         })?;
 
-        let runner = self.legacy_harness(&harness, &cwd, &extra_dirs, effective_access)?;
         self.reject_managed_native(params.native_session_id.as_deref())?;
+        let runner = self
+            .legacy_harness(
+                &harness,
+                &params.session_id,
+                &context,
+                params.model.as_deref(),
+                None,
+            )
+            .await?;
+        let (cwd, extra_dirs, prompt, effective_access, env, mcp_servers) = context;
         let limits = self.inner.limits.read().unwrap().clone();
         let mgr_for_budget = self.clone();
         let budget_cb: BudgetDeltaCallback = Arc::new(move |delta: isize| {
@@ -1261,7 +1281,7 @@ impl HarnessManager {
             let res = runner
                 .run_turn(turn_req, cancel.clone(), sink, permissions, host_bridges)
                 .await;
-
+            drop(runner); // Leave the idle connection as sole owner before another turn observes completion.
             watchdog_handle.abort();
 
             let refused = refused_actions.lock().unwrap().clone();
@@ -2182,25 +2202,33 @@ impl HarnessManager {
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, RpcError> {
         let (profile, harness) = self.get_profile(profile_id)?;
-        let (resolved_cwd, extra_dirs, resolved_prompt, effective_access, env, mcp_servers) =
-            Self::validate_and_resolve_context(
-                &self.inner.sandbox.read().unwrap(),
-                &profile,
-                cwd,
-                &[],
-                &prompt,
-                profile.max_access,
-                &[],
-                &[],
-            )?;
+        let context = Self::validate_and_resolve_context(
+            &self.inner.sandbox.read().unwrap(),
+            &profile,
+            cwd,
+            &[],
+            &prompt,
+            profile.max_access,
+            &[],
+            &[],
+        )?;
 
         let sess_lock = self.session_lock(&session_id);
         let _sess_guard = sess_lock.lock_owned().await;
 
         let _sem_permit = self.inner.capacity.acquire().await;
-        let harness =
-            self.legacy_harness(&harness, &resolved_cwd, &extra_dirs, effective_access)?;
         self.reject_managed_native(native_session_id.as_deref())?;
+        let harness = self
+            .legacy_harness(
+                &harness,
+                &session_id,
+                &context,
+                profile.default_model.as_deref(),
+                None,
+            )
+            .await?;
+        let (resolved_cwd, extra_dirs, resolved_prompt, effective_access, env, mcp_servers) =
+            context;
 
         let log = TurnEventLog::new(256 * 1024, 512, None);
         let sink = TurnEventLogSink::new(log, None);

@@ -69,6 +69,9 @@ struct Record {
     // Only new starts can prove that no spawn boundary was crossed.
     #[serde(default)]
     before_spawn: bool,
+    // A live finish records the final output cursor; orphan reconciliation cannot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    interrupted_with_final_seq: bool,
     // None is an unproven launch. Old records have no evidence, not an empty process tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     groups: Vec<Option<execution::ProcessGroup>>,
@@ -503,6 +506,7 @@ pub(super) fn write(
         visibility,
         acknowledged: method == "agent.exec.ack",
         before_spawn: matches!(receipt, Receipt::Accepted { .. }),
+        interrupted_with_final_seq: false,
         receipt,
         prevention_reason: None,
         start_generation,
@@ -681,6 +685,7 @@ fn cancel(
                 },
             },
             before_spawn: false,
+            interrupted_with_final_seq: false,
             prevention_reason: None,
             start_generation: None,
             tools: HashMap::new(),
@@ -804,6 +809,9 @@ fn transition(
         }) {
             return Err(fail(Reason::StaleControl));
         }
+    }
+    if before.stop_reason.is_none() && state.stop_reason == Some(ExecStopReason::Interrupted) {
+        record.interrupted_with_final_seq = true;
     }
     if state.released {
         if before.phase != ExecPhase::Finished {

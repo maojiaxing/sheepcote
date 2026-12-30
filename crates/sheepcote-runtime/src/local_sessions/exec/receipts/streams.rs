@@ -218,6 +218,27 @@ impl Worker<'_> {
     }
 }
 
+impl Record {
+    pub(super) fn output_state(&self) -> Result<(&ExecExecution, bool)> {
+        let Receipt::Accepted {
+            execution: Some(state),
+            ..
+        } = &self.receipt
+        else {
+            return Err(fail(Reason::NotFound));
+        };
+        // A crash can lose output beyond the last durable control fact, even at an equal cursor.
+        let tail_unknown = match state.stop_reason {
+            None => state.phase == ExecPhase::Unknown,
+            Some(ExecStopReason::Interrupted) => {
+                !self.before_spawn && !self.interrupted_with_final_seq
+            }
+            _ => false,
+        };
+        Ok((state, tail_unknown))
+    }
+}
+
 pub(in crate::local_sessions::exec) fn output_attach(
     db: &Database,
     worker: &Worker<'_>,
@@ -230,14 +251,8 @@ pub(in crate::local_sessions::exec) fn output_attach(
     record
         .visibility
         .authorize(crate::local_sessions::exec::profile_filter(worker.ctx))?;
-    let Receipt::Accepted {
-        execution: Some(state),
-        ..
-    } = record.receipt
-    else {
-        return Err(fail(Reason::NotFound));
-    };
-    let log = worker.output(&state)?;
+    let (state, tail_unknown) = record.output_state()?;
+    let log = worker.output(state)?;
     let (last, first) = match &log {
         Some(log) => log.bounds(),
         None => (counter(&state.last_seq)?, None),
@@ -247,8 +262,7 @@ pub(in crate::local_sessions::exec) fn output_attach(
         return Err(fail(Reason::CursorGap));
     }
     let earliest = first.unwrap_or_else(|| last.saturating_add(1));
-    let truncated =
-        after.saturating_add(1) < earliest || (log.is_none() && state.phase == ExecPhase::Unknown);
+    let truncated = after.saturating_add(1) < earliest || (log.is_none() && tail_unknown);
     let channel = Stream::open(worker, lease, move |stream| async move {
         let Some(log) = log else { return Ok(()) };
         let mut cursor = after.max(earliest - 1);

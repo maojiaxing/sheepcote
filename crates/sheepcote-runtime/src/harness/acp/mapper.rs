@@ -1666,17 +1666,13 @@ impl AcpEventMapper {
                     vec![AgentTurnStreamEvent::PlanUpdated { entries }]
                 }
             }
-            "usage_update" => {
+            "usage_update" if self.capturing_turn => {
                 let usage = parse_usage_update(update);
                 if has_any_usage(&usage) {
                     if scope.is_root() {
                         self.merge_usage(&usage);
                     }
-                    if self.capturing_turn {
-                        vec![AgentTurnStreamEvent::UsageReported { usage }]
-                    } else {
-                        Vec::new()
-                    }
+                    vec![AgentTurnStreamEvent::UsageReported { usage }]
                 } else {
                     Vec::new()
                 }
@@ -1734,7 +1730,7 @@ impl AcpEventMapper {
         synthetic_announcements
     }
 
-    fn merge_usage(&mut self, incoming: &AgentUsageInfo) {
+    pub(super) fn merge_usage(&mut self, incoming: &AgentUsageInfo) {
         let cur = self
             .latest_usage
             .get_or_insert_with(AgentUsageInfo::default);

@@ -90,9 +90,18 @@ impl Managed {
 }
 
 impl AcpHarness {
-    pub(in crate::harness) fn with_legacy_claim(&self, claim: WorkspaceClaim) -> Self {
+    pub(in crate::harness) fn with_legacy_claim(
+        &self,
+        claim: WorkspaceClaim,
+        command: ResolvedAcpCommand,
+        key: String,
+    ) -> Self {
         Self {
-            legacy_claim: Some(claim),
+            legacy: Some(LegacyLaunch {
+                claim,
+                command,
+                key,
+            }),
             ..self.clone()
         }
     }

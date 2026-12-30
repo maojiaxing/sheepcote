@@ -6,18 +6,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WriteScope {
     roots: Vec<Root>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Root {
     dir: PathBuf,
     git: Option<Git>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Git {
     // Linked worktrees have distinct gitdirs even when they share a commondir.
     gitdir: PathBuf,
@@ -44,6 +44,19 @@ impl WriteScope {
             });
         }
         Ok(Self { roots })
+    }
+
+    pub(crate) fn legacy(mut self) -> Self {
+        // Legacy launchers do not isolate refs/objects across worktrees.
+        for i in 0..self.roots.len() {
+            if let Some(git) = &self.roots[i].git {
+                self.roots.push(Root {
+                    dir: git.common.clone(),
+                    git: None,
+                });
+            }
+        }
+        self
     }
 
     fn overlaps(&self, other: &Self) -> bool {
@@ -143,7 +156,6 @@ pub(crate) struct WorkspaceGate(Arc<Mutex<Vec<Arc<Lease>>>>);
 
 struct Lease {
     scope: WriteScope,
-    legacy: bool,
     quarantined: AtomicBool,
 }
 
@@ -155,6 +167,15 @@ pub(crate) struct WorkspaceClaim {
 }
 
 impl WorkspaceClaim {
+    pub(crate) fn scope(&self) -> &WriteScope {
+        &self.lease.scope
+    }
+
+    // Only the gate and this owner may remain before transferring or spawning a writer.
+    pub(crate) fn exclusive(&self) -> bool {
+        Arc::strong_count(&self.lease) == 2 && !self.lease.quarantined.load(Ordering::Acquire)
+    }
+
     pub(crate) fn quarantine(&self) {
         self.lease.quarantined.store(true, Ordering::Release);
     }
@@ -167,35 +188,14 @@ impl WorkspaceGate {
     }
 
     pub(crate) fn try_claim(&self, scope: WriteScope) -> Option<WorkspaceClaim> {
-        self.claim(scope, false)
-    }
-
-    pub(crate) fn try_claim_legacy(&self, mut scope: WriteScope) -> Option<WorkspaceClaim> {
-        // Legacy launchers do not promise to isolate refs/objects across worktrees.
-        for i in 0..scope.roots.len() {
-            if let Some(git) = &scope.roots[i].git {
-                scope.roots.push(Root {
-                    dir: git.common.clone(),
-                    git: None,
-                });
-            }
-        }
-        self.claim(scope, true)
-    }
-
-    fn claim(&self, scope: WriteScope, legacy: bool) -> Option<WorkspaceClaim> {
         let mut active = self.0.lock().unwrap();
         active
             .retain(|held| Arc::strong_count(held) > 1 || held.quarantined.load(Ordering::Acquire));
-        if active
-            .iter()
-            .any(|held| !(legacy && held.legacy) && scope.overlaps(&held.scope))
-        {
+        if active.iter().any(|held| scope.overlaps(&held.scope)) {
             return None;
         }
         let lease = Arc::new(Lease {
             scope,
-            legacy,
             quarantined: AtomicBool::new(false),
         });
         active.push(lease.clone());
@@ -235,14 +235,14 @@ mod tests {
     }
 
     #[test]
-    fn unknown_legacy_exit_keeps_the_managed_gate_closed() {
+    fn unknown_legacy_exit_keeps_both_paths_closed() {
         let tmp = tempfile::tempdir().unwrap();
         let gate = WorkspaceGate::default();
-        let legacy = gate.try_claim_legacy(scope(tmp.path())).unwrap();
+        let legacy = gate.try_claim(scope(tmp.path()).legacy()).unwrap();
         legacy.quarantine();
         drop(legacy);
         assert!(gate.try_claim(scope(tmp.path())).is_none());
-        assert!(gate.try_claim_legacy(scope(tmp.path())).is_some());
+        assert!(gate.try_claim(scope(tmp.path()).legacy()).is_none());
     }
 
     #[cfg(unix)]
@@ -275,7 +275,7 @@ mod tests {
         let b = mkdir(linked.join("b"));
         let gate = WorkspaceGate::shared();
         let _held = WorkspaceGate::shared().try_claim(scope(&a)).unwrap();
-        assert!(gate.try_claim_legacy(scope(&main)).is_none());
+        assert!(gate.try_claim(scope(&main).legacy()).is_none());
         assert!(gate.try_claim(scope(&b)).is_none());
         assert!(gate.try_claim(scope(&main)).is_some());
         for path in [common, refs, gitdir] {
@@ -302,19 +302,20 @@ mod tests {
     }
 
     #[test]
-    fn legacy_is_compatible_only_with_legacy_on_overlapping_scopes() {
+    fn legacy_claim_blocks_all_overlapping_writers_until_last_owner_exits() {
         let tmp = tempfile::tempdir().unwrap();
         let scope = scope(tmp.path());
         let gate = WorkspaceGate::default();
-        let a = gate.try_claim_legacy(WriteScope::all()).unwrap();
-        let b = gate.try_claim_legacy(scope.clone()).unwrap();
-        assert!(gate.try_claim(scope.clone()).is_none());
+        let a = gate.try_claim(scope.clone().legacy()).unwrap();
+        let warm = a.clone();
+        assert!(!a.exclusive());
         drop(a);
-        assert!(gate.try_claim(WriteScope::all()).is_none());
-        drop(b);
+        assert!(warm.exclusive());
+        assert!(gate.try_claim(scope.clone().legacy()).is_none());
+        assert!(gate.try_claim(scope.clone()).is_none());
+        drop(warm);
         let _managed = gate.try_claim(WriteScope::all()).unwrap();
-        assert!(gate.try_claim_legacy(scope.clone()).is_none());
-        assert!(gate.try_claim(scope).is_none());
+        assert!(gate.try_claim(scope.legacy()).is_none());
     }
 
     #[test]

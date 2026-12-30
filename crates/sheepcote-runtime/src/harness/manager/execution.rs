@@ -7,7 +7,6 @@ use crate::harness::workspace::{WorkspaceClaim, WriteScope};
 use crate::local_sessions::exec::{Execution, Worker};
 use sheepcote_proto::methods::{ExecSessionOpenValue, ExecStartParams};
 use sheepcote_proto::ExecErrorReason as Reason;
-use std::path::Path;
 use tokio::sync::watch;
 
 // Replacing a semaphore on config reload would lose outstanding (including quarantined) permits.
@@ -133,28 +132,33 @@ impl HarnessManager {
         Ok(())
     }
 
-    pub(super) fn legacy_harness(
+    pub(super) async fn legacy_harness(
         &self,
         harness: &AcpHarness,
-        cwd: &Path,
-        dirs: &[PathBuf],
-        access: AgentAccessLevel,
+        session_id: &str,
+        context: &ResolvedTurnContext,
+        model: Option<&str>,
+        fork: Option<&WorkerSessionForkParams>,
     ) -> Result<AcpHarness, RpcError> {
+        let (cwd, dirs, _, access, env, servers) = context;
+        let (command, key) = harness.launch(model, cwd, dirs, *access, env, servers);
         // Even a legacy "read_only" request may use a launcher with no hard sandbox.
-        let scope = if access == AgentAccessLevel::Full {
+        let scope = if *access == AgentAccessLevel::Full {
             WriteScope::all()
         } else {
             WriteScope::resolve(cwd, dirs).unwrap_or_else(|_| WriteScope::all())
         };
-        let claim = self
-            .inner
-            .workspaces
-            .try_claim_legacy(scope)
-            .ok_or_else(|| {
-                RpcError::from_kind(ErrorKind::Busy, "workspace reserved by managed execution")
-                    .with_retry_after(500)
-            })?;
-        Ok(harness.with_legacy_claim(claim))
+        let claim = harness
+            .pool()
+            .legacy_workspace(
+                &self.inner.workspaces,
+                scope.legacy(),
+                session_id,
+                &key,
+                fork,
+            )
+            .await?;
+        Ok(harness.with_legacy_claim(claim, command, key))
     }
 
     pub(crate) fn reserve_execution(

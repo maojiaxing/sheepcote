@@ -628,8 +628,21 @@ async fn worker_sigkill_reconciles_without_reprompt() {
     let mut child = spawn_worker(root);
     let a = Control::acquire(local(root).await).await;
     let binding = a.open(root).await;
-    let op = a.start(&binding, "A").await;
+    let op = a.start(&binding, "tail").await;
     let first = a.wait_for(&op, "input_ack").await;
+    // Emit output strictly after the last durable control fact, then crash before finish.
+    std::fs::write(root.join("emit_tail"), "").unwrap();
+    let live_seq = timeout(WAIT, async {
+        loop {
+            let live = a.wait_for(&op, "input_ack").await;
+            if live["execution"]["last_seq"] != first["execution"]["last_seq"] {
+                break live["execution"]["last_seq"].clone();
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     let trace = root.join("trace");
     let event: Value = serde_json::from_str(
         std::fs::read_to_string(&trace)
@@ -658,6 +671,19 @@ async fn worker_sigkill_reconciles_without_reprompt() {
     assert_eq!(recovered["value"], first["value"]);
     assert_eq!(recovered["execution"]["stop_reason"], "interrupted");
     assert_eq!(recovered["execution"]["effects"], "unknown");
+    let last = &recovered["execution"]["last_seq"];
+    assert_ne!(last, &live_seq);
+    let attach = |after: &Value| {
+        call(
+            &b.c,
+            "output_attach",
+            json!({
+                "scope":b.scope,"start_id":op,"after_seq":after
+            }),
+        )
+    };
+    assert_eq!(attach(last).await.unwrap()["truncated"], true);
+    assert_eq!(attach(&live_seq).await.unwrap_err(), "cursor_gap");
     let next = b.start(&b.open(root).await, "done").await;
     assert_eq!(
         b.wait_for(&next, "released").await["execution"]["stop_reason"],

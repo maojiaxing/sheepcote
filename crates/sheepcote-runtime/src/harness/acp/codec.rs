@@ -107,6 +107,20 @@ impl StderrRing {
 type RpcReplyResult = Result<Value, (i32, String)>;
 type PendingReplies = Arc<Mutex<HashMap<i64, oneshot::Sender<RpcReplyResult>>>>;
 
+// Drop without exit evidence (including an aborted reaper) must not admit a new writer.
+#[derive(Default)]
+pub(super) struct LegacyWriter {
+    pub(super) claim: Option<WorkspaceClaim>,
+}
+
+impl Drop for LegacyWriter {
+    fn drop(&mut self) {
+        if let Some(claim) = &self.claim {
+            claim.quarantine();
+        }
+    }
+}
+
 /// Bidirectional NDJSON JSON-RPC 2.0 connection to a spawned ACP child process.
 pub struct AcpConn {
     write_tx: mpsc::Sender<String>,
@@ -121,7 +135,7 @@ pub struct AcpConn {
     child: Arc<Mutex<Option<Child>>>,
     termination: OnceLock<Shared<oneshot::Receiver<bool>>>,
     pub(super) execution: OnceLock<Execution>,
-    pub(super) legacy_claim: OnceLock<WorkspaceClaim>,
+    pub(super) writer: Mutex<LegacyWriter>,
 }
 
 impl AcpConn {
@@ -344,7 +358,7 @@ impl AcpConn {
             child: Arc::new(Mutex::new(Some(child))),
             termination: OnceLock::new(),
             execution: OnceLock::new(),
-            legacy_claim: OnceLock::new(),
+            writer: Mutex::default(),
         }))
     }
 
@@ -457,7 +471,8 @@ impl AcpConn {
             let child = Arc::clone(&self.child);
             #[cfg(windows)]
             let job = Arc::clone(&self.job_handle);
-            let claim = self.legacy_claim.get().cloned();
+            // Status readers can retain the connection after the process has exited.
+            let mut writer = std::mem::take(&mut *self.writer.lock().unwrap());
             let (tx, rx) = oneshot::channel();
             tokio::spawn(async move {
                 let exited = terminate_child(
@@ -466,11 +481,10 @@ impl AcpConn {
                     job,
                 )
                 .await;
-                if !exited {
-                    if let Some(claim) = claim {
-                        claim.quarantine();
-                    }
+                if exited {
+                    writer.claim.take();
                 }
+                drop(writer);
                 let _ = tx.send(exited);
             });
             rx.shared()
@@ -575,6 +589,8 @@ async fn terminate_child(
 mod tests {
     use super::*;
 
+    use crate::harness::workspace::{WorkspaceGate, WriteScope};
+
     fn spawn_reader() -> Arc<AcpConn> {
         AcpConn::spawn(
             "/bin/sh",
@@ -589,6 +605,8 @@ mod tests {
     #[tokio::test]
     async fn cancelled_waiter_and_sync_shutdown_share_one_reap() {
         let conn = spawn_reader();
+        let gate = WorkspaceGate::default();
+        conn.writer.lock().unwrap().claim = gate.try_claim(WriteScope::all());
         let pid = Pid::from_raw(conn.child_pid().unwrap() as i32);
         let mut first = Box::pin(conn.terminate_and_wait());
         assert!(futures::poll!(&mut first).is_pending());
@@ -600,6 +618,7 @@ mod tests {
         assert_eq!(leader_exited(pid), Err(Errno::ECHILD));
         assert_eq!(killpg(pid, None), Err(Errno::ESRCH));
         assert!(signal_group(&conn.child, Signal::SIGKILL).is_none());
+        assert!(gate.try_claim(WriteScope::all()).is_some());
         assert!(conn.terminate_and_wait().await);
     }
 
@@ -609,6 +628,8 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
 
         let conn = spawn_reader();
+        let gate = WorkspaceGate::default();
+        conn.writer.lock().unwrap().claim = gate.try_claim(WriteScope::all());
         let group = Pid::from_raw(conn.child_pid().unwrap() as i32);
         // Own the other group member so the test, not PID 1, controls when it is reaped.
         let mut member = Command::new("/bin/sh")
@@ -643,6 +664,8 @@ mod tests {
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         assert_eq!(killpg(group, None), Err(Errno::ESRCH));
         assert!(!conn.terminate_and_wait().await);
+        drop(conn);
+        assert!(gate.try_claim(WriteScope::all()).is_none());
     }
 }
 

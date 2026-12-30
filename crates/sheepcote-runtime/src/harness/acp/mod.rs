@@ -32,8 +32,9 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sheepcote_core::config::{AgentModelStrategy, AgentProfileConfig};
 use sheepcote_proto::methods::{
-    AgentHarnessCapabilities, AgentProfileInfo, AgentProfileSource, AgentResumeReplayMode,
-    AgentSubagentStatusResult, AgentTurnPhase, AgentTurnStreamEvent, McpServerSpec,
+    AgentAccessLevel, AgentHarnessCapabilities, AgentProfileInfo, AgentProfileSource,
+    AgentResumeReplayMode, AgentSubagentStatusResult, AgentTurnPhase, AgentTurnStreamEvent,
+    McpServerSpec,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,11 +53,18 @@ struct ProbeCache {
     capabilities: AgentHarnessCapabilities,
 }
 
+#[derive(Clone)]
+struct LegacyLaunch {
+    claim: crate::harness::workspace::WorkspaceClaim,
+    command: ResolvedAcpCommand,
+    key: String,
+}
+
 /// First-class ACP v1/v2 `Harness` implementation.
 #[derive(Clone)]
 pub struct AcpHarness {
     managed: Option<Arc<managed::Managed>>,
-    legacy_claim: Option<crate::harness::workspace::WorkspaceClaim>,
+    legacy: Option<LegacyLaunch>,
     profile_id: String,
     profile: AgentProfileConfig,
     pool: AcpPool,
@@ -79,7 +87,7 @@ impl AcpHarness {
             .max(1);
         Self {
             managed: None,
-            legacy_claim: None,
+            legacy: None,
             profile_id,
             profile,
             pool: AcpPool::new(Duration::from_secs(idle_s)),
@@ -117,6 +125,33 @@ impl AcpHarness {
         self.pool.retire_all().await;
     }
 
+    pub(super) fn launch(
+        &self,
+        model: Option<&str>,
+        cwd: &Path,
+        dirs: &[PathBuf],
+        access: AgentAccessLevel,
+        env: &BTreeMap<String, String>,
+        servers: &[McpServerSpec],
+    ) -> (ResolvedAcpCommand, String) {
+        // Use the exact command and pool key checked at workspace admission.
+        if let Some(legacy) = &self.legacy {
+            return (legacy.command.clone(), legacy.key.clone());
+        }
+        let command = resolve_acp_command(&self.profile, model, dirs, access);
+        let fingerprint = binary_fingerprint(&command.program, env.get("PATH").map(String::as_str));
+        let key = compute_launch_key(
+            &self.profile_id,
+            &command.program,
+            &command.args,
+            cwd,
+            env,
+            servers,
+            &fingerprint,
+        );
+        (command, key)
+    }
+
     fn update_probe_from_initialize(&self, info: &NegotiatedAgentInfo) {
         let mut caps = info.capabilities.clone();
         caps.read_only_cli_enforced = read_only_cli_enforced(&self.profile);
@@ -148,6 +183,12 @@ impl AcpHarness {
                     .spawn(command, cwd, env, collect_mcp_secrets(servers))
                     .await?
             } else {
+                // A retired warm writer may still be draining or quarantined after checkout.
+                if self.legacy.as_ref().is_some_and(|l| !l.claim.exclusive()) {
+                    return Err(HarnessError::Unavailable(
+                        "previous ACP writer not released".into(),
+                    ));
+                }
                 let conn = AcpConn::spawn(
                     &command.program,
                     &command.args,
@@ -155,9 +196,9 @@ impl AcpHarness {
                     env,
                     collect_mcp_secrets(servers),
                 )?;
-                if let Some(claim) = &self.legacy_claim {
+                if let Some(legacy) = &self.legacy {
                     // Idle legacy ACP may still own detached writers.
-                    let _ = conn.legacy_claim.set(claim.clone());
+                    conn.writer.lock().unwrap().claim = Some(legacy.claim.clone());
                 }
                 conn
             };
@@ -853,23 +894,15 @@ impl Harness for AcpHarness {
         &self,
         req: ForkSessionRequest,
     ) -> Result<ForkSessionResult, HarnessError> {
-        let resolved = resolve_acp_command(
-            &self.profile,
+        let (resolved, launch_key) = self.launch(
             req.model.as_deref(),
+            &req.cwd,
             &req.extra_dirs,
             req.access,
-        );
-        let env_path = req.env.get("PATH").map(String::as_str);
-        let binary_fp = binary_fingerprint(&resolved.program, env_path);
-        let launch_key = compute_launch_key(
-            &self.profile_id,
-            &resolved.program,
-            &resolved.args,
-            &req.cwd,
             &req.env,
             &req.mcp_servers,
-            &binary_fp,
         );
+        let env_path = req.env.get("PATH").map(String::as_str);
 
         let (existing, gen) = self.pool.checkout(&req.new_session_id, &launch_key).await;
         let mut entry = match existing {
@@ -889,7 +922,7 @@ impl Harness for AcpHarness {
         };
 
         if !entry.agent_info.capabilities.supports_fork {
-            self.pool.release(entry, gen, false).await;
+            self.pool.release(entry, gen, true).await;
             return Err(HarnessError::Unsupported(
                 "ACP agent does not advertise session/fork".into(),
             ));
@@ -908,7 +941,7 @@ impl Harness for AcpHarness {
         let val = match fork_res {
             Ok(v) => v,
             Err((-32601, _)) => {
-                self.pool.release(entry, gen, false).await;
+                self.pool.release(entry, gen, true).await;
                 return Err(HarnessError::Unsupported(
                     "ACP agent returned MethodNotFound for session/fork".into(),
                 ));
@@ -955,23 +988,15 @@ impl Harness for AcpHarness {
         bridges: HostBridges,
     ) -> Result<TurnOutcome, HarnessError> {
         let t0 = Instant::now();
-        let resolved = resolve_acp_command(
-            &self.profile,
+        let (resolved, launch_key) = self.launch(
             req.model.as_deref(),
+            &req.cwd,
             &req.extra_dirs,
             req.access,
-        );
-        let env_path = req.env.get("PATH").map(String::as_str);
-        let binary_fp = binary_fingerprint(&resolved.program, env_path);
-        let launch_key = compute_launch_key(
-            &self.profile_id,
-            &resolved.program,
-            &resolved.args,
-            &req.cwd,
             &req.env,
             &req.mcp_servers,
-            &binary_fp,
         );
+        let env_path = req.env.get("PATH").map(String::as_str);
 
         // 1) Acquire warm process or spawn & initialize a fresh one
         let (existing, gen) = self.pool.checkout(&req.session_id, &launch_key).await;
@@ -1496,6 +1521,13 @@ impl Harness for AcpHarness {
                 entry.config_options = options;
                 entry.applied_options = AppliedSessionOptions::default();
             }
+            if let Some(usage) = prompt_result
+                .as_ref()
+                .ok()
+                .and_then(|v| v["usage"].as_object())
+            {
+                m.merge_usage(&mapper::parse_usage_update(usage));
+            }
             (m.take_final_text(), m.latest_usage())
         };
 
@@ -1509,16 +1541,11 @@ impl Harness for AcpHarness {
                     .and_then(Value::as_str)
                     .unwrap_or("end_turn")
                     .to_string();
-                let resp_usage = val
-                    .get("usage")
-                    .and_then(Value::as_object)
-                    .map(mapper::parse_usage_update)
-                    .or(usage);
                 Ok(TurnOutcome {
                     native_session_id: Some(native_sid),
                     stop_reason,
                     final_text,
-                    usage: resp_usage,
+                    usage,
                     duration_ms: t0.elapsed().as_millis() as u64,
                     refused_actions: Vec::new(),
                 })

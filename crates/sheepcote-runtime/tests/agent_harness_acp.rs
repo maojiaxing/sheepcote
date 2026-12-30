@@ -40,6 +40,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+// Each warm writer needs its own root. The enclosing test TempDir removes them all.
+fn independent_workspace(root: &Path) -> PathBuf {
+    tempfile::tempdir_in(root).unwrap().keep()
+}
+
 struct DummyClientHandler;
 
 #[async_trait]
@@ -1872,7 +1877,7 @@ async fn cloud_worker_phase2_e2e_streams_takeover_idempotency_acl_mcp_and_via() 
         "via-node".into(),
         WorkerConfig {
             state_dir: dir.path().join("via_worker_state"),
-            machine_allowed_roots: vec![workdir.clone()],
+            machine_allowed_roots: vec![independent_workspace(dir.path())],
             agent_profiles: via_profiles,
             ..Default::default()
         },
@@ -2551,13 +2556,14 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
     assert_eq!(err_bad_exec.kind(), ErrorKind::Forbidden);
 
     // 3) Declared `mcp_refs` `stdio` MCP IN `allowed_exec_prefixes` succeeds + Worker dedup replays `turn_id`!
+    let dedup_dir = independent_workspace(&workdir);
     let r1 = mgr
         .turn_start(WorkerTurnStartParams {
             turn_id: "agt_3".into(),
             session_id: "ags_dedup".into(),
             profile_id: "mock".into(),
             native_session_id: None,
-            cwd: Some(workdir.to_string_lossy().into_owned()),
+            cwd: Some(dedup_dir.to_string_lossy().into_owned()),
             extra_dirs: vec![],
             prompt: vec![AgentPromptBlock::Text {
                 text: "CMD:SLOW".into(),
@@ -2596,7 +2602,7 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             session_id: "ags_dedup".into(),
             profile_id: "mock".into(),
             native_session_id: None,
-            cwd: Some(workdir.to_string_lossy().into_owned()),
+            cwd: Some(dedup_dir.to_string_lossy().into_owned()),
             extra_dirs: vec![],
             prompt: vec![AgentPromptBlock::Text {
                 text: "CMD:SLOW".into(),
@@ -2639,7 +2645,11 @@ async fn worker_mcp_hard_defense_global_budget_and_worker_dedup() {
             session_id: sid,
             profile_id: "mock".into(),
             native_session_id: None,
-            cwd: Some(workdir.to_string_lossy().into_owned()),
+            cwd: Some(
+                independent_workspace(&workdir)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             extra_dirs: vec![],
             prompt: vec![AgentPromptBlock::Text {
                 text: "CMD:HUGE".into(),
@@ -3057,7 +3067,7 @@ async fn ewe_p0_turn_get_live_evicted_interrupted_and_auth_isolation() {
                 "agent.session_open",
                 json!({
                     "profile_id": "mock",
-                    "cwd": workdir.to_string_lossy()
+                    "cwd": independent_workspace(&workdir).to_string_lossy()
                 }),
             ),
         )
@@ -3187,12 +3197,12 @@ async fn ewe_p0_turn_get_live_evicted_interrupted_and_auth_isolation() {
                 RpcRequest::new(
                     RpcId::Number(10 + i),
                     "agent.session_open",
-                    json!({ "profile_id": "mock", "cwd": workdir.to_string_lossy() }),
+                    json!({ "profile_id": "mock", "cwd": independent_workspace(&workdir).to_string_lossy() }),
                 ),
             )
             .await;
         let s_rec: AgentSessionRecord = serde_json::from_value(s_r.result.unwrap()).unwrap();
-        let _ = worker
+        let started = worker
             .dispatch(
                 &alice_ctx,
                 RpcRequest::new(
@@ -3206,6 +3216,7 @@ async fn ewe_p0_turn_get_live_evicted_interrupted_and_auth_isolation() {
                 ),
             )
             .await;
+        assert!(started.error.is_none(), "{:?}", started.error);
         for _ in 0..80 {
             if worker.harness.active_turn_ids().is_empty() {
                 break;
@@ -3265,7 +3276,7 @@ async fn ewe_p0_turn_get_live_evicted_interrupted_and_auth_isolation() {
             RpcRequest::new(
                 RpcId::Number(40),
                 "agent.session_open",
-                json!({ "profile_id": "mock", "cwd": workdir.to_string_lossy() }),
+                json!({ "profile_id": "mock", "cwd": independent_workspace(&workdir).to_string_lossy() }),
             ),
         )
         .await;
@@ -3577,7 +3588,7 @@ async fn ewe_p1_session_mcp_servers_r6_defense_isolation_and_cleanup() {
 
     let run_mcp_session = |handle: &str| {
         let client = client.clone();
-        let workdir = workdir.clone();
+        let workdir = independent_workspace(&workdir);
         let handle = handle.to_string();
         async move {
             let open_r = client
@@ -4231,12 +4242,13 @@ async fn hosted_subagent_semaphore_isolation_depth_access_guard_and_cascade_canc
     }));
 
     // Start slow root turn consuming the sole root permit
+    let root_workspace = independent_workspace(&workdir);
     mgr.turn_start(WorkerTurnStartParams {
         turn_id: "t_root".into(),
         session_id: "s_root".into(),
         profile_id: "mock".into(),
         native_session_id: None,
-        cwd: Some(workdir.to_string_lossy().into_owned()),
+        cwd: Some(root_workspace.to_string_lossy().into_owned()),
         extra_dirs: vec![],
         prompt: vec![AgentPromptBlock::Text {
             text: "CMD:SLOW".into(),
@@ -4268,7 +4280,11 @@ async fn hosted_subagent_semaphore_isolation_depth_access_guard_and_cascade_canc
             session_id: "s_root2".into(),
             profile_id: "mock".into(),
             native_session_id: None,
-            cwd: Some(workdir.to_string_lossy().into_owned()),
+            cwd: Some(
+                independent_workspace(&workdir)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             extra_dirs: vec![],
             prompt: vec![AgentPromptBlock::Text { text: "hi".into() }],
             model: None,
@@ -4292,13 +4308,13 @@ async fn hosted_subagent_semaphore_isolation_depth_access_guard_and_cascade_canc
         .unwrap_err();
     assert_eq!(root2_err.kind(), ErrorKind::Busy);
 
-    // Starting a child turn while root is running MUST SUCCEED (no deadlock!)
-    mgr.turn_start(WorkerTurnStartParams {
+    // A child permit never authorizes a second writer in the same workspace.
+    let mut child = WorkerTurnStartParams {
         turn_id: "t_child".into(),
         session_id: "s_child".into(),
         profile_id: "mock".into(),
         native_session_id: None,
-        cwd: Some(workdir.to_string_lossy().into_owned()),
+        cwd: Some(root_workspace.to_string_lossy().into_owned()),
         extra_dirs: vec![],
         prompt: vec![AgentPromptBlock::Text {
             text: "CMD:SLOW".into(),
@@ -4319,9 +4335,15 @@ async fn hosted_subagent_semaphore_isolation_depth_access_guard_and_cascade_canc
         parent_tool_call_id: Some("tc_spawn_1".into()),
         role_label: Some("Explorer".into()),
         resume_replay: AgentResumeReplayMode::None,
-    })
-    .await
-    .unwrap();
+    };
+    let err = mgr.turn_start(child.clone()).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Busy);
+    child.cwd = Some(
+        independent_workspace(&workdir)
+            .to_string_lossy()
+            .into_owned(),
+    );
+    mgr.turn_start(child).await.unwrap();
 
     // Parent turn cancel MUST cascade to child turn
     let cancel_res = mgr
@@ -4810,6 +4832,19 @@ rl.on("line", (line) => {
     }
     assert!(mgr.active_turn_ids().is_empty());
 
+    // Reject stale native IDs and unsupported forks without losing the warm children.
+    for (native, expected) in [
+        ("stale", ErrorKind::Busy),
+        ("v2_root", ErrorKind::UnsupportedMode),
+    ] {
+        let fork = serde_json::from_value(json!({
+            "from_session_id":"s_v2", "from_native_session_id":native,
+            "new_session_id":"s_fork", "profile_id":"v2sub", "access":"workspace", "cwd":workdir
+        }))
+        .unwrap();
+        assert_eq!(mgr.fork_session(fork).await.unwrap_err().kind(), expected);
+    }
+
     // Turn 2: reuse warm connection, attach stream, test capability-gated CancelSubagent
     mgr.turn_start(WorkerTurnStartParams {
         turn_id: "t_v2_2".into(),
@@ -5175,7 +5210,9 @@ rl.on("line", async (line) => {{
     .unwrap();
 
     let mut profiles = BTreeMap::new();
-    profiles.insert("bgv2".into(), make_mock_profile(&script));
+    let mut profile = make_mock_profile(&script);
+    profile.access_args.read_only = vec!["--read-only".into()];
+    profiles.insert("bgv2".into(), profile);
     let worker = WorkerRuntime::new(
         "local".into(),
         WorkerConfig {
@@ -5224,6 +5261,7 @@ rl.on("line", async (line) => {{
                 json!({
                     "machine": "local",
                     "profile_id": "bgv2",
+                    "access": "workspace",
                     "cwd": workdir.to_string_lossy()
                 }),
             )
@@ -5241,6 +5279,7 @@ rl.on("line", async (line) => {{
                 json!({
                     "session_id": sess_rec.session_id,
                     "prompt": [{ "type": "text", "text": "launch bg watcher" }],
+                    "access": "workspace",
                     "approval_mode": "interactive",
                     "permission_timeout_ms": 10000
                 }),
@@ -5296,6 +5335,26 @@ rl.on("line", async (line) => {{
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(worker.harness.active_turn_ids().is_empty());
+
+    // Neither a fork nor an incompatible launch may retire the detached writer.
+    let fork = worker
+        .harness
+        .fork_session(
+            serde_json::from_value(json!({
+                "from_session_id":sess_rec.session_id, "from_native_session_id":"v2_bg_root",
+                "new_session_id":"bg_fork", "profile_id":"bgv2", "access":"workspace", "cwd":workdir
+            }))
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(fork.unwrap_err().kind(), ErrorKind::Busy);
+    let changed = serde_json::from_value(json!({
+        "session_id":sess_rec.session_id, "turn_id":"changed_launch", "profile_id":"bgv2",
+        "access":"read_only", "cwd":workdir, "prompt":[{"type":"text","text":"must not start"}]
+    }))
+    .unwrap();
+    let err = worker.harness.turn_start(changed).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Busy);
 
     // Now attach to the session-level stream via Cloud->Worker relay!
     let sess_att: AgentSessionAttachResult = serde_json::from_value(

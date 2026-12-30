@@ -3,10 +3,13 @@
 
 use crate::harness::acp::codec::AcpConn;
 use crate::harness::acp::mapper::{CommandSnapshot, NegotiatedAgentInfo, SubagentRegistry};
+use crate::harness::workspace::{WorkspaceClaim, WorkspaceGate, WriteScope};
+use crate::harness::WorkerSessionForkParams;
 use sha2::{Digest, Sha256};
 use sheepcote_proto::methods::{
     AgentAvailableCommand, AgentConfigOption, AgentModeState, AgentModelState, McpServerSpec,
 };
+use sheepcote_proto::rpc::{ErrorKind, RpcError};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -157,6 +160,67 @@ impl AcpPool {
 
     pub async fn generation(&self) -> u64 {
         self.inner.lock().await.retiring_generation
+    }
+
+    // The caller holds this session's lock. Never borrow a different session's idle writer.
+    pub(in crate::harness) async fn legacy_workspace(
+        &self,
+        gate: &WorkspaceGate,
+        scope: WriteScope,
+        session_id: &str,
+        launch_key: &str,
+        fork: Option<&WorkerSessionForkParams>,
+    ) -> Result<WorkspaceClaim, RpcError> {
+        let busy = || {
+            RpcError::from_kind(ErrorKind::Busy, "workspace reserved by another execution")
+                .with_retry_after(500)
+        };
+        let mut st = self.inner.lock().await;
+        if fork.is_some_and(|f| {
+            st.idle_by_session.contains_key(&f.new_session_id)
+                || st.active_conns.contains_key(&f.new_session_id)
+        }) {
+            return Err(busy());
+        }
+        if let Some(entry) = st.idle_by_session.get(session_id) {
+            {
+                let writer = entry.conn.writer.lock().unwrap();
+                let claim = writer.claim.as_ref().ok_or_else(busy)?;
+                if !claim.exclusive() {
+                    return Err(busy());
+                }
+                if fork.is_none() && claim.scope() == &scope && entry.launch_key == launch_key {
+                    return Ok(claim.clone());
+                }
+                // Never retire detached work to make room for a different writer.
+                if entry.has_active_background.load(Ordering::Acquire) {
+                    return Err(busy());
+                }
+                if let Some(fork) = fork {
+                    if entry.loaded_native_session_id.as_deref()
+                        != Some(&fork.from_native_session_id)
+                    {
+                        return Err(busy());
+                    }
+                    if !entry.agent_info.capabilities.supports_fork {
+                        return Err(RpcError::from_kind(
+                            ErrorKind::UnsupportedMode,
+                            "ACP agent does not advertise session/fork",
+                        ));
+                    }
+                    if claim.scope() != &scope {
+                        return gate.try_claim(scope).ok_or_else(busy);
+                    }
+                }
+            }
+            let mut old = st.idle_by_session.remove(session_id).unwrap();
+            drop(st);
+            old.cancel_idle_reaper();
+            if !old.conn.terminate_and_wait().await {
+                return Err(busy());
+            }
+        }
+        gate.try_claim(scope).ok_or_else(busy)
     }
 
     /// Checks out a matching healthy warm entry for `(session_id, launch_key)`.

@@ -546,6 +546,15 @@ async fn lost_commit_reconciles_locally_then_reconnects_without_reexecution() {
     let grant = ok(&limited, "control_acquire", req.clone()).await;
     req.as_object_mut().unwrap().remove("request_id");
     req["control_generation"] = grant["control_generation"].clone();
+    // A new lease for the same owner does not delegate the old controller's Profile.
+    start["scope"] = req.clone();
+    start["window_id"] = grant["window_id"].clone();
+    start["operation_id"] = id(91);
+    let denied = call(&limited, "agent.exec.start", start).await;
+    assert_eq!(
+        denied["error"]["data"]["details"]["reason"],
+        "access_denied"
+    );
     let denied = call(
         &limited,
         "agent.exec.watch",

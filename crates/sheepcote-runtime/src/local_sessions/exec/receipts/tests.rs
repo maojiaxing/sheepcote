@@ -834,6 +834,37 @@ fn recovery_releases_only_proven_unspawned_starts_and_rolls_back_atomically() {
 }
 
 #[test]
+fn restart_keeps_known_output_end_for_unspawned_and_live_interrupted_turns() {
+    for spawned in [false, true] {
+        let mut f = Fixture::new();
+        let accepted = f.request("start_a");
+        let id = &accepted["result"]["operation_id"];
+        if spawned {
+            f.edit_record(id, |r| r["before_spawn"] = json!(false));
+            f.prompt("start_a");
+            assert!(f
+                .change("start_a", |s| {
+                    s.phase = ExecPhase::Finished;
+                    s.stop_reason = Some(ExecStopReason::Interrupted);
+                    s.last_seq = 7.into();
+                })
+                .unwrap());
+            assert!(f.release("start_a"));
+        }
+        f.reopen(false);
+        let inner = f.store.inner.lock().unwrap();
+        let tx = inner.db.as_ref().unwrap().begin_write().unwrap();
+        let record = load(&tx, (OWNER, f.domain()), &parse(id).unwrap())
+            .unwrap()
+            .unwrap();
+        let (state, tail_unknown) = record.output_state().unwrap();
+        assert_eq!(state.stop_reason, Some(ExecStopReason::Interrupted));
+        assert_eq!(state.last_seq, if spawned { 7.into() } else { 0.into() });
+        assert!(!tail_unknown);
+    }
+}
+
+#[test]
 fn emergency_source_and_disposition_survive_restart_without_overwriting_target() {
     for (prior, disposition) in [
         ("none", "prevented"),

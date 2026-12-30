@@ -61,6 +61,9 @@ rl.on('line', line => {
   }}});
   if (m.method === 'session/new' || m.method === 'session/resume') {
     sid = p.sessionId || 'fixture-native-'+process.pid;
+    if (stage === 'usage' && m.method === 'session/resume') {
+      send({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'usage_update',inputTokens:900,outputTokens:800}}});
+    }
     if (p.mcpServers?.length) {
       if (stage === 'sc6') fs.writeFileSync(root+'/holding', String(process.pid));
       const [spec] = p.mcpServers;
@@ -69,10 +72,17 @@ rl.on('line', line => {
       child = require('child_process').spawn(spec.command, spec.args, {
         env:{...env,FIXTURE_ROOT:root,FIXTURE_STAGE:stage}, stdio:['pipe','pipe','inherit']
       });
+      // A restricted Windows Job may reject spawn or terminate the child before initialize.
+      let initialized = false;
+      const failed = () => { if (!initialized) process.exit(2); };
+      child.once('error', failed);
+      child.once('exit', failed);
+      child.stdin.once('error', failed);
       const write = msg => child.stdin.write(JSON.stringify({jsonrpc:'2.0',...msg})+'\n');
       require('readline').createInterface({input:child.stdout}).once('line', line => {
         const response = JSON.parse(line);
         if (response.id !== 1 || response.result.protocolVersion !== '2025-06-18') process.exit(2);
+        initialized = true;
         write({method:'notifications/initialized'});
         reply({sessionId:sid});
       });
@@ -100,9 +110,20 @@ rl.on('line', line => {
       return;
     }
     if (stage === 'session/load') return reply({stopReason:'end_turn'});
+    if (stage === 'usage' && text === 'A') {
+      send({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'usage_update',inputTokens:7,outputTokens:2,used:12,size:128}}});
+      reply({messageId:'msg-'+process.pid,usage:{outputTokens:3}});
+      return idle('end_turn');
+    }
     reply({messageId:'msg-'+process.pid});
     if (text === 'permission') return send({id:900,method:'session/request_permission',params:{sessionId:sid,subject:{type:'tool_call',toolCall:{toolCallId:'tool',title:'secret full command',kind:stage === 'sc6' ? 'read' : 'edit',locations:[{path:process.cwd()+'/file'}]}},options:[{optionId:'once',kind:'allow_once',name:'Allow once'},{optionId:'forever',kind:'allow_always',name:'Always'}]}});
     const chunk = value => send({method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:value}}}});
+    if (text === 'tail') {
+      const timer = setInterval(() => {
+        if (fs.existsSync(root+'/emit_tail')) { clearInterval(timer); chunk('tail'); }
+      }, 10);
+      return;
+    }
     if (text === 'flood') {
       for (let i=0; i<64; i++) chunk('x'.repeat(8192));
       return idle('end_turn');

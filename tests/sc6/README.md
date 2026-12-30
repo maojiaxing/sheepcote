@@ -19,8 +19,9 @@
 - Unix 上的 [Cloud V01–V08 和故障回归](../../crates/sheepcote-runtime/src/services/router/exec_tests.rs)在 `--lib` 中，不在 `cloud_worker_architecture` 测试二进制中。内存 framed 连接承载 Cloud → Worker，真实 Node 夹具记录 Prompt。测试推进已有租约和窗口，覆盖控制器替换、Worker 已提交而响应丢失、模拟本地凭据接管、重连、过期通道关闭和中继配额归零。不是实机断网或跨设备验收。
 - `parity_stage2_stub` 使用回环 SSH/WSS 和临时凭据：仅正确固定指纹的反向隧道报告 `authenticated_cloud()`；错误指纹连接失败，未固定指纹的连接和直连都不受信任。
 - [exec_linux](../exec_linux.rs) 使用实际 Unix socket、固定指纹的 SSH/WSS 和 Node。洪峰为 64 × 8192 字节，测试用 384 KiB 输出缓存、256 KiB 初始信用和 1 秒停滞阈值。不给信用的读者收到 `slow_consumer`；补充信用的读者读完截断后的连续后缀。客户端断开时保持隧道在线，等待中继对数和预留字节都降至零。
-- Worker 子进程是测试二进制中的 `WorkerRuntime`，不是 Supervisor 或正式 CLI。崩溃用例在收到输入确认后 SIGKILL，等原进程组消失后同库重启。短跑另用两次进程生命周期，每次 12 轮重新连接、接管、交替取消和正常完成，逐轮核对 Prompt 数和进程组退出。跳过前两轮预热后，FD 与 RSS 相对首个样本最多允许增加 3 个和 32 MiB。用 `cargo test --offline --locked -p sheepcote --test exec_linux repeated_reconnect -- --nocapture` 查看采样。这是泄漏回归阈值，不是长期内存上限。
-- Windows 原生验证另运行 `cargo test --offline --locked -p sheepcote-runtime --lib windows_job_retains_child_and_grandchild_after_launcher_exit`。该测试要求启动器先退出、子孙进程仍在同一 Job，终止后活动数归零。未在 Windows 运行不算通过，受管执行仍禁用。
+- Worker 子进程是测试二进制中的 `WorkerRuntime`，不是 Supervisor 或正式 CLI。崩溃用例在输入确认后再产生一段输出，确认内存水位推进后 SIGKILL，等原进程组消失后同库重启。按恢复水位重挂应报告截断，按崩溃前的更高水位重挂应返回 `cursor_gap`。短跑另用两次进程生命周期，每次 12 轮重新连接、接管、交替取消和正常完成，逐轮核对 Prompt 数和进程组退出。跳过前两轮预热后，FD 与 RSS 相对首个样本最多允许增加 3 个和 32 MiB。用 `cargo test --offline --locked -p sheepcote --test exec_linux repeated_reconnect -- --nocapture` 查看采样。这是泄漏回归阈值，不是长期内存上限。
+- ACP 回归覆盖旧热连接续接、同根互斥与后台任务保护，受管回合的用量合并与历史隔离，以及受限主体不能提升 Session 访问、伪造父链或借旧绑定绕过 Profile 限制。
+- Windows 原生验证需 `node.exe` 在 `PATH` 中，另运行 `cargo test --offline --locked -p sheepcote-runtime --lib windows_job_`。验证启动器先退出后子孙进程仍在同一 Job；普通 Job 中 Node ACP 可启动 MCP，单进程 Job 中 MCP 不能完成握手。各场景回收后活动进程数须归零。尚未在原生 Windows 验收，受管执行仍禁用。
 
 ## Worker → 本机 Pi ACP（可选独立探针，需在 Pi 之外运行）
 
