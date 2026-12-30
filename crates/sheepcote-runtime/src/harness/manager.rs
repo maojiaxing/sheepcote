@@ -46,6 +46,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+// Only for admission failures, never an error from a dispatched prompt.
+fn admission_retry(err: &RpcError) -> Option<Duration> {
+    let data = err.data.as_ref()?;
+    if data.kind != ErrorKind::Busy || !data.retryable {
+        return None;
+    }
+    data.retry_after_ms.map(Duration::from_millis)
+}
+
 /// Nested agent session env vars stripped before spawning child agents.
 const NESTED_AGENT_ENV_VARS: &[&str] = &["CLAUDECODE", "CODEX_THREAD_ID"];
 
@@ -178,8 +187,7 @@ struct ManagerInner {
     steer_queue: Mutex<HashMap<String, VecDeque<WorkerTurnStartParams>>>,
     turn_start_dedup: Mutex<HashMap<(String, String, String), DedupEntry<AgentTurnStartResult>>>,
     fork_dedup: Mutex<HashMap<(String, String, String), DedupEntry<ForkSessionResult>>>,
-    /// Serializes queue drain so two finishing turns never start the same queued prompt twice.
-    steer_drain: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+
     total_buffer_bytes: Arc<AtomicUsize>,
     next_attach_id: AtomicU64,
     event_cb: RwLock<Option<WorkerEventCallback>>,
@@ -221,7 +229,6 @@ impl HarnessManager {
                 steer_queue: Mutex::new(HashMap::new()),
                 turn_start_dedup: Mutex::new(HashMap::new()),
                 fork_dedup: Mutex::new(HashMap::new()),
-                steer_drain: Mutex::new(HashMap::new()),
                 total_buffer_bytes: Arc::new(AtomicUsize::new(0)),
                 next_attach_id: AtomicU64::new(1),
                 event_cb: RwLock::new(None),
@@ -362,6 +369,7 @@ impl HarnessManager {
     /// Synchronous shutdown invoked by `WorkerLifecycleGuard::shutdown_all`.
     pub fn shutdown_sync(&self) {
         self.stop_executions(true);
+        self.inner.steer_queue.lock().unwrap().clear();
         // Cancel all active turns
         let turns: Vec<Arc<ManagedTurn>> =
             self.inner.turns.lock().unwrap().values().cloned().collect();
@@ -380,8 +388,6 @@ impl HarnessManager {
             s.cancel.cancel();
             s.log.mark_finished();
         }
-        // Shutdown never resumes queued `turn_steer` prompts or retains ephemeral session MCPs.
-        self.inner.steer_queue.lock().unwrap().clear();
         self.inner.session_mcp_servers.lock().unwrap().clear();
         // Force-kill all active & retired ACP process groups immediately
         for p in self.inner.profiles.read().unwrap().values() {
@@ -400,6 +406,7 @@ impl HarnessManager {
     /// Async graceful shutdown for tests and controlled worker stop.
     pub async fn shutdown(&self) {
         self.stop_executions(false);
+        self.inner.steer_queue.lock().unwrap().clear();
         let turns: Vec<Arc<ManagedTurn>> =
             self.inner.turns.lock().unwrap().values().cloned().collect();
         for t in turns {
@@ -417,7 +424,6 @@ impl HarnessManager {
             s.cancel.cancel();
             s.log.mark_finished();
         }
-        self.inner.steer_queue.lock().unwrap().clear();
         self.inner.session_mcp_servers.lock().unwrap().clear();
         let harnesses: Vec<Arc<AcpHarness>> = self
             .inner
@@ -992,6 +998,14 @@ impl HarnessManager {
         &self,
         params: WorkerTurnStartParams,
     ) -> Result<AgentTurnStartResult, RpcError> {
+        self.start_turn(params, None).await
+    }
+
+    async fn start_turn(
+        &self,
+        params: WorkerTurnStartParams,
+        queued_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<AgentTurnStartResult, RpcError> {
         if params.prompt.is_empty() {
             return Err(RpcError::from_kind(
                 ErrorKind::InvalidParams,
@@ -1032,14 +1046,20 @@ impl HarnessManager {
         )?;
 
         // 3) Acquire per-session exclusive lock & global concurrency permit (non-blocking Busy)
-        let sess_lock = self.session_lock(&params.session_id);
-        let sess_guard = sess_lock.try_lock_owned().map_err(|_| {
-            RpcError::from_kind(
-                ErrorKind::Busy,
-                format!("session `{}` already has an active turn", params.session_id),
-            )
-            .with_retry_after(500)
-        })?;
+        let queued = queued_guard.is_some();
+        let sess_guard = match queued_guard {
+            Some(guard) => guard,
+            None => self
+                .session_lock(&params.session_id)
+                .try_lock_owned()
+                .map_err(|_| {
+                    RpcError::from_kind(
+                        ErrorKind::Busy,
+                        format!("session `{}` already has an active turn", params.session_id),
+                    )
+                    .with_retry_after(500)
+                })?,
+        };
 
         let capacity = if params.parent_session_id.is_some() {
             &self.inner.subagent_capacity
@@ -1099,11 +1119,23 @@ impl HarnessManager {
             last_detached_at: Mutex::new(Some(Instant::now())),
         });
 
-        self.inner
-            .turns
-            .lock()
-            .unwrap()
-            .insert(params.turn_id.clone(), Arc::clone(&turn));
+        {
+            let mut turns = self.inner.turns.lock().unwrap();
+            // Close/shutdown can clear the queue while workspace admission awaits the pool.
+            if queued
+                && !self
+                    .inner
+                    .steer_queue
+                    .lock()
+                    .unwrap()
+                    .get(&params.session_id)
+                    .and_then(VecDeque::front)
+                    .is_some_and(|p| p.turn_id == params.turn_id)
+            {
+                return Err(RpcError::from_kind(ErrorKind::Conflict, "queue closed"));
+            }
+            turns.insert(params.turn_id.clone(), Arc::clone(&turn));
+        }
 
         // Notify the parent's active turn stream so clients immediately bind ToolStep -> child session.
         if let (Some(parent_sid), Some(parent_tc_id)) = (
@@ -1365,8 +1397,6 @@ impl HarnessManager {
 
             // Enforce global buffer budget across retained turns
             mgr.enforce_global_buffer_budget();
-            // Start the next queued `turn_steer` prompt for this session, if any.
-            mgr.drain_steer_queue(&turn.session_id);
         });
 
         Ok(start_result)
@@ -2019,21 +2049,24 @@ impl HarnessManager {
 
         // Queue: never interrupt, just backlog the prompt behind the running turn.
         if params.delivery == AgentTurnDelivery::Queue {
-            if target.is_some() {
-                let position = {
-                    let mut q = self.inner.steer_queue.lock().unwrap();
-                    let backlog = q.entry(params.session_id.clone()).or_default();
-                    backlog
-                        .push_back(params.into_start_params(format!("at_{}", ulid::Ulid::new())));
-                    backlog.len()
-                };
-                return Ok(AgentTurnSteerResult {
-                    session_id: pending_session_id,
-                    turn_id: None,
-                    interrupted_turn_id: None,
-                    mode: AgentTurnSteerMode::Queued,
-                    queue_position: Some(position as u32),
-                });
+            {
+                let mut q = self.inner.steer_queue.lock().unwrap();
+                if target.is_some() || q.contains_key(&pending_session_id) {
+                    let backlog = q.entry(pending_session_id.clone()).or_default();
+                    let turn_id = format!("at_{}", ulid::Ulid::new());
+                    backlog.push_back(params.into_start_params(turn_id.clone()));
+                    let position = backlog.len();
+                    if position == 1 {
+                        self.drain_steer_queue(pending_session_id.clone(), turn_id);
+                    }
+                    return Ok(AgentTurnSteerResult {
+                        session_id: pending_session_id,
+                        turn_id: None,
+                        interrupted_turn_id: None,
+                        mode: AgentTurnSteerMode::Queued,
+                        queue_position: Some(position as u32),
+                    });
+                }
             }
             let turn_id = format!("at_{}", ulid::Ulid::new());
             let session_id = params.session_id.clone();
@@ -2089,63 +2122,59 @@ impl HarnessManager {
         })
     }
 
-    /// Drains one queued `turn_steer` prompt for `session_id` after its running turn settled.
-    ///
-    /// Serialized per session so two finishing turns cannot start the same queued prompt twice.
-    fn drain_steer_queue(&self, session_id: &str) {
-        let drain_lock = {
-            let mut map = self.inner.steer_drain.lock().unwrap();
-            Arc::clone(
-                map.entry(session_id.to_string())
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-            )
-        };
+    // One driver per nonempty queue. The running turn holds the session lock until it settles.
+    fn drain_steer_queue(&self, sid: String, mut head: String) {
         let mgr = self.clone();
-        let sid = session_id.to_string();
         tokio::spawn(async move {
-            let _guard = drain_lock.try_lock();
-            if _guard.is_err() {
-                // Another drain already owns this session's queue.
-                return;
-            }
-            if !mgr.active_turns_for(&sid).is_empty() {
-                return;
-            }
-            let next = {
-                let mut q = mgr.inner.steer_queue.lock().unwrap();
-                match q.get_mut(&sid) {
-                    Some(backlog) => backlog.pop_front(),
-                    None => None,
+            loop {
+                let guard = mgr.session_lock(&sid).lock_owned().await;
+                let Some(params) = mgr
+                    .inner
+                    .steer_queue
+                    .lock()
+                    .unwrap()
+                    .get(&sid)
+                    .and_then(VecDeque::front)
+                    .filter(|p| p.turn_id == head)
+                    .cloned()
+                else {
+                    return;
+                };
+                let result = mgr.start_turn(params, Some(guard)).await;
+                if let Err(err) = &result {
+                    if let Some(delay) = admission_retry(err) {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
                 }
-            };
-            if let Some(start_params) = next {
-                // The finishing turn still holds the session lock until its task exits; wait it out
-                // so `turn_start`'s non-blocking lock acquisition below does not return `Busy`.
-                {
-                    let _sess = mgr.session_lock(&sid).lock_owned().await;
+                let next = {
+                    let mut q = mgr.inner.steer_queue.lock().unwrap();
+                    let Some(backlog) = q.get_mut(&sid) else {
+                        return;
+                    };
+                    if !backlog.front().is_some_and(|p| p.turn_id == head) {
+                        return;
+                    }
+                    backlog.pop_front();
+                    let next = backlog.front().map(|p| p.turn_id.clone());
+                    if next.is_none() {
+                        q.remove(&sid);
+                    }
+                    next
+                };
+                if let Err(err) = result {
+                    mgr.emit_worker_event(WorkerEvent::AgentTurnStateChanged {
+                        session_id: sid.clone(),
+                        turn_id: head,
+                        state: AgentTurnState::Failed,
+                        stop_reason: Some(err.message),
+                        last_seq: Some(0),
+                    });
                 }
-                if mgr.turn_start(start_params).await.is_err() {
-                    // Session closed / profile removed while queued: drop the prompt instead of
-                    // silently retrying forever.
-                    mgr.inner.steer_queue.lock().unwrap().remove(&sid);
-                }
+                let Some(next) = next else { return };
+                head = next;
             }
         });
-    }
-
-    fn active_turns_for(&self, session_id: &str) -> Vec<String> {
-        self.inner
-            .turns
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|t| {
-                t.session_id == session_id
-                    && !t.current_state().is_terminal()
-                    && !t.steered.load(Ordering::SeqCst)
-            })
-            .map(|t| t.turn_id.clone())
-            .collect()
     }
 
     /// Closes a session on the worker (`agent._worker_session_close`): cancels active turns
@@ -2154,6 +2183,11 @@ impl HarnessManager {
         &self,
         params: WorkerSessionCloseParams,
     ) -> Result<AgentSessionCloseResult, RpcError> {
+        self.inner
+            .steer_queue
+            .lock()
+            .unwrap()
+            .remove(&params.session_id);
         let matching_turns: Vec<Arc<ManagedTurn>> = self
             .inner
             .turns
@@ -2176,12 +2210,6 @@ impl HarnessManager {
             ss.cancel.cancel();
             ss.log.mark_finished();
         }
-        // Drop prompts still queued and ephemeral MCPs bound for this session; the session is going away.
-        self.inner
-            .steer_queue
-            .lock()
-            .unwrap()
-            .remove(&params.session_id);
         self.clear_session_mcp_servers(&params.session_id);
         if let Ok((_, harness)) = self.get_profile(&params.profile_id) {
             harness.close_session(&params.session_id).await;
@@ -2201,32 +2229,54 @@ impl HarnessManager {
         prompt: Vec<AgentPromptBlock>,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, RpcError> {
-        let (profile, harness) = self.get_profile(profile_id)?;
-        let context = Self::validate_and_resolve_context(
-            &self.inner.sandbox.read().unwrap(),
-            &profile,
-            cwd,
-            &[],
-            &prompt,
-            profile.max_access,
-            &[],
-            &[],
-        )?;
-
-        let sess_lock = self.session_lock(&session_id);
-        let _sess_guard = sess_lock.lock_owned().await;
-
-        let _sem_permit = self.inner.capacity.acquire().await;
-        self.reject_managed_native(native_session_id.as_deref())?;
-        let harness = self
-            .legacy_harness(
-                &harness,
-                &session_id,
-                &context,
-                profile.default_model.as_deref(),
-                None,
-            )
-            .await?;
+        let cancelled = || HarnessError::Cancelled("inbox turn cancelled".into()).to_rpc_error();
+        let (_sess_guard, _sem_permit, profile, harness, context) = loop {
+            let guard = cancel
+                .run_until_cancelled(self.session_lock(&session_id).lock_owned())
+                .await
+                .ok_or_else(cancelled)?;
+            let permit = cancel
+                .run_until_cancelled(self.inner.capacity.acquire())
+                .await
+                .ok_or_else(cancelled)?;
+            let (profile, harness) = self.get_profile(profile_id)?;
+            let context = Self::validate_and_resolve_context(
+                &self.inner.sandbox.read().unwrap(),
+                &profile,
+                cwd,
+                &[],
+                &prompt,
+                profile.max_access,
+                &[],
+                &[],
+            )?;
+            self.reject_managed_native(native_session_id.as_deref())?;
+            match self
+                .legacy_harness(
+                    &harness,
+                    &session_id,
+                    &context,
+                    profile.default_model.as_deref(),
+                    None,
+                )
+                .await
+            {
+                Ok(runner) => break (guard, permit, profile, runner, context),
+                Err(err) => {
+                    let Some(delay) = admission_retry(&err) else {
+                        return Err(err);
+                    };
+                    drop((guard, permit));
+                    cancel
+                        .run_until_cancelled(tokio::time::sleep(delay))
+                        .await
+                        .ok_or_else(cancelled)?;
+                }
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
         let (resolved_cwd, extra_dirs, resolved_prompt, effective_access, env, mcp_servers) =
             context;
 

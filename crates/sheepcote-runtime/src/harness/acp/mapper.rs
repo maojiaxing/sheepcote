@@ -327,7 +327,11 @@ fn parse_config_option_value(v: &Value) -> Option<AgentConfigOptionValue> {
 }
 
 /// Parses ACP `session/request_permission` params into `PermissionPrompt`.
-pub fn parse_permission_request(request_id: String, params: &Value) -> PermissionPrompt {
+pub fn parse_permission_request(
+    request_id: String,
+    received_seq: u64,
+    params: &Value,
+) -> PermissionPrompt {
     use sha2::{Digest, Sha256};
     // Include rawInput and options before projecting the request onto the UI fields.
     let params_digest = hex::encode(Sha256::digest(params.to_string()));
@@ -389,6 +393,7 @@ pub fn parse_permission_request(request_id: String, params: &Value) -> Permissio
     if subject["type"] == "command" {
         return PermissionPrompt {
             request_id,
+            received_seq,
             params_digest,
             tool_call_id: subject["toolCallId"].as_str().map(str::to_owned),
             scope_tool_call_id,
@@ -411,6 +416,7 @@ pub fn parse_permission_request(request_id: String, params: &Value) -> Permissio
     }
     PermissionPrompt {
         request_id,
+        received_seq,
         params_digest,
         tool_call_id,
         scope_tool_call_id,
@@ -2006,6 +2012,7 @@ mod tests {
         let call = json!({"toolCallId":"tc", "kind":"edit", "locations":[{"path":"/repo/file"}]});
         let prompt = parse_permission_request(
             "p".into(),
+            1,
             &json!({"subject":{"type":"tool_call", "toolCall":call},"title":"Edit?"}),
         );
         assert_eq!(prompt.title, "Edit?");
@@ -2013,6 +2020,7 @@ mod tests {
         assert_eq!(prompt.locations[0].path, "/repo/file");
         let command = parse_permission_request(
             "p".into(),
+            2,
             &json!({"subject":{"type":"command","cwd":"/repo","command":"ls"}}),
         );
         assert_eq!(command.kind.as_deref(), Some("execute"));

@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 use sheepcote_core::config::AgentInboxBridgeConfig;
 use sheepcote_proto::frame::FrameKind;
 use sheepcote_proto::methods::{
-    AgentPromptBlock, EventEnvelope, EventPayload, InboxMessage, InboxPollResult, StoreGetResult,
-    StoreRef,
+    AgentPromptBlock, EventEnvelope, EventPayload, InboxLeaseResult, InboxMessage, InboxPollResult,
+    StoreGetResult, StoreRef,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -248,53 +248,60 @@ impl InboxBridge {
             .unwrap()
             .insert(msg_id.clone(), turn_cancel.clone());
 
-        // 1) Ack the delivered message
-        if let Ok(ack_resp) = self
+        // Both delivery and expiry are stamped by Cloud, not the worker's wall clock.
+        let delivered_ms = msg.updated_at_ms;
+        let received = tokio::time::Instant::now();
+        let lease = self
             .upstream
             .call_rpc(
                 "inbox.ack",
                 json!({ "msg_id": msg_id, "lease_id": lease_id }),
             )
             .await
-        {
-            if ack_resp.error.is_some() {
-                self.active_cancels.lock().unwrap().remove(&msg_id);
-                return;
-            }
-        } else {
+            .ok()
+            .and_then(|r| r.result)
+            .and_then(|v| serde_json::from_value::<InboxLeaseResult>(v).ok());
+        let Some(mut lease) = lease else {
             self.active_cancels.lock().unwrap().remove(&msg_id);
             return;
-        }
+        };
 
-        // 2) Spawn periodic `inbox.hold` lease extension while executing
-
+        // Keep the lease while waiting for workspace admission as well as during execution.
+        let lease_cancel = turn_cancel.clone();
         let hold_stop = CancellationToken::new();
         let hold_stop_c = hold_stop.clone();
         let hold_sess = self.upstream.clone();
         let hold_mid = msg_id.clone();
         let hold_lid = lease_id.clone();
         let hold_task = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(25));
-            ticker.tick().await;
             loop {
-                tokio::select! {
-                    _ = hold_stop_c.cancelled() => break,
-                    _ = ticker.tick() => {
-                        if hold_sess.is_closed() {
-                            break;
-                        }
-                        let _ = hold_sess
-                            .call_rpc(
-                                "inbox.hold",
-                                json!({
-                                    "msg_id": hold_mid,
-                                    "lease_id": hold_lid,
-                                    "extend_ms": 60_000,
-                                }),
-                            )
-                            .await;
-                    }
+                let deadline = received
+                    + Duration::from_millis(lease.lease_expires_at_ms.saturating_sub(delivered_ms));
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    lease_cancel.cancel();
+                    return;
                 }
+                let delay = (remaining / 2).min(Duration::from_secs(25));
+                tokio::select! {
+                    _ = hold_stop_c.cancelled() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                let hold = hold_sess.call_rpc(
+                    "inbox.hold",
+                    json!({ "msg_id": hold_mid, "lease_id": hold_lid, "extend_ms": 60_000 }),
+                );
+                let Some(renewed) = tokio::time::timeout_at(deadline, hold)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|r| r.result)
+                    .and_then(|v| serde_json::from_value(v).ok())
+                else {
+                    lease_cancel.cancel();
+                    return;
+                };
+                lease = renewed;
             }
         });
 

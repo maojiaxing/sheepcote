@@ -383,7 +383,7 @@ impl SessionHandle {
         self.inner.channel_sinks.lock().unwrap().remove(&channel);
     }
 
-    fn deliver_inbound_channel_frame(&self, frame: Frame) {
+    pub(crate) fn deliver_inbound_channel_frame(&self, frame: Frame) {
         let ch = frame.channel;
         let bound_sink = {
             let mut sinks = self.inner.channel_sinks.lock().unwrap();
@@ -841,10 +841,10 @@ pub async fn await_stream_barrier(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn test_session_handle() -> SessionHandle {
+    pub(crate) fn test_session_handle() -> SessionHandle {
         SessionHandle {
             inner: Arc::new(SessionInner {
                 conn_id: 1,

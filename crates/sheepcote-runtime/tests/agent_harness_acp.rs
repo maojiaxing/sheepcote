@@ -1989,6 +1989,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
     let cloud = CloudRuntime::start(
         CloudConfig {
             state_dir: dir.path().join("cloud_state"),
+            inbox_ack_lease_s: 1,
             ..Default::default()
         },
         None,
@@ -2026,6 +2027,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
 
     // Configure Worker with `inbox_bridge.enabled = true`
     let mut profile = make_mock_profile(&script);
+    profile.idle_timeout_s = Some(2);
     profile.inbox_bridge = Some(AgentInboxBridgeConfig {
         enabled: true,
         agent_id: "worker-mock-agent".into(),
@@ -2138,48 +2140,49 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
         .unwrap()
         .to_string();
 
-    // 2) Second message on SAME `thread_id` reuses `native_session_id`!
-    let send2 = cloud
-        .dispatch(
-            &admin_ctx,
-            RpcRequest::new(
-                RpcId::Number(5),
-                "inbox.send",
-                json!({
-                    "target": { "kind": "id", "agent_id": "worker-mock-agent" },
-                    "thread_id": thread_id,
-                    "payload": { "prompt": "follow-up" }
-                }),
-            ),
-        )
-        .await
-        .result
-        .unwrap();
-    let msg2_id = send2["deliveries"][0]["msg_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let mut done2: Option<InboxMessage> = None;
-    for _ in 0..60 {
-        let g = cloud
+    // The second thread must wait for the first thread's warm writer, not fail its lease.
+    let other = format!("{thread_id}_other");
+    for tid in [&thread_id, &other] {
+        let sent = cloud
             .dispatch(
                 &admin_ctx,
-                RpcRequest::new(RpcId::Number(6), "inbox.get", json!({ "msg_id": msg2_id })),
+                RpcRequest::new(
+                    RpcId::Number(5),
+                    "inbox.send",
+                    json!({
+                        "target": { "kind": "id", "agent_id": "worker-mock-agent" },
+                        "thread_id": tid,
+                        "payload": { "prompt": "follow-up" }
+                    }),
+                ),
             )
-            .await;
-        let m: InboxMessage = serde_json::from_value(g.result.unwrap()).unwrap();
-        if m.state == InboxState::Done {
-            done2 = Some(m);
-            break;
+            .await
+            .result
+            .unwrap();
+        let id = &sent["deliveries"][0]["msg_id"];
+        let done = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let g = cloud
+                    .dispatch(
+                        &admin_ctx,
+                        RpcRequest::new(RpcId::Number(6), "inbox.get", json!({ "msg_id": id })),
+                    )
+                    .await;
+                let m: InboxMessage = serde_json::from_value(g.result.unwrap()).unwrap();
+                if m.state.is_terminal() {
+                    break m;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(done.state, InboxState::Done, "{tid}: {:?}", done.reason);
+        assert_eq!(done.retry_count, 0, "{tid}: lease expired while waiting");
+        if tid == &thread_id {
+            assert_eq!(done.reply_payload.unwrap()["native_session_id"], first_nsid);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let done2 = done2.expect("second inbox turn must complete");
-    assert_eq!(
-        done2.reply_payload.as_ref().unwrap()["native_session_id"].as_str(),
-        Some(first_nsid.as_str()),
-        "same thread_id must reuse native_session_id"
-    );
 
     // 3) Mid-turn `inbox.cancel` triggers `InboxCancelRequested` and cancels active ACP turn!
     let send3 = cloud
@@ -2190,6 +2193,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
                 "inbox.send",
                 json!({
                     "target": { "kind": "id", "agent_id": "worker-mock-agent" },
+                    "thread_id": other,
                     "payload": { "prompt": "CMD:HANG" }
                 }),
             ),
@@ -2211,7 +2215,7 @@ async fn phase3_inbox_bridge_e2e_with_attachments_and_cancel() {
             )
             .await;
         let m: InboxMessage = serde_json::from_value(g.result.unwrap()).unwrap();
-        if m.state == InboxState::Acked {
+        if matches!(m.state, InboxState::Acked | InboxState::Held) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2962,7 +2966,14 @@ async fn worker_turn_steer_queue_waits_for_running_turn() {
 
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
-        if mgr.active_turn_ids().is_empty() {
+        if states
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, state, _)| state == "Completed")
+            .count()
+            == 2
+        {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "turns never settled");
@@ -2986,6 +2997,96 @@ async fn worker_turn_steer_queue_waits_for_running_turn() {
         "queued prompt must run once after the running turn: {snapshot:?}"
     );
 
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_launch_waits_for_background_and_preserves_fifo() {
+    use sheepcote_proto::methods::{AgentTurnSteerMode, WorkerEvent};
+    use sheepcote_runtime::harness::WorkerTurnSteerParams;
+    use sheepcote_runtime::HarnessManager;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("queue.cjs");
+    std::fs::write(&script, r#"
+const fs = require('node:fs');
+const send = obj => console.log(JSON.stringify({jsonrpc:'2.0', ...obj}));
+const idle = background => send({method:'session/update',params:{sessionId:'root',
+  update:{sessionUpdate:'state_update',state:'idle',stopReason:'end_turn',background}}});
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id,method,params} = JSON.parse(line);
+  if (method === 'initialize') return send({id,result:{protocolVersion:2,info:{name:'queue',version:'2'},capabilities:{session:{}}}});
+  if (method === 'session/new') return send({id,result:{sessionId:'root'}});
+  if (method !== 'session/prompt') return send({id,result:{}});
+  const text = params.prompt[0].text;
+  fs.appendFileSync('prompts', text+'\n');
+  send({id,result:{messageId:params.idempotencyKey}});
+  if (text !== 'first') return idle([]);
+  idle([{type:'subagent',sessionId:'child'}]);
+  const timer = setInterval(() => {
+    if (fs.existsSync('release')) {clearInterval(timer); idle([])}
+  }, 20);
+});
+"#).unwrap();
+    let mut profile = make_mock_profile(Path::new("node"));
+    profile.args = vec![script.to_string_lossy().into_owned()];
+    profile.access_args.read_only = vec!["--read-only".into()];
+    let cfg = WorkerConfig {
+        agent_profiles: BTreeMap::from([("mock".into(), profile)]),
+        ..Default::default()
+    };
+    let sandbox = WorkerLocalSandbox::new(vec![dir.path().into()], vec![], vec![]);
+    let mgr = HarnessManager::new("queue".into(), &cfg, Arc::new(RwLock::new(sandbox)));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    mgr.set_event_callback(Arc::new(move |ev| {
+        if let WorkerEvent::AgentTurnStateChanged {
+            state, stop_reason, ..
+        } = ev
+        {
+            if state.is_terminal() {
+                tx.send((state, stop_reason)).unwrap();
+            }
+        }
+    }));
+    let request = |text: &str, access: &str| -> WorkerTurnSteerParams {
+        serde_json::from_value(json!({
+            "session_id":"queue", "profile_id":"mock", "cwd":dir.path(),
+            "access":access, "delivery":"queue", "prompt":[{"type":"text", "text":text}]
+        }))
+        .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        mgr.turn_start(request("first", "workspace").into_start_params("first".into()))
+            .await
+            .unwrap();
+        let head = mgr
+            .turn_steer(request("second", "read_only"))
+            .await
+            .unwrap();
+        assert_eq!(head.mode, AgentTurnSteerMode::Queued);
+        let mut bad = request("invalid", "read_only");
+        bad.profile_id = "missing".into();
+        assert_eq!(mgr.turn_steer(bad).await.unwrap().queue_position, Some(2));
+        assert_eq!(rx.recv().await.unwrap().0, AgentTurnState::Completed);
+        // With no foreground turn, a new Queue request still joins behind the blocked head.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let last = mgr.turn_steer(request("third", "read_only")).await.unwrap();
+        assert_eq!(last.queue_position, Some(3));
+        let prompts = dir.path().join("prompts");
+        assert_eq!(std::fs::read_to_string(&prompts).unwrap(), "first\n");
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        assert_eq!(rx.recv().await.unwrap().0, AgentTurnState::Completed);
+        let (failed, reason) = rx.recv().await.unwrap();
+        assert_eq!(failed, AgentTurnState::Failed);
+        assert!(reason.is_some());
+        assert_eq!(rx.recv().await.unwrap().0, AgentTurnState::Completed);
+        assert_eq!(
+            std::fs::read_to_string(prompts).unwrap(),
+            "first\nsecond\nthird\n"
+        );
+    })
+    .await
+    .unwrap();
     mgr.shutdown().await;
 }
 

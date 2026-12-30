@@ -645,6 +645,7 @@ mod tests {
             .decide(
                 PermissionPrompt {
                     request_id: "r1".into(),
+                    received_seq: 1,
                     params_digest: String::new(),
                     tool_call_id: Some("tc1".into()),
                     scope_tool_call_id: None,
@@ -679,6 +680,7 @@ mod tests {
             .decide(
                 PermissionPrompt {
                     request_id: "r2".into(),
+                    received_seq: 1,
                     params_digest: String::new(),
                     tool_call_id: Some("tc2".into()),
                     scope_tool_call_id: None,
@@ -732,6 +734,7 @@ mod tests {
             .decide(
                 PermissionPrompt {
                     request_id: "r_read".into(),
+                    received_seq: 1,
                     params_digest: String::new(),
                     tool_call_id: None,
                     scope_tool_call_id: None,
@@ -780,6 +783,7 @@ mod tests {
             .decide(
                 PermissionPrompt {
                     request_id: "r_empty".into(),
+                    received_seq: 1,
                     params_digest: String::new(),
                     tool_call_id: None,
                     scope_tool_call_id: None,
@@ -849,6 +853,7 @@ mod tests {
                 .decide(
                     PermissionPrompt {
                         request_id: format!("ro_deny_{i}"),
+                        received_seq: 1,
                         params_digest: String::new(),
                         tool_call_id: Some(format!("tc_{i}")),
                         scope_tool_call_id: None,
@@ -895,6 +900,7 @@ mod tests {
                 .decide(
                     PermissionPrompt {
                         request_id: format!("ro_allow_{i}"),
+                        received_seq: 1,
                         params_digest: String::new(),
                         tool_call_id: None,
                         scope_tool_call_id: None,
@@ -931,6 +937,7 @@ mod tests {
             .decide(
                 PermissionPrompt {
                     request_id: "ws_edit".into(),
+                    received_seq: 1,
                     params_digest: String::new(),
                     tool_call_id: None,
                     scope_tool_call_id: None,

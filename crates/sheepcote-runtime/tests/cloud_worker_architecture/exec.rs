@@ -52,7 +52,10 @@ async fn cloud(path: &std::path::Path) -> Arc<CloudRuntime> {
     .unwrap()
 }
 
-struct LostReply(tokio::sync::mpsc::UnboundedSender<RpcRequest>);
+struct LostReply(
+    tokio::sync::mpsc::UnboundedSender<RpcRequest>,
+    tokio::sync::mpsc::UnboundedSender<u32>,
+);
 
 #[async_trait::async_trait]
 impl SessionHandler for LostReply {
@@ -63,9 +66,20 @@ impl SessionHandler for LostReply {
     ) -> sheepcote_proto::RpcResponse {
         let id = req.id.clone();
         let output = req.method == "agent._worker_exec.output_attach";
+        if req.method == "agent._worker_exec.watch"
+            || (output && req.params["params"]["after_seq"] == "0")
+        {
+            let channel = session.alloc_channel();
+            self.1.send(channel).unwrap();
+            return sheepcote_proto::RpcResponse::ok(id, json!({"channel":channel}));
+        }
         self.0.send(req).unwrap();
         if output {
             let channel = session.alloc_channel();
+            session.send_frame(sheepcote_proto::frame::Frame::data(
+                channel,
+                b"first".as_slice(),
+            ));
             session.send_close(
                 channel,
                 Some(&sheepcote_proto::frame::ClosePayload {
@@ -73,6 +87,10 @@ impl SessionHandler for LostReply {
                     ..Default::default()
                 }),
             );
+            // Ensure both frames leave the scheduler before the RPC installs the route.
+            while session.scheduler().open_channel_ids().contains(&channel) {
+                tokio::task::yield_now().await;
+            }
             sheepcote_proto::RpcResponse::ok(
                 id,
                 json!({"channel":channel,"earliest_seq":"7","last_seq":"9","truncated":true}),
@@ -100,10 +118,11 @@ async fn forwarded_truncation_and_lost_start_response_do_not_imply_a_retry() {
         .accept_session(PrincipalRecord::local_admin(), server)
         .await;
     let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (opened, mut channels) = tokio::sync::mpsc::unbounded_channel();
     let peer = spawn_framed_session(
         PrincipalRecord::local_admin(),
         tunnel,
-        Arc::new(LostReply(sent)),
+        Arc::new(LostReply(sent, opened)),
         SessionRegistry::new(),
         SessionConfig::client_default(),
     );
@@ -114,6 +133,33 @@ async fn forwarded_truncation_and_lost_start_response_do_not_imply_a_retry() {
     ))
     .unwrap();
     let start = &cases["requests"]["start_a"]["params"];
+    let machine = cloud.relay.get_machine("test-worker").unwrap();
+    let mut closed = Vec::new();
+    timeout(Duration::from_secs(10), async {
+        for n in 0..17 {
+            let result = if n % 2 == 0 {
+                call(&client, "watch", json!({"scope":start["scope"],"after_cursor":"0"})).await
+            } else {
+                call(&client, "output_attach", json!({"scope":start["scope"],"start_id":start["operation_id"],"after_seq":"0"})).await
+            };
+            let ch = result["channel"].as_u64().unwrap() as u32;
+            let worker_ch = channels.recv().await.unwrap();
+            let mut inbound = peer.register_channel(worker_ch, 1);
+            client.send_close(ch, None);
+            assert_eq!(inbound.recv().await.unwrap().kind, FrameKind::Close);
+            peer.unregister_channel(worker_ch);
+            assert_eq!(cloud.relay.active_relay_pairs_count(), 0);
+            peer.send_frame(sheepcote_proto::frame::Frame::data(worker_ch, b"late".as_slice()));
+            peer.send_close(worker_ch, None);
+            closed.push(worker_ch);
+        }
+        while !peer.scheduler().open_channel_ids().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        // The tunnel reader must have processed all preceding tails before this response.
+        peer.call_rpc("system.ping", json!({})).await.unwrap();
+    }).await.unwrap();
+    assert_eq!(cloud.relay.reserved_bytes(), 0);
     let out = call(
         &client,
         "output_attach",
@@ -124,6 +170,12 @@ async fn forwarded_truncation_and_lost_start_response_do_not_imply_a_retry() {
     assert_eq!(out["last_seq"], "9");
     assert_eq!(out["truncated"], true);
     let mut stream = client.register_channel(out["channel"].as_u64().unwrap() as u32, 8);
+    let first = timeout(Duration::from_secs(2), stream.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.kind, FrameKind::Data);
+    assert_eq!(first.payload.as_ref(), b"first");
     let close = timeout(Duration::from_secs(2), stream.recv())
         .await
         .unwrap()
@@ -132,6 +184,12 @@ async fn forwarded_truncation_and_lost_start_response_do_not_imply_a_retry() {
         close.parse_close().unwrap().unwrap().reason.as_deref(),
         Some("cursor_gap")
     );
+    for ch in closed {
+        assert!(
+            machine.session.take_early_frames(ch).is_empty(),
+            "orphan channel {ch}"
+        );
+    }
     assert_eq!(cloud.relay.reserved_bytes(), 0);
     assert_eq!(
         seen.recv().await.unwrap().method,

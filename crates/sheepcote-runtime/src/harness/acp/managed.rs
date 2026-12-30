@@ -22,10 +22,19 @@ impl Managed {
         cwd: &Path,
         env: &BTreeMap<String, String>,
         secrets: Vec<String>,
+        sink: Option<&Arc<dyn TurnEventSink>>,
     ) -> Result<Arc<AcpConn>, HarnessError> {
         let mut processes = self.processes.clone().lock_owned().await;
         if !self.execution.begin_spawn().await {
             return Err(HarnessError::Cancelled("start no longer authorized".into()));
+        }
+        // before_spawn must prove an empty log. A protocol fallback is still the same turn.
+        if let Some(sink) = sink.filter(|_| processes.is_empty()) {
+            sink.emit(AgentTurnStreamEvent::PhaseChanged {
+                phase: AgentTurnPhase::Spawning,
+                detail: Some(command.program.clone()),
+            })
+            .await;
         }
         let (program, args, cwd, env) = (
             self.launcher.clone(),
@@ -106,7 +115,7 @@ impl AcpHarness {
         }
     }
 
-    pub(in crate::harness) async fn run_managed(
+    pub(crate) async fn run_managed(
         mut self,
         launcher: PathBuf,
         req: TurnRequest,

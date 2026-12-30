@@ -40,6 +40,7 @@ const STDERR_RING_CAP: usize = 32 * 1024;
 /// Inbound Agent->Client JSON-RPC request (`method` + `id`).
 #[derive(Debug, Clone)]
 pub struct InboundAgentRequest {
+    pub received_seq: u64,
     pub id: Value,
     pub method: String,
     pub params: Value,
@@ -227,6 +228,7 @@ impl AcpConn {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut line_buf = Vec::with_capacity(4096);
+            let mut received_seq = 0u64;
             loop {
                 line_buf.clear();
                 match reader.read_until(b'\n', &mut line_buf).await {
@@ -251,7 +253,10 @@ impl AcpConn {
                         match (method, id) {
                             // Agent -> Client Request (MUST spawn independent task so read loop never blocks!)
                             (Some(m), Some(req_id)) if !m.is_empty() && !req_id.is_null() => {
+                                // Assign wire order before independent handlers can race.
+                                received_seq += 1;
                                 let req = InboundAgentRequest {
+                                    received_seq,
                                     id: req_id.clone(),
                                     method: m.to_string(),
                                     params: obj.get("params").cloned().unwrap_or(Value::Null),

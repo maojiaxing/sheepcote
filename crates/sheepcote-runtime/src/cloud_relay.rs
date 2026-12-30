@@ -15,7 +15,7 @@ use sheepcote_core::ports::{PrincipalRecord, TransportDialer};
 use sheepcote_proto::frame::{ClosePayload, Frame, FrameKind, INITIAL_CHANNEL_CREDIT};
 use sheepcote_proto::methods::{AgentProfileInfo, FeatureFlag, MachineSelector};
 use sheepcote_proto::rpc::{ErrorKind, RpcError, RpcRequest, RpcResponse};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -90,6 +90,8 @@ struct RelayState {
     machines: HashMap<String, ConnectedMachine>,
     conn_to_machine: HashMap<u64, String>,
     routes: HashMap<EndpointKey, RelayPeer>,
+    // A worker subscription is live until its Close, even after the client route is gone.
+    exec_channels: HashMap<u64, HashSet<u32>>,
     via_supervisors: HashMap<String, tokio::task::JoinHandle<()>>,
 }
 
@@ -108,6 +110,7 @@ impl CloudRelay {
                 machines: HashMap::new(),
                 conn_to_machine: HashMap::new(),
                 routes: HashMap::new(),
+                exec_channels: HashMap::new(),
                 via_supervisors: HashMap::new(),
             })),
             reserved_bytes: Arc::new(AtomicU64::new(0)),
@@ -367,6 +370,7 @@ impl CloudRelay {
         }
 
         let is_stream = is_cross_machine_stream_method(&req.method);
+        let exec_stream = is_stream && req.method.starts_with("agent._worker_exec.");
         if is_stream {
             if client_session.is_none() {
                 return (
@@ -382,6 +386,25 @@ impl CloudRelay {
                     ),
                     t0.elapsed(),
                 );
+            }
+            // Bound outstanding acknowledgements even if a worker never closes its streams.
+            if exec_stream
+                && self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .exec_channels
+                    .get(&machine.conn_id)
+                    .is_some_and(|channels| {
+                        channels.len() as u64
+                            >= self.global_limit_bytes.load(Ordering::Relaxed)
+                                / RELAY_RESERVATION_PER_CHANNEL
+                    })
+            {
+                let err =
+                    RpcError::from_kind(ErrorKind::Busy, "too many pending subscription closes")
+                        .with_retry_after(200);
+                return (RpcResponse::err(Some(req.id), err), t0.elapsed());
             }
             if let Err(err) = self.try_reserve_relay_slot() {
                 return (RpcResponse::err(Some(req.id), err), t0.elapsed());
@@ -449,13 +472,24 @@ impl CloudRelay {
                     conn_id: machine.conn_id,
                     channel: w_ch,
                 };
-                if client_sess.is_closed()
-                    || machine.session.is_closed()
-                    || st.routes.contains_key(&worker_key)
-                {
+                let unavailable =
+                    machine.session.is_closed() || st.routes.contains_key(&worker_key);
+                let early = if unavailable {
+                    VecDeque::new()
+                } else {
+                    let frames = machine.session.take_early_frames(w_ch);
+                    if exec_stream && !frames.iter().any(|f| f.kind == FrameKind::Close) {
+                        st.exec_channels
+                            .entry(machine.conn_id)
+                            .or_default()
+                            .insert(w_ch);
+                    }
+                    frames
+                };
+                if client_sess.is_closed() || unavailable {
                     drop(st);
                     client_sess.scheduler().remove_channel(c_ch);
-                    if client_sess.is_closed() {
+                    if !unavailable {
                         machine.session.send_close(w_ch, None);
                     }
                     self.release_relay_slot();
@@ -503,8 +537,6 @@ impl CloudRelay {
                         drop_outbound_resize,
                     },
                 );
-                // Drain any early frames buffered in machine.session before route installation
-                let early = machine.session.take_early_frames(w_ch);
                 if !early.is_empty() {
                     if let Some(route) = st.routes.get_mut(&worker_key) {
                         if let Some(ref mut held) = route.held_until_ready {
@@ -599,7 +631,26 @@ impl CloudRelay {
 
         let action = {
             let mut st = self.state.lock().unwrap();
+            let subscription = st
+                .exec_channels
+                .get_mut(&key.conn_id)
+                .is_some_and(|channels| {
+                    if frame.kind == FrameKind::Close {
+                        channels.remove(&key.channel)
+                    } else {
+                        channels.contains(&key.channel)
+                    }
+                });
             let Some(route) = st.routes.get_mut(&key) else {
+                if subscription {
+                    return None;
+                }
+                if frame.kind != FrameKind::Credit && st.conn_to_machine.contains_key(&key.conn_id)
+                {
+                    // Serialize early delivery with take_early_frames during route installation.
+                    session.deliver_inbound_channel_frame(frame);
+                    return None;
+                }
                 return Some(frame);
             };
 
@@ -733,6 +784,7 @@ impl CloudRelay {
         {
             let mut st = self.state.lock().unwrap();
 
+            st.exec_channels.remove(&conn_id);
             // Monotonic CAS machine cleanup
             if let Some(mid) = st.conn_to_machine.remove(&conn_id) {
                 if st.machines.get(&mid).is_some_and(|m| m.conn_id == conn_id) {
@@ -902,6 +954,7 @@ impl CloudRelay {
                 st.via_supervisors.drain().map(|(_, h)| h).collect();
             let macs: Vec<ConnectedMachine> = st.machines.drain().map(|(_, m)| m).collect();
             st.conn_to_machine.clear();
+            st.exec_channels.clear();
             let peers: Vec<(SessionHandle, u32)> = st
                 .routes
                 .drain()

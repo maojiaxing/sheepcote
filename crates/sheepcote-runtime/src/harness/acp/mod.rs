@@ -180,7 +180,7 @@ impl AcpHarness {
         loop {
             let conn = if let Some(managed) = &self.managed {
                 managed
-                    .spawn(command, cwd, env, collect_mcp_secrets(servers))
+                    .spawn(command, cwd, env, collect_mcp_secrets(servers), sink)
                     .await?
             } else {
                 // A retired warm writer may still be draining or quarantined after checkout.
@@ -736,7 +736,8 @@ fn make_request_handler(
                         }
                     }
                     let req_id = format!("perm_{}", ulid::Ulid::new());
-                    let mut prompt = parse_permission_request(req_id, &req.params);
+                    let mut prompt =
+                        parse_permission_request(req_id, req.received_seq, &req.params);
                     if let Some(sid) = req.params.get("sessionId").and_then(Value::as_str) {
                         let resolved = mapper.lock().unwrap().resolve_session_scope(sid);
                         if prompt.scope_session_id.is_none() {
@@ -1003,11 +1004,13 @@ impl Harness for AcpHarness {
         let mut entry = match existing {
             Some(e) => e,
             None => {
-                sink.emit(AgentTurnStreamEvent::PhaseChanged {
-                    phase: AgentTurnPhase::Spawning,
-                    detail: Some(resolved.program.clone()),
-                })
-                .await;
+                if self.managed.is_none() {
+                    sink.emit(AgentTurnStreamEvent::PhaseChanged {
+                        phase: AgentTurnPhase::Spawning,
+                        detail: Some(resolved.program.clone()),
+                    })
+                    .await;
+                }
                 self.spawn_entry(
                     &req.session_id,
                     launch_key,

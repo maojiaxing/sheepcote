@@ -15,6 +15,7 @@ struct Fixture {
     store: LocalSessionStore,
     dir: tempfile::TempDir,
     ctx: CallContext,
+    session: Option<crate::session::SessionHandle>,
     now: Instant,
     scope: Value,
     window: Value,
@@ -35,6 +36,7 @@ impl Fixture {
             store: LocalSessionStore::open_with_lock_policy(dir.path(), true).unwrap(),
             dir,
             ctx: CallContext::new(PrincipalRecord::local_admin(), TransportKind::Local, 1),
+            session: None,
             now: Instant::now(),
             scope: cases["requests"]["start_a"]["params"]["scope"].clone(),
             window: Value::Null,
@@ -86,7 +88,7 @@ impl Fixture {
                 sandbox: &sandbox,
                 draining: self.draining,
                 harness: None,
-                session: None,
+                session: self.session.as_ref(),
             },
             &req,
             || self.now,
@@ -833,6 +835,121 @@ fn recovery_releases_only_proven_unspawned_starts_and_rolls_back_atomically() {
     }
 }
 
+#[tokio::test]
+async fn managed_spawning_log_starts_only_after_commit_and_lost_output_is_unknown() {
+    use crate::harness::{
+        acp::AcpHarness,
+        event_log::{TurnEventLog, TurnEventLogSink},
+        manager::HarnessManager,
+        permission::{CompositePermissionBroker, PendingPermissionRegistry},
+        TurnRequest,
+    };
+    use std::sync::{Arc, Mutex, RwLock};
+
+    for admitted in [false, true] {
+        let mut f = Fixture::new();
+        let accepted = f.request("start_a");
+        let turn: ExecId = parse(&accepted["result"]["value"]["turn_id"]).unwrap();
+        let run = Execution::new(f.store.clone(), OWNER, &f.pending[0], turn.clone());
+        let id = run.key.2.clone();
+        let sandbox = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+            vec![f.dir.path().into()],
+            vec![],
+            vec![],
+        )));
+        let manager =
+            HarnessManager::new(MACHINE.into(), &WorkerConfig::default(), sandbox.clone());
+        // Simulate a crash at the first real log append: no subsequent receipt can commit.
+        let store = f.store.clone();
+        let log = TurnEventLog::managed(
+            65536,
+            Arc::new(move |delta| {
+                if delta > 0 {
+                    store.inner.lock().unwrap().db.take();
+                }
+            }),
+        );
+        if admitted {
+            let mut active = Active::new(
+                manager.reserve_execution(None, false).unwrap(),
+                run.cancel.clone(),
+            );
+            active.output = Arc::downgrade(&log);
+            let mut inner = f.store.inner.lock().unwrap();
+            inner.control.active.insert(run.key.clone(), active);
+        }
+        let permissions = CompositePermissionBroker::new(
+            sandbox,
+            AgentAccessLevel::ReadOnly,
+            ApprovalMode::Policy,
+            1000,
+            TurnEventLogSink::new(log.clone(), None),
+            PendingPermissionRegistry::new(),
+            Arc::new(Mutex::new(Vec::new())),
+            None,
+        );
+        let req = TurnRequest {
+            turn_id: turn.as_str().to_owned(),
+            session_id: f.pending[0].binding.session_id.as_str().to_owned(),
+            native_session_id: None,
+            prompt: vec![],
+            cwd: f.dir.path().to_owned(),
+            extra_dirs: vec![],
+            model: None,
+            effort: None,
+            mode: None,
+            config_overrides: Default::default(),
+            access: AgentAccessLevel::ReadOnly,
+            env: Default::default(),
+            mcp_servers: vec![],
+            resume_replay: AgentResumeReplayMode::None,
+        };
+        let launcher = f.dir.path().join("missing-launcher");
+        let profile = AgentProfileConfig {
+            binary: Some(launcher.display().to_string()),
+            ..Default::default()
+        };
+        AcpHarness::new("pi".into(), profile, 1, 1, 1024)
+            .run_managed(
+                launcher,
+                req,
+                run,
+                log.clone(),
+                permissions,
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(log.latest_seq(), u64::from(admitted));
+        if admitted {
+            let first = log.next_output(0).await.unwrap().unwrap();
+            assert!(matches!(
+                first.event,
+                AgentTurnStreamEvent::PhaseChanged {
+                    phase: AgentTurnPhase::Spawning,
+                    ..
+                }
+            ));
+        }
+        drop(log);
+        f.reopen(false);
+        f.acquire();
+        f.session = Some(crate::session::tests::test_session_handle());
+        let attached = f.call(
+            "agent.exec.output_attach",
+            json!({"scope": f.scope, "start_id": id, "after_seq": "0"}),
+        );
+        assert_eq!(attached["result"]["last_seq"], "0", "{attached}");
+        assert_eq!(attached["result"]["truncated"], admitted, "{attached}");
+        let inner = f.store.inner.lock().unwrap();
+        let tx = inner.db.as_ref().unwrap().begin_write().unwrap();
+        let record = load(&tx, (OWNER, f.domain()), &id).unwrap().unwrap();
+        assert_eq!(record.before_spawn, !admitted);
+        let (state, tail_unknown) = record.output_state().unwrap();
+        assert_eq!(state.last_seq, 0.into());
+        assert_eq!(tail_unknown, admitted);
+    }
+}
+
 #[test]
 fn restart_keeps_known_output_end_for_unspawned_and_live_interrupted_turns() {
     for spawned in [false, true] {
@@ -1063,10 +1180,12 @@ async fn parameter_change_revokes_pending_reply_and_lease_timeout_blocks_tool_en
     let prompt = |input| {
         crate::harness::acp::mapper::parse_permission_request(
             "id".into(),
+            input,
             &json!({"toolCall":{"toolCallId":"call","rawInput":input}}),
         )
     };
-    let old = run.register_tool(&prompt(1)).await.unwrap();
+    let delayed = prompt(1);
+    let old = run.register_tool(&prompt(2)).await.unwrap();
     let waiting = run.clone();
     let response = tokio::spawn(async move {
         waiting
@@ -1085,7 +1204,12 @@ async fn parameter_change_revokes_pending_reply_and_lease_timeout_blocks_tool_en
     })
     .await
     .unwrap();
-    let new = run.register_tool(&prompt(2)).await.unwrap();
+    // The earlier request reaches the transaction after the newer one is already pending.
+    assert!(run.register_tool(&delayed).await.is_none());
+    let inspect = f.call("agent.exec.inspect_session", query.clone());
+    assert_eq!(inspect["result"]["pending_permissions"], json!([pending]));
+    assert!(!response.is_finished());
+    let new = run.register_tool(&prompt(3)).await.unwrap();
     assert!(!response.await.unwrap());
     let reply = json!({"scope":f.scope,"window_id":f.window,"operation_id":new_exec_id(),"start_id":pending["start_id"],"turn_id":pending["turn_id"],"permission_id":pending["permission_id"],"permission_revision":pending["permission_revision"],"decision":"allow"});
     assert_eq!(
@@ -1147,24 +1271,31 @@ async fn unknown_tree_keeps_workspace_and_capacity_across_restart_and_reload() {
     );
     assert!(run.enter("session/prompt", &Value::Null).await);
     run.running(false).await.unwrap();
-    let prompt = |secret| {
+    let prompt = |received_seq, secret| {
         crate::harness::acp::mapper::parse_permission_request(
             "request".into(),
+            received_seq,
             &json!({"toolCall":{"toolCallId":"sensitive-id","rawInput":secret}}),
         )
     };
-    let old = run.register_tool(&prompt("old-secret")).await.unwrap();
-    let new = run.register_tool(&prompt("new-secret")).await.unwrap();
+    let old = run.register_tool(&prompt(1, "old-secret")).await.unwrap();
+    let new = run.register_tool(&prompt(2, "new-secret")).await.unwrap();
     assert!(!run.allow_tool(old, true).await);
     assert!(
         !run.ask(&new, "edit".into(), Duration::from_millis(30))
             .await
     );
     assert!(!run.allow_tool(new, false).await);
-    let auto = run.register_tool(&prompt("policy-secret")).await.unwrap();
+    let auto = run
+        .register_tool(&prompt(3, "policy-secret"))
+        .await
+        .unwrap();
     // Only the current revision may cross the external call boundary.
     assert!(run.allow_tool(auto, true).await);
-    assert!(run.register_tool(&prompt("policy-secret")).await.is_none());
+    assert!(run
+        .register_tool(&prompt(4, "policy-secret"))
+        .await
+        .is_none());
     {
         let inner = f.store.inner.lock().unwrap();
         let tx = inner.db.as_ref().unwrap().begin_write().unwrap();

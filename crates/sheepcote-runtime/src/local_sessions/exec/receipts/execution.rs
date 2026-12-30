@@ -106,6 +106,8 @@ pub(crate) struct Tool {
     call: String,
     params: String,
     permission_id: ExecId,
+    #[serde(default)]
+    received_seq: u64,
     revision: u64,
     allowed: bool,
     entered: bool,
@@ -371,6 +373,7 @@ impl Execution {
         )
         .ok()?;
         let params = prompt.params_digest.clone();
+        let received_seq = prompt.received_seq;
         self.transaction(move |run, tx, control| {
             if !run.authorized(control) {return Ok(None);}
             let key = run.scope();
@@ -378,15 +381,15 @@ impl Execution {
             if !matches!(&record.receipt,Receipt::Accepted {execution:Some(s),..} if s.turn_id == run.turn && !s.cancel_requested && matches!(s.phase,ExecPhase::Invoking | ExecPhase::Running | ExecPhase::WaitingPermission)) {return Ok(None);}
             let mut revision = 1;
             if let Some(old) = record.tools.get(&call) {
-                // A new request supersedes even an already answered prompt, never an entered call.
-                if old.entered {return Ok(None);}
+                // The transaction lock orders handlers, not the ACP requests they carry.
+                if old.entered || received_seq <= old.received_seq {return Ok(None);}
                 revision = old.revision.checked_add(1).ok_or_else(||fail(Reason::PermissionStale))?;
                 let old_id = old.permission_id.clone();
                 let live = control.active.get_mut(&run.key).unwrap();
                 resolve(tx,key,&mut record,&old_id,ExecPermissionState::Revoked,Some(live))?;
                 live.waiting.remove(&old_id);
             }
-            let tool = Tool {call:call.clone(),params,permission_id:new_exec_id(),revision,allowed:false,entered:false};
+            let tool = Tool {call:call.clone(),params,permission_id:new_exec_id(),received_seq,revision,allowed:false,entered:false};
             record.tools.insert(call,tool.clone());
             save(tx,key,&run.key.2,&record)?;
             Ok(Some(tool))
